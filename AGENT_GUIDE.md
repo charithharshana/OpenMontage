@@ -474,6 +474,7 @@ python -c "from tools.tool_registry import registry; import json; registry.disco
 Key capability families to look for in the output:
 
 - **tts** — Text-to-speech providers. Route via `tts_selector`.
+- **text_generation** — Script, prompt, and other LLM text providers. Route via `llm_selector`; `a6_llm` is the optional A6 provider.
 - **video_generation** — Video generation providers (cloud, local GPU, stock). Route via `video_selector`.
 - **image_generation** — Image generation providers (cloud, local GPU, stock). Route via `image_selector`.
 - **music_generation** — Music and sound effect generation.
@@ -509,13 +510,16 @@ All tools call via `.execute(params_dict)` (returns `ToolResult` with `.success`
 
 ### Selector Pattern
 
-Three selector tools abstract multi-provider capabilities. **Selectors auto-discover providers from the registry.** Adding a new provider tool automatically makes it available through the selector — no selector code changes needed.
+Four selector tools abstract multi-provider capabilities. **Selectors auto-discover providers from the registry.** Adding a new provider tool automatically makes it available through the selector — no selector code changes needed.
 
 | Selector | Routes to | How it discovers |
 |----------|-----------|-----------------|
 | `tts_selector` | All tools with `capability="tts"` (ElevenLabs, Google TTS, OpenAI, Piper, Azure, fish.audio) | `registry.get_by_capability("tts")` |
 | `image_selector` | All tools with `capability="image_generation"` (FLUX, Google Imagen, GPT Image, Recraft, etc.) | `registry.get_by_capability("image_generation")` |
 | `video_selector` | All tools with `capability="video_generation"` | `registry.get_by_capability("video_generation")` |
+| `llm_selector` | All tools with `capability="text_generation"` (script, prompt, and other LLM text); `a6_llm` is the optional A6 provider | `registry.get_by_capability("text_generation")` |
+
+Script stages list `llm_selector` in `tools_available` (the `framework-smoke` fixture is intentionally empty); a stage without it is written directly by the agent. `A6_API` configures the A6 provider; `A6_CHAT_MODEL` optionally overrides the default chat model `gpt-6.3-astra` — see `docs/PROVIDERS.md`.
 
 Selectors route based on: user preference > availability > discovery order. They adapt input schemas between providers transparently.
 

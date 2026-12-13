@@ -705,6 +705,7 @@ class TestCapabilityMetadata:
             if item["provider"] != "selector"
         }
         assert providers == {
+            "ai33",
             "grok",
             "heygen",
             "mistral",

@@ -123,7 +123,8 @@ stages:
       - research_brief
     produces:
       - script
-    tools_available: []
+    tools_available:
+      - llm_selector
     checkpoint_required: true
     human_approval_default: true
     review_focus:

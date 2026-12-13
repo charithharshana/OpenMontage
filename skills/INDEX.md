@@ -37,7 +37,7 @@ Every tool declares a `capability` (what it does) and a `provider` (who/what pow
 ### Selector / Provider Pattern
 
 For capability families with multiple providers (TTS, video generation), the architecture uses:
-- **Selector tool** (`tts_selector`, `video_selector`, `image_selector`) — routes to the best available provider based on requirements, API key availability, and cost. Selectors auto-discover providers from the registry. Agents should default to selectors when the user hasn't specified a provider.
+- **Selector tool** (`tts_selector`, `video_selector`, `image_selector`, `llm_selector`) — routes to the best available provider based on requirements, API key availability, and cost. Selectors auto-discover providers from the registry. Agents should default to selectors when the user hasn't specified a provider.
 - **Provider tools** — call a specific provider directly. Agents use these when the user explicitly requests a provider or when the selector's routing isn't appropriate.
 
 ### Capability Family Reference
@@ -53,6 +53,7 @@ Key capability families to look for in the output:
 | Capability | Selector | Discovery |
 |---|---|---|
 | `tts` | `tts_selector` | Auto-discovers all `capability="tts"` tools |
+| `text_generation` | `llm_selector` | Auto-discovers all `capability="text_generation"` tools |
 | `video_generation` | `video_selector` | Auto-discovers all `capability="video_generation"` tools |
 | `image_generation` | `image_selector` | Auto-discovers all `capability="image_generation"` tools |
 | `audio_processing` | — | FFmpeg-based local tools |

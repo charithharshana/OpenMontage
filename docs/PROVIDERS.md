@@ -121,6 +121,14 @@ ATLASCLOUD_API_KEY=          # Atlas Cloud image/video gateway
 # 3D ASSETS
 MESHY_API_KEY=               # Meshy text/image/multi-image-to-3D GLB assets (prepaid credits)
 
+# VOICE (continued)
+AI33_API=                    # AI33 (OpenSpeaker) token; ai33_tts cloned-voice narration (voice catalog, no model ID)
+
+# A6 (gateway token: text via a6_llm, image via a6_image)
+A6_API=                      # A6 OpenAI-compatible gateway token, shared by text and image tools
+A6_CHAT_MODEL=               # Optional chat model ID override; default gpt-6.3-astra (A6 catalog, chat endpoint)
+# A6_LLM_BASE=               # Optional; default https://api.a6api.vip (http(s), no credentials)
+
 # KLING OFFICIAL DIRECT API
 KLING_API_KEY=               # Official Kling video, image, TTS, avatar, lip sync
 KLING_API_BASE_URL=          # Optional; default https://api-singapore.klingai.com
@@ -172,6 +180,40 @@ stable contract for them at the time of this update.
 ---
 
 ## Cloud Providers
+
+### A6: Text Generation (LLM)
+
+> **Optional default LLM provider for scripts, prompts, and other text generation.** On when `A6_API` is set; nothing changes for media or for explicit routes.
+
+**Tools unlocked:** `a6_llm` (discovered by `llm_selector`)
+**Env vars:** `A6_API` (gateway token). `A6_CHAT_MODEL` optionally overrides the chat model ID and defaults to `gpt-6.3-astra`. `A6_LLM_BASE` overrides the default `https://api.a6api.vip` and must be an http(s) URL with no embedded credentials.
+
+#### Setup
+
+1. Create or reuse an A6 gateway token with access to chat models
+2. Add to `.env`: `A6_API=...`
+3. Optional: set `A6_CHAT_MODEL` to a different chat model ID if the account does not have `gpt-6.3-astra` enabled
+4. Verify discovery: `python -c "from tools.tool_registry import registry; registry.discover(); print(registry.get('a6_llm').get_info()['status'])"` reports `available` when `A6_API` is set
+
+#### Default model
+
+`A6_CHAT_MODEL` wins when set; otherwise `a6_llm` sends `gpt-6.3-astra`. That ID was verified in A6's public model catalog (`GET https://a6api.vip/api/pricing`) as an entry whose `supported_endpoint_types` includes `openai`, the type A6 maps to `POST /v1/chat/completions`. Catalog presence is not live-route proof: if the account cannot use the model, the gateway returns an error and the tool reports it without retrying or substituting another model. Any enabled chat model ID also works through `A6_CHAT_MODEL` or an explicit `model` input.
+
+To pin text generation to A6 in one checkout without touching tracked defaults, put `OPENMONTAGE_LLM_PROVIDER=a6` in the ignored `preferences.env` overlay. An explicit `preferred_tool`, `preferred_provider`, `hosting_provider`, `allowed_providers`, or `model` keeps its route and overrides the pin.
+
+#### Contract
+
+- `POST {base}/v1/chat/completions` with `model` and `messages` (optional `system_prompt` becomes a system message)
+- `model` resolves from the request first, then `A6_CHAT_MODEL`, then the default `gpt-6.3-astra`
+- returns `text`, `model`, `requested_model`, `finish_reason`, normalized `usage`, and an optional `output` file
+- pricing is per account/model and is not guessed: `estimate_cost` requires a quote and results report `cost_usd: null`
+- one POST per call; a timed-out or ambiguous request is reported, never resubmitted
+- redirects are refused so the bearer token cannot be forwarded to another host; provider error text is redacted before it reaches the result
+- missing or invalid configuration (no token, non-http base URL, embedded credentials) fails closed before any request
+
+`a6_llm` never serves image, speech, or video. Media requests keep their explicit routes and existing providers.
+
+---
 
 ### xAI — Grok Image + Video
 
@@ -733,6 +775,80 @@ The legacy `speech-1.x` tier and `s1-mini` have been removed from the fish.audio
 #### Pricing
 
 Billing is **per UTF-8 byte of input text** (not per character) — CJK text and emoji cost 3-4x an ASCII character of the same visible length. Current list pricing: `s1` / `s2-pro` / `s2.1-pro` = $15 per 1M bytes; `s2.1-pro-free` is $0 only during the promotional window (through August 31, 2026 — see caveats above). Verify current pricing in the [official pricing guide](https://docs.fish.audio/developer-guide/models-pricing/pricing-and-rate-limits) before large batches.
+
+---
+
+### A6: Image Generation
+
+> **Optional GPT Image 2.5/2.6 stills and single-reference edits.** Off unless `A6_API` is set. The same token serves A6 text; nothing changes for other image providers or explicit routes.
+
+**Tools unlocked:** `a6_image` (discovered by `image_selector`)
+**Env var:** `A6_API` (shared with `a6_llm`)
+
+#### Setup
+
+1. Reuse the A6 gateway token, or create one with access to the GPT Image models
+2. Add to `.env`: `A6_API=...` (no separate image key)
+3. Verify discovery: `python -c "from tools.tool_registry import registry; registry.discover(); print(registry.get('a6_image').get_info()['status'])"` reports `available` only when `A6_API` is set
+
+To pin image generation to A6 in one checkout, put `OPENMONTAGE_IMAGE_PROVIDER=a6` in the ignored `preferences.env` overlay. Under an active pin, `image_selector` fails closed rather than substituting another provider.
+
+#### Backend models
+
+`model` defaults to `gpt-image-2.6-flare` and is limited to exactly five IDs. Do not pass a chat or TTS model here.
+
+| Model | Notes |
+|-------|-------|
+| `gpt-image-2.5` | Base GPT Image 2.5 |
+| `gpt-image-2.5-flare` | GPT Image 2.5 flare variant |
+| `gpt-image-2.5-sunburst` | GPT Image 2.5 sunburst variant |
+| `gpt-image-2.6-flare` | Default; GPT Image 2.6 flare variant |
+| `gpt-image-2.6-sunburst` | GPT Image 2.6 sunburst variant |
+
+#### Contract
+
+- `POST https://media.a6api.net/v1/images/generations` for text-to-image; `POST .../v1/images/edits` with one `image` part when `image_path` is set
+- `size` is a `WxH` request (default `1280x720`), not a guarantee — decode the output before an exact-size use
+- `quality` is one of `low`, `medium`, `high` (default), `auto`
+- returns `model`, `mode`, `output`, `images_generated`, `request_id`, and `cost_status: "unquoted"`
+- pricing is account-specific, so `estimate_cost` requires a quote and nothing is guessed
+- one POST per call; redirects are refused and the token is never forwarded to another host
+- downloads must be HTTPS and stay under the size cap
+
+`a6_image` never serves text or speech. It shares `A6_API` with `a6_llm` but accepts only the five image model IDs.
+
+---
+
+### AI33 (OpenSpeaker) — Cloned-Voice Narration
+
+> **Cloned-voice narration from an exact catalog voice.** Requires an existing clone in the AI33 account; there is no TTS model ID. Off unless `AI33_API` is set.
+
+**Tools unlocked:** `ai33_tts` (discovered by `tts_selector`)
+**Env var:** `AI33_API`
+
+#### Setup
+
+1. Create an AI33 API token (`AI33_API`; the vendor calls it `$API_KEY`)
+2. Add to `.env`: `AI33_API=...`
+3. Confirm the clone voice already exists in `GET /v3/voices?provider=clone`; creating one needs explicit user consent
+4. Verify discovery: `python -c "from tools.tool_registry import registry; registry.discover(); print(registry.get('ai33_tts').get_info()['status'])"` reports `available` only when `AI33_API` is set
+
+To pin narration to AI33 in one checkout, put `OPENMONTAGE_TTS_PROVIDER=ai33` in the ignored `preferences.env` overlay. Under an active pin, `tts_selector` fails closed rather than substituting another provider.
+
+#### Voice identity
+
+There is no model ID. The default voice name `Aaron Ralby` must resolve to exactly one clone (`clone_2698781` as last verified); a missing, ambiguous, or different default ID fails closed. Pass `voice_id`/`voice` for an exact `clone_` ID or `voice_name`/`voice` for an exact catalog name. Do not pass `model`, `model_id`, or `model_name`.
+
+#### Contract
+
+- `POST /v3/text-to-speech` as multipart with `voice_id` and `text`, plus `speed` (0.5–1.5)
+- polls `GET /v1/task/{task_id}` with doubling backoff, honoring HTTP 429 `Retry-After` and retrying 5xx responses
+- `operation` supports `generate` (paid), `list_voices` (`GET /v3/voices?provider=clone`), and `create_clone` with `confirm_clone_creation`
+- returns `operation`, `voice_id`, `task_id`, `output`, and `cost_status: "unquoted"`
+- pricing is account-specific, so `estimate_cost` requires a quote
+- one paid POST per call; a clone is never created to satisfy a narration request
+
+The full AI33 call mechanics (endpoints, read-only probes, clone management) live in the parent skill [`ai33-tts`](../../.kilo/skills/ai33-tts/SKILL.md).
 
 ---
 

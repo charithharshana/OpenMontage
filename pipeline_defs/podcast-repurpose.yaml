@@ -75,6 +75,7 @@ stages:
     tools_available:
       - transcriber
       - audio_enhance
+      - llm_selector
     checkpoint_required: true
     human_approval_default: true
     review_focus:

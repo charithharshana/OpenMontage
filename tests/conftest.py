@@ -111,6 +111,37 @@ def _block_network():
         socket.create_connection = _real_create_connection
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_checkout_provider_pins(tmp_path_factory):
+    """Keep checkout-local provider pins out of the suite.
+
+    ``OPENMONTAGE_IMAGE_PROVIDER`` / ``OPENMONTAGE_TTS_PROVIDER`` /
+    ``OPENMONTAGE_LLM_PROVIDER`` (and the ignored ``preferences.env`` overlay)
+    are deployment configuration. Tests that exercise pins set them explicitly
+    with ``monkeypatch``. Without this, a developer's active checkout pins would
+    silently redefine routing for every provider-selection test.
+    """
+    keys = (
+        "OPENMONTAGE_IMAGE_PROVIDER",
+        "OPENMONTAGE_TTS_PROVIDER",
+        "OPENMONTAGE_LLM_PROVIDER",
+        "OPENMONTAGE_PREFERENCES_FILE",
+    )
+    saved = {key: os.environ.get(key) for key in keys}
+    absent_overlay = tmp_path_factory.mktemp("prefs") / "absent.env"
+    for key in keys:
+        os.environ.pop(key, None)
+    os.environ["OPENMONTAGE_PREFERENCES_FILE"] = str(absent_overlay)
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",

@@ -182,8 +182,19 @@ class TTSSelector(BaseTool):
 
     @property
     def fallback_tools(self) -> list[str]:
-        """Dynamically built from discovered providers."""
-        return [t.name for t in self._providers()]
+        """Dynamically built from discovered providers.
+
+        Under an active provider pin only pinned tools are listed: an
+        orchestrator resolving a fallback must not reroute a pinned request to
+        a different provider behind the selector's back.
+        """
+        from lib import provider_preferences as prefs
+
+        providers = self._providers()
+        pin = prefs.tts_pin()
+        if pin is not None:
+            return prefs.pinned_tool_names(providers, pin.provider)
+        return [t.name for t in providers]
 
     @property
     def provider_matrix(self) -> dict[str, dict[str, str]]:
@@ -195,7 +206,16 @@ class TTSSelector(BaseTool):
         return matrix
 
     def get_status(self) -> ToolStatus:
-        if any(tool.get_status() == ToolStatus.AVAILABLE for tool in self._providers()):
+        from lib import provider_preferences as prefs
+
+        providers = self._providers()
+        pin = prefs.tts_pin()
+        if pin is not None:
+            pinned = prefs.pinned_tools(providers, pin.provider)
+            if any(tool.get_status() == ToolStatus.AVAILABLE for tool in pinned):
+                return ToolStatus.AVAILABLE
+            return ToolStatus.UNAVAILABLE
+        if any(tool.get_status() == ToolStatus.AVAILABLE for tool in providers):
             return ToolStatus.AVAILABLE
         return ToolStatus.UNAVAILABLE
 
@@ -209,12 +229,20 @@ class TTSSelector(BaseTool):
         return tool.estimate_cost(inputs) if tool else 0.0
 
     def execute(self, inputs: dict[str, Any]) -> ToolResult:
+        from lib import provider_preferences as prefs
         from lib.scoring import rank_providers
 
         task_context = self._prepare_task_context(inputs)
         from tools.provider_routing import filter_explicit_route
 
-        candidates = filter_explicit_route(inputs, self._providers())
+        providers = self._providers()
+        pin, pinned = self._pin_scope(inputs, providers)
+        candidates = filter_explicit_route(inputs, providers)
+        if pin is not None:
+            # Only the pinned provider may execute. A request it cannot serve
+            # yields no selection (fail closed), never a reroute.
+            pinned_names = {tool.name for tool in pinned}
+            candidates = [t for t in candidates if t.name in pinned_names]
 
         # Rank mode — return scored provider rankings without generating
         if inputs.get("operation") == "rank":
@@ -231,6 +259,13 @@ class TTSSelector(BaseTool):
         # Normal generation — use scored selection
         tool, score = self._select_best_tool(inputs, candidates, task_context)
         if tool is None:
+            if pin is not None:
+                return ToolResult(
+                    success=False,
+                    error=prefs.pinned_unavailable_error(
+                        pin, prefs.pinned_tool_names(providers, pin.provider)
+                    ),
+                )
             return ToolResult(success=False, error="No TTS provider available.")
 
         try:
@@ -241,9 +276,15 @@ class TTSSelector(BaseTool):
         if result.success:
             result.data.setdefault("selected_tool", tool.name)
             result.data["selected_provider"] = tool.provider
-            result.data["selection_reason"] = (
-                score.explain() if score else f"Selected {tool.provider} ({tool.name})"
-            )
+            if pin is not None:
+                result.data["selection_reason"] = (
+                    f"Pinned to provider '{pin.provider}' by {pin.env_var} "
+                    f"({pin.source}); {tool.name} selected."
+                )
+            else:
+                result.data["selection_reason"] = (
+                    score.explain() if score else f"Selected {tool.provider} ({tool.name})"
+                )
             if score:
                 result.data["provider_score"] = score.to_dict()
             result.data.update(self._tool_context_payload(tool))
@@ -291,6 +332,24 @@ class TTSSelector(BaseTool):
             adapted["output_format"] = "wav"
         return adapted
 
+    def _pin_scope(self, inputs: dict[str, Any], providers: list[BaseTool]):
+        """Provider pin that governs this request, if any.
+
+        A pin applies to narration generation. ``rank`` and explicit routes
+        elsewhere keep the pre-pin routing; a route naming the pinned provider
+        keeps the pin so it still fails closed.
+        """
+        from lib import provider_preferences as prefs
+        from tools.provider_routing import explicit_route_conflicts_with_pin
+
+        pin = prefs.tts_pin()
+        if pin is None or not prefs.pin_applies("tts", inputs):
+            return None, []
+        pinned = prefs.pinned_tools(providers, pin.provider)
+        if explicit_route_conflicts_with_pin(inputs, pin.provider, pinned):
+            return None, []
+        return pin, pinned
+
     def _select_best_tool(
         self,
         inputs: dict[str, Any],
@@ -301,6 +360,11 @@ class TTSSelector(BaseTool):
         from lib.scoring import rank_providers
 
         from tools.provider_routing import filter_explicit_route
+
+        pin, pinned = self._pin_scope(inputs, candidates)
+        if pin is not None:
+            pinned_names = {tool.name for tool in pinned}
+            candidates = [tool for tool in candidates if tool.name in pinned_names]
 
         candidates = filter_explicit_route(inputs, candidates)
         preferred = inputs.get("preferred_provider", "auto")

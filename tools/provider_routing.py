@@ -2,6 +2,79 @@
 
 from __future__ import annotations
 
+_MODEL_FIELDS = ("model", "model_id", "model_name")
+
+
+def _text(value) -> str:
+    return str(value or "").strip()
+
+
+def _model_value(inputs):
+    for field in _MODEL_FIELDS:
+        value = _text(inputs.get(field))
+        if value:
+            return value
+    return None
+
+
+def has_explicit_route(inputs) -> bool:
+    """Whether the caller named a tool, host, provider, model, or allow-list."""
+    if not isinstance(inputs, dict):
+        return False
+    if _text(inputs.get("preferred_tool")) or _text(inputs.get("hosting_provider")):
+        return True
+    preferred = _text(inputs.get("preferred_provider"))
+    if preferred and preferred.casefold() != "auto":
+        return True
+    if any(_text(value) for value in inputs.get("allowed_providers") or []):
+        return True
+    return _model_value(inputs) is not None
+
+
+def explicit_route_conflicts_with_pin(inputs, provider, pinned_tools) -> bool:
+    """Whether an explicit route in the request overrides a provider pin.
+
+    A route that names the pinned provider keeps the pin (and its fail-closed
+    behaviour). A route somewhere else wins: selectors then route exactly as
+    they did before pins existed.
+    """
+    if not has_explicit_route(inputs):
+        return False
+    provider = _text(provider).casefold()
+    pinned_names = {
+        _text(getattr(tool, "name", "")).casefold() for tool in pinned_tools
+    }
+    pinned_hosts = {
+        _text(getattr(tool, "hosting_provider", getattr(tool, "provider", ""))).casefold()
+        for tool in pinned_tools
+    }
+
+    tool_name = _text(inputs.get("preferred_tool"))
+    if tool_name and tool_name.casefold() not in pinned_names:
+        return True
+
+    host = _text(inputs.get("hosting_provider"))
+    if host and host.casefold() not in pinned_hosts:
+        return True
+
+    if _model_value(inputs) is not None:
+        return True
+
+    preferred = _text(inputs.get("preferred_provider"))
+    if (
+        preferred
+        and preferred.casefold() != "auto"
+        and preferred.casefold() != provider
+    ):
+        return True
+
+    allowed = {
+        _text(value).casefold()
+        for value in inputs.get("allowed_providers") or []
+        if _text(value)
+    }
+    return bool(allowed) and provider not in allowed
+
 
 def filter_explicit_route(inputs, candidates):
     tool_name = inputs.get("preferred_tool")

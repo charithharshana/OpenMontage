@@ -70,6 +70,7 @@ stages:
       - transcriber
     tools_available:
       - transcriber
+      - llm_selector
     checkpoint_required: true
     human_approval_default: true
     review_focus:
