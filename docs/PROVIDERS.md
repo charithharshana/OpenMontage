@@ -780,7 +780,7 @@ Billing is **per UTF-8 byte of input text** (not per character) — CJK text and
 
 ### A6: Image Generation
 
-> **Optional GPT Image 2.5/2.6 stills and single-reference edits.** Off unless `A6_API` is set. The same token serves A6 text; nothing changes for other image providers or explicit routes.
+> **Optional GPT Image 2.5/2.6 stills and single-reference edits, plus an experimental `nano-banana-3` chat route.** Off unless `A6_API` is set. The same token serves A6 text; nothing changes for other image providers or explicit routes.
 
 **Tools unlocked:** `a6_image` (discovered by `image_selector`)
 **Env var:** `A6_API` (shared with `a6_llm`)
@@ -795,7 +795,7 @@ To pin image generation to A6 in one checkout, put `OPENMONTAGE_IMAGE_PROVIDER=a
 
 #### Backend models
 
-`model` defaults to `gpt-image-2.6-flare` and is limited to exactly five IDs. Do not pass a chat or TTS model here.
+`model` defaults to `gpt-image-2.6-flare`. Five GPT Image IDs use the image routes; `nano-banana-3` is a separate experimental chat route. Do not pass a TTS model here.
 
 | Model | Notes |
 |-------|-------|
@@ -804,6 +804,7 @@ To pin image generation to A6 in one checkout, put `OPENMONTAGE_IMAGE_PROVIDER=a
 | `gpt-image-2.5-sunburst` | GPT Image 2.5 sunburst variant |
 | `gpt-image-2.6-flare` | Default; GPT Image 2.6 flare variant |
 | `gpt-image-2.6-sunburst` | GPT Image 2.6 sunburst variant |
+| `nano-banana-3` | Experimental; chat-completions route, text-to-image only |
 
 #### Contract
 
@@ -815,7 +816,21 @@ To pin image generation to A6 in one checkout, put `OPENMONTAGE_IMAGE_PROVIDER=a
 - one POST per call; redirects are refused and the token is never forwarded to another host
 - downloads must be HTTPS and stay under the size cap
 
-`a6_image` never serves text or speech. It shares `A6_API` with `a6_llm` but accepts only the five image model IDs.
+#### Experimental `nano-banana-3` route
+
+A6's public catalog (`GET https://api.a6api.vip/api/pricing`) lists `nano-banana-3` with `supported_endpoint_types: ["openai"]`, the chat endpoint type, not `image-generation`. It is therefore not a sixth image-route ID: selecting it switches `a6_image` to `POST https://api.a6api.vip/v1/chat/completions` with a minimal body:
+
+```json
+{"model":"nano-banana-3","messages":[{"role":"user","content":"<prompt>"}]}
+```
+
+- The account route output is **not yet proven to contain an image**. One authorized live probe (2026-12-14) returned a text-only assistant reply, so `a6_image` failed closed with no file written and no retry. Do not repeat that call without new explicit approval; the catalog advertisement alone does not establish an image reply shape.
+- `size`, `quality`, and `image_path` are not sent. Edits and reference images are refused on this route; the five GPT Image IDs remain the edit path.
+- Only clear image results are written: a base64 image data URL or inline image payload, or an `image_url` under `message.images` or an image content part. A plain text assistant reply, an unrecognized shape, or several different images fails before any file is written.
+- A returned image URL is fetched over HTTPS with redirects refused and **no** `Authorization` header; the token only ever reaches the two fixed A6 hosts.
+- One POST, no retry, and the result reports `mode: "chat_generate"` and `route: "chat_completions"` so the path is visible in the asset manifest.
+
+`a6_image` never serves text or speech. It shares `A6_API` with `a6_llm`; the five image IDs are the stable image paths, and `nano-banana-3` is the experimental chat-routed exception.
 
 ---
 

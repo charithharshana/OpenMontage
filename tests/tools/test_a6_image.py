@@ -1,13 +1,17 @@
-"""Offline contract tests for the A6 GPT Image 2.5/2.6 image provider.
+"""Offline contract tests for the A6 image provider.
+
+The default route is GPT Image 2.5/2.6 on the A6 media host. The experimental
+``nano-banana-3`` route uses the A6 chat-completions endpoint and normalizes only
+the image result forms documented on the tool.
 
 No network, no credentials: ``requests.post``/``requests.get`` are replaced
 with a fake transport. Coverage follows the public boundaries:
 
 - discovery through the registry and ``image_selector`` compatibility
 - interface: strict model allowlist, quote-required pricing, status
-- request: fixed HTTPS host, minimal JSON body, single-image edit multipart
+- request: fixed HTTPS hosts, minimal JSON body, single-image edit multipart
 - file: atomic output, base64 and URL parsing, HTTPS-only downloads
-- failures: redirects refused, one POST only, token redaction
+- failures: redirects refused, one POST only, token redaction, text-only replies
 """
 
 from __future__ import annotations
@@ -22,10 +26,13 @@ from tools.base_tool import ToolStatus
 from tools.graphics import a6_image
 from tools.graphics.a6_image import (
     ALLOWED_MODELS,
+    CHAT_BASE,
+    CHAT_COMPLETIONS_PATH,
     DEFAULT_MODEL,
     GENERATIONS_PATH,
     EDITS_PATH,
     MEDIA_BASE,
+    NANO_BANANA_MODEL,
     A6Image,
 )
 from tools.provider_pricing import PriceQuoteRequired
@@ -102,6 +109,25 @@ def _ok_generation(**extra: Any) -> FakeResponse:
     return FakeResponse(
         payload=payload,
         headers={"X-Oneapi-Request-Id": "req-a6-image-1"},
+    )
+
+
+def _nb3_response(content: Any = None, **extra: Any) -> FakeResponse:
+    """A chat-completions reply whose assistant message carries image data."""
+    message = {
+        "role": "assistant",
+        "content": content,
+        "images": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG_B64}"}}],
+    }
+    payload = {
+        "id": "chatcmpl-nb3",
+        "model": NANO_BANANA_MODEL,
+        "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+        **extra,
+    }
+    return FakeResponse(
+        payload=payload,
+        headers={"X-Oneapi-Request-Id": "req-a6-nb3-1"},
     )
 
 
@@ -207,6 +233,33 @@ class TestDiscovery:
         body = json.loads(transport.posts()[0]["data"].decode("utf-8"))
         assert body["model"] == "gpt-image-2.5"
 
+    def test_nano_banana_model_route_selects_a6_chat_route(
+        self, monkeypatch, transport, tmp_path
+    ) -> None:
+        from tools.graphics.image_selector import ImageSelector
+
+        transport.queue.append(_nb3_response())
+        selector = ImageSelector()
+        monkeypatch.setattr(
+            selector, "_providers", lambda: [A6Image(), _OtherImage()]
+        )
+        out = tmp_path / "shot.png"
+
+        result = selector.execute(
+            {"prompt": "a chrome banana", "model": NANO_BANANA_MODEL,
+             "output_path": str(out)}
+        )
+
+        assert result.success, result.error
+        assert result.data["selected_tool"] == "a6_image"
+        call = transport.posts()[0]
+        assert call["url"] == CHAT_BASE + CHAT_COMPLETIONS_PATH
+        assert json.loads(call["data"].decode("utf-8")) == {
+            "model": NANO_BANANA_MODEL,
+            "messages": [{"role": "user", "content": "a chrome banana"}],
+        }
+        assert out.read_bytes() == PNG_BYTES
+
     def test_image_pin_routes_to_a6(self, monkeypatch, transport, tmp_path) -> None:
         from lib import provider_preferences as prefs
         from tools.graphics.image_selector import ImageSelector
@@ -235,6 +288,8 @@ class TestDiscovery:
 class TestInterface:
     def test_fixed_https_host_and_strict_model_ids(self) -> None:
         assert MEDIA_BASE == "https://media.a6api.net"
+        assert CHAT_BASE == "https://api.a6api.vip"
+        assert CHAT_COMPLETIONS_PATH == "/v1/chat/completions"
         assert ALLOWED_MODELS == [
             "gpt-image-2.5",
             "gpt-image-2.5-flare",
@@ -242,8 +297,13 @@ class TestInterface:
             "gpt-image-2.6-flare",
             "gpt-image-2.6-sunburst",
         ]
+        assert NANO_BANANA_MODEL == "nano-banana-3"
         schema = A6Image().input_schema
-        assert schema["properties"]["model"]["enum"] == ALLOWED_MODELS
+        assert schema["properties"]["model"]["enum"] == [
+            *ALLOWED_MODELS,
+            NANO_BANANA_MODEL,
+        ]
+        assert schema["properties"]["model"]["default"] == DEFAULT_MODEL
         assert schema["required"] == ["prompt"]
 
     def test_status_requires_a6_api(self, a6_environment) -> None:
@@ -259,7 +319,7 @@ class TestInterface:
         assert dry["cost_status"] == "quote_required"
         assert dry["estimated_cost_usd"] is None
 
-    @pytest.mark.parametrize("model", ["gpt-image-2.6", "nano-banana-3", "chat-model"])
+    @pytest.mark.parametrize("model", ["gpt-image-2.6", "chat-model", "nano-banana-3-ultra"])
     def test_non_allowlisted_models_fail_before_any_request(
         self, transport, model, tmp_path
     ) -> None:
@@ -497,3 +557,312 @@ class TestFailures:
         assert not result.success
         assert len(transport.posts()) == 1
         assert not (tmp_path / "x.png").exists()
+
+
+# ---------------------------------------------------------------------------
+# Experimental nano-banana-3 chat route
+# ---------------------------------------------------------------------------
+
+
+class TestNanoBananaChatRoute:
+    def test_chat_route_posts_one_minimal_completion(self, transport, tmp_path) -> None:
+        transport.queue.append(_nb3_response("Here is your image."))
+        out = tmp_path / "nb3.png"
+
+        result = A6Image().execute(
+            {"prompt": "a chrome banana", "model": NANO_BANANA_MODEL,
+             "output_path": str(out)}
+        )
+
+        assert result.success, result.error
+        assert len(transport.posts()) == 1
+        call = transport.posts()[0]
+        assert call["url"] == CHAT_BASE + CHAT_COMPLETIONS_PATH
+        assert call["url"] != MEDIA_BASE + GENERATIONS_PATH
+        assert call["allow_redirects"] is False
+        assert call["timeout"] == 300
+        assert call["headers"]["Authorization"] == f"Bearer {TOKEN}"
+        assert call["headers"]["Content-Type"] == "application/json"
+        assert json.loads(call["data"].decode("utf-8")) == {
+            "model": NANO_BANANA_MODEL,
+            "messages": [{"role": "user", "content": "a chrome banana"}],
+        }
+        assert out.read_bytes() == PNG_BYTES
+        assert result.data["mode"] == "chat_generate"
+        assert result.data["route"] == "chat_completions"
+        assert result.data["requested_model"] == NANO_BANANA_MODEL
+        assert result.data["request_id"] == "req-a6-nb3-1"
+        assert result.data["cost_status"] == "unquoted"
+
+    def test_message_images_url_is_downloaded_without_auth(
+        self, transport, tmp_path
+    ) -> None:
+        url = "https://cdn.a6api.net/out/nb3.png"
+        payload = {
+            "model": NANO_BANANA_MODEL,
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "done",
+                        "images": [{"type": "image_url", "image_url": {"url": url}}],
+                    }
+                }
+            ],
+        }
+        transport.queue.append(FakeResponse(payload=payload))
+        transport.queue.append(FakeResponse(content=PNG_BYTES))
+        out = tmp_path / "nb3.png"
+
+        result = A6Image().execute(
+            {"prompt": "x", "model": NANO_BANANA_MODEL, "output_path": str(out)}
+        )
+
+        assert result.success, result.error
+        download = transport.gets()[0]
+        assert download["url"] == url
+        assert download["allow_redirects"] is False
+        assert "Authorization" not in download["headers"]
+        assert out.read_bytes() == PNG_BYTES
+
+    def test_inline_content_image_part_is_accepted(self, transport, tmp_path) -> None:
+        payload = {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "here"},
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": f"data:image/png;base64,{PNG_B64}"
+                                },
+                            },
+                        ],
+                    }
+                }
+            ]
+        }
+        transport.queue.append(FakeResponse(payload=payload))
+        out = tmp_path / "nb3.png"
+
+        result = A6Image().execute(
+            {"prompt": "x", "model": NANO_BANANA_MODEL, "output_path": str(out)}
+        )
+
+        assert result.success, result.error
+        assert out.read_bytes() == PNG_BYTES
+        assert transport.gets() == []
+
+    def test_message_content_data_url_is_accepted(self, transport, tmp_path) -> None:
+        data_url = f"data:image/png;base64,{PNG_B64}"
+        payload = {
+            "choices": [{"message": {"role": "assistant", "content": data_url}}]
+        }
+        transport.queue.append(FakeResponse(payload=payload))
+        out = tmp_path / "nb3.png"
+
+        result = A6Image().execute(
+            {"prompt": "x", "model": NANO_BANANA_MODEL, "output_path": str(out)}
+        )
+
+        assert result.success, result.error
+        assert out.read_bytes() == PNG_BYTES
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"choices": []},
+            {"choices": [{}]},
+            {"choices": [{"message": {"role": "assistant", "content": "no image here"}}]},
+            {"choices": [{"message": {"role": "assistant", "content": None}}]},
+            {"choices": [{"message": {"role": "assistant"}}]},
+            {"choices": [{"message": {"content": [{"type": "text", "text": "hi"}]}}]},
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": "data:text/plain;base64,aGk="}}
+                            ]
+                        }
+                    }
+                ]
+            },
+            {"id": "chatcmpl-nb3", "model": NANO_BANANA_MODEL},
+        ],
+    )
+    def test_text_only_or_malformed_reply_fails_before_file_output(
+        self, transport, payload, tmp_path
+    ) -> None:
+        transport.queue.append(FakeResponse(payload=payload))
+        out = tmp_path / "nb3.png"
+
+        result = A6Image().execute(
+            {"prompt": "x", "model": NANO_BANANA_MODEL, "output_path": str(out)}
+        )
+
+        assert not result.success
+        assert out.exists() is False
+        assert len(transport.posts()) == 1
+        assert transport.gets() == []
+
+    def test_text_only_reply_names_the_text_only_failure(self, transport, tmp_path) -> None:
+        transport.queue.append(
+            FakeResponse(
+                payload={
+                    "choices": [
+                        {"message": {"role": "assistant", "content": "I cannot draw that."}}
+                    ]
+                }
+            )
+        )
+
+        result = A6Image().execute(
+            {"prompt": "x", "model": NANO_BANANA_MODEL,
+             "output_path": str(tmp_path / "nb3.png")}
+        )
+
+        assert not result.success
+        assert "text-only" in result.error
+
+    def test_multiple_different_images_fail_closed(self, transport, tmp_path) -> None:
+        other = base64.b64encode(b"\x89PNG\r\n\x1a\nother").decode("ascii")
+        payload = {
+            "choices": [
+                {
+                    "message": {
+                        "images": [
+                            {"image_url": {"url": f"data:image/png;base64,{PNG_B64}"}},
+                            {"image_url": {"url": f"data:image/png;base64,{other}"}},
+                        ]
+                    }
+                }
+            ]
+        }
+        transport.queue.append(FakeResponse(payload=payload))
+
+        result = A6Image().execute(
+            {"prompt": "x", "model": NANO_BANANA_MODEL,
+             "output_path": str(tmp_path / "nb3.png")}
+        )
+
+        assert not result.success
+        assert "multiple" in result.error
+
+    def test_reference_images_are_refused_on_the_chat_route(
+        self, transport, tmp_path
+    ) -> None:
+        reference = tmp_path / "ref.png"
+        reference.write_bytes(PNG_BYTES)
+
+        result = A6Image().execute(
+            {
+                "prompt": "x",
+                "model": NANO_BANANA_MODEL,
+                "image_path": str(reference),
+                "output_path": str(tmp_path / "nb3.png"),
+            }
+        )
+
+        assert not result.success
+        assert "text-to-image only" in result.error
+        assert transport.posts() == []
+
+    def test_chat_route_ignores_size_and_quality_inputs(
+        self, transport, tmp_path
+    ) -> None:
+        transport.queue.append(_nb3_response())
+        out = tmp_path / "nb3.png"
+
+        result = A6Image().execute(
+            {
+                "prompt": "x",
+                "model": NANO_BANANA_MODEL,
+                "size": "1920x1080",
+                "quality": "low",
+                "output_path": str(out),
+            }
+        )
+
+        assert result.success, result.error
+        body = json.loads(transport.posts()[0]["data"].decode("utf-8"))
+        assert "size" not in body and "quality" not in body
+        assert "size" not in result.data and "quality" not in result.data
+
+    def test_chat_server_error_redacts_and_does_not_retry(
+        self, transport, tmp_path
+    ) -> None:
+        transport.queue.append(
+            FakeResponse(
+                status_code=500,
+                content=f"gateway rejected Bearer {TOKEN}".encode("utf-8"),
+            )
+        )
+
+        result = A6Image().execute(
+            {"prompt": "x", "model": NANO_BANANA_MODEL,
+             "output_path": str(tmp_path / "nb3.png")}
+        )
+
+        assert not result.success
+        assert "HTTP 500" in result.error
+        assert "[redacted]" in result.error
+        assert TOKEN not in result.error
+        assert len(transport.posts()) == 1
+
+    def test_chat_redirect_is_not_followed(self, transport, tmp_path) -> None:
+        transport.queue.append(FakeResponse(status_code=302, content=b"moved"))
+
+        result = A6Image().execute(
+            {"prompt": "x", "model": NANO_BANANA_MODEL,
+             "output_path": str(tmp_path / "nb3.png")}
+        )
+
+        assert not result.success
+        assert "HTTP 302" in result.error
+        assert len(transport.posts()) == 1
+        assert transport.posts()[0]["allow_redirects"] is False
+
+    def test_chat_does_not_send_the_token_to_a_returned_url(
+        self, transport, tmp_path
+    ) -> None:
+        url = "https://third-party.example/nb3.png"
+        payload = {"choices": [{"message": {"images": [{"image_url": {"url": url}}]}}]}
+        transport.queue.append(FakeResponse(payload=payload))
+        transport.queue.append(FakeResponse(content=PNG_BYTES))
+
+        result = A6Image().execute(
+            {"prompt": "x", "model": NANO_BANANA_MODEL,
+             "output_path": str(tmp_path / "nb3.png")}
+        )
+
+        assert result.success, result.error
+        download = transport.gets()[0]
+        assert download["url"] == url
+        assert "Authorization" not in download["headers"]
+        assert TOKEN not in json.dumps(download)
+
+    def test_chat_http_image_url_is_refused_without_a_get(
+        self, transport, tmp_path
+    ) -> None:
+        payload = {
+            "choices": [
+                {
+                    "message": {
+                        "images": [{"image_url": {"url": "http://cdn.example/nb3.png"}}]
+                    }
+                }
+            ]
+        }
+        transport.queue.append(FakeResponse(payload=payload))
+
+        result = A6Image().execute(
+            {"prompt": "x", "model": NANO_BANANA_MODEL,
+             "output_path": str(tmp_path / "nb3.png")}
+        )
+
+        assert not result.success
+        assert transport.gets() == []
+        assert len(transport.posts()) == 1

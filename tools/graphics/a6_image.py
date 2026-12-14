@@ -1,16 +1,18 @@
 """A6 image generation and one-reference edits.
 
-The tool reads ``A6_API`` (bearer token) and calls A6's OpenAI-compatible
-image routes on the fixed HTTPS media host. It accepts only the five approved
-GPT Image 2.5/2.6 model IDs; a chat model or a ``nano-banana-3`` ID is refused
-before any request because A6 publishes no verified image-generation semantics
-for a chat route.
+The tool reads ``A6_API`` (bearer token). GPT Image 2.5/2.6 models use A6's
+OpenAI-compatible image routes on the fixed HTTPS media host. The experimental
+``nano-banana-3`` route instead posts to the A6 chat-completions endpoint,
+because the public catalog advertises that model with the ``openai`` endpoint
+type rather than ``image-generation``; its account route output is unverified.
+A chat model ID other than ``nano-banana-3`` is refused before any request.
 
 Safety contract:
 
 - one POST per call; failures are reported, never retried
 - redirects are refused on every request and download
-- the bearer token is only sent to the fixed A6 media host
+- the bearer token is only sent to the fixed A6 hosts, never to a returned
+  image URL
 - provider error text is redacted before it reaches a ToolResult
 - no pricing is invented: cost is a quote-required amount
 """
@@ -46,6 +48,8 @@ TOKEN_ENV = "A6_API"
 MEDIA_BASE = "https://media.a6api.net"
 GENERATIONS_PATH = "/v1/images/generations"
 EDITS_PATH = "/v1/images/edits"
+CHAT_BASE = "https://api.a6api.vip"
+CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 
 DEFAULT_MODEL = "gpt-image-2.6-flare"
 ALLOWED_MODELS = [
@@ -55,6 +59,8 @@ ALLOWED_MODELS = [
     "gpt-image-2.6-flare",
     "gpt-image-2.6-sunburst",
 ]
+NANO_BANANA_MODEL = "nano-banana-3"
+INPUT_MODELS = [*ALLOWED_MODELS, NANO_BANANA_MODEL]
 ALLOWED_QUALITIES = ["low", "medium", "high", "auto"]
 DEFAULT_SIZE = "1280x720"
 DEFAULT_QUALITY = "high"
@@ -64,11 +70,12 @@ DOWNLOAD_TIMEOUT = 300
 MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 SIZE_RE = re.compile(r"^\d+x\d+$")
 _REDACTED = "[redacted]"
+_IMAGE_PART_TYPES = frozenset({"image_url", "image", "output_image"})
 
 
 class A6Image(BaseTool):
     name = "a6_image"
-    version = "0.1.0"
+    version = "0.2.0"
     tier = ToolTier.GENERATE
     capability = "image_generation"
     provider = "a6"
@@ -79,8 +86,9 @@ class A6Image(BaseTool):
 
     dependencies = [f"env:{TOKEN_ENV}"]
     install_instructions = (
-        f"Set {TOKEN_ENV} to an A6 gateway token. Only the five GPT Image "
-        "2.5/2.6 image IDs are supported."
+        f"Set {TOKEN_ENV} to an A6 gateway token. The five GPT Image 2.5/2.6 "
+        "image IDs use the A6 image routes; nano-banana-3 is an experimental "
+        "chat-completions route."
     )
     agent_skills = ["visual-style"]
 
@@ -96,9 +104,10 @@ class A6Image(BaseTool):
     best_for = [
         "GPT Image 2.5/2.6 stills through A6",
         "one-reference image edits",
+        "experimental nano-banana-3 stills through the A6 chat route",
     ]
     not_good_for = [
-        "nano-banana or chat-routed image models",
+        "nano-banana-3 edits or reference images",
         "multi-reference compositing",
         "offline generation",
     ]
@@ -114,20 +123,29 @@ class A6Image(BaseTool):
             },
             "model": {
                 "type": "string",
-                "enum": list(ALLOWED_MODELS),
+                "enum": list(INPUT_MODELS),
                 "default": DEFAULT_MODEL,
-                "description": "Approved GPT Image 2.5/2.6 image model ID.",
+                "description": (
+                    "Approved GPT Image 2.5/2.6 image model ID, or the "
+                    "experimental chat-routed nano-banana-3 ID."
+                ),
             },
             "size": {
                 "type": "string",
                 "pattern": r"^\d+x\d+$",
                 "default": DEFAULT_SIZE,
-                "description": "Requested width x height; the provider decides dimensions.",
+                "description": (
+                    "Requested width x height; the provider decides dimensions. "
+                    "Ignored on the nano-banana-3 chat route."
+                ),
             },
             "quality": {
                 "type": "string",
                 "enum": list(ALLOWED_QUALITIES),
                 "default": DEFAULT_QUALITY,
+                "description": (
+                    "Ignored on the nano-banana-3 chat route."
+                ),
             },
             "image_path": {
                 "type": "string",
@@ -201,17 +219,11 @@ class A6Image(BaseTool):
             if not prompt:
                 raise ValueError("prompt must be a non-empty string")
             model = str(inputs.get("model") or DEFAULT_MODEL).strip()
-            if model not in ALLOWED_MODELS:
+            if model not in INPUT_MODELS:
                 raise ValueError(
                     f"model {model!r} is not an approved A6 image model; "
-                    f"allowed ids: {', '.join(ALLOWED_MODELS)}"
+                    f"allowed ids: {', '.join(INPUT_MODELS)}"
                 )
-            quality = str(inputs.get("quality") or DEFAULT_QUALITY).strip()
-            if quality not in ALLOWED_QUALITIES:
-                raise ValueError(f"unsupported quality {quality!r}")
-            size = str(inputs.get("size") or DEFAULT_SIZE).strip()
-            if not SIZE_RE.match(size):
-                raise ValueError("size must use WIDTHxHEIGHT pixels")
             token = self._token()
             if not token:
                 raise ValueError(self.install_instructions)
@@ -232,6 +244,21 @@ class A6Image(BaseTool):
                     raise ValueError(f"image_path {reference} is empty")
             elif str(inputs.get("generation_mode") or "") == "edit":
                 raise ValueError("edit requests require image_path")
+
+            if model == NANO_BANANA_MODEL:
+                if reference is not None:
+                    raise ValueError(
+                        "nano-banana-3 is text-to-image only on the chat route; "
+                        "image_path is not accepted"
+                    )
+                return self._chat_generate(inputs, token=token, prompt=prompt)
+
+            quality = str(inputs.get("quality") or DEFAULT_QUALITY).strip()
+            if quality not in ALLOWED_QUALITIES:
+                raise ValueError(f"unsupported quality {quality!r}")
+            size = str(inputs.get("size") or DEFAULT_SIZE).strip()
+            if not SIZE_RE.match(size):
+                raise ValueError("size must use WIDTHxHEIGHT pixels")
 
             return self._generate(
                 inputs,
@@ -314,6 +341,66 @@ class A6Image(BaseTool):
             "mode": mode,
             "size": size,
             "quality": quality,
+            "output": str(path),
+            "images_generated": 1,
+            "request_id": request_id,
+            "cost_status": "unquoted",
+        }
+        return ToolResult(
+            success=True,
+            data=data,
+            artifacts=[str(path)],
+            model=returned_model,
+            cost_usd=None,
+        )
+
+    def _chat_generate(
+        self,
+        inputs: dict[str, Any],
+        *,
+        token: str,
+        prompt: str,
+    ) -> ToolResult:
+        """Experimental ``nano-banana-3`` route through chat completions.
+
+        The catalog advertises this model with the ``openai`` endpoint type, not
+        ``image-generation``, and the account route output is unverified. The
+        request is a plain chat completion; only a reply that clearly carries
+        image data is written to disk. One POST, no retry.
+        """
+        body = json.dumps(
+            {
+                "model": NANO_BANANA_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        _status, headers, content = self._post(
+            CHAT_BASE + CHAT_COMPLETIONS_PATH,
+            token,
+            data=body,
+            content_type="application/json",
+        )
+
+        payload = self._json_object(content, "chat image response")
+        image_bytes = self._chat_image_bytes(payload)
+        path = self._output_path(inputs.get("output_path"))
+        self._write_atomic(path, image_bytes)
+
+        returned_model = payload.get("model")
+        returned_model = (
+            returned_model
+            if isinstance(returned_model, str) and returned_model
+            else NANO_BANANA_MODEL
+        )
+        request_id = self._header(headers, "X-Oneapi-Request-Id")
+        data = {
+            "provider": self.provider,
+            "model": returned_model,
+            "requested_model": NANO_BANANA_MODEL,
+            "mode": "chat_generate",
+            "route": "chat_completions",
             "output": str(path),
             "images_generated": 1,
             "request_id": request_id,
@@ -442,6 +529,97 @@ class A6Image(BaseTool):
         detail = self._detail(json.dumps(payload).encode("utf-8"), token)
         suffix = f" ({detail})" if detail else ""
         raise ValueError(f"image response contained neither b64_json nor url{suffix}")
+
+    def _chat_image_bytes(self, payload: dict[str, Any]) -> bytes:
+        """Extract one image from a chat-completions reply, or fail closed.
+
+        Only three result shapes are accepted: ``message.images`` entries, image
+        content parts, and a bare base64 data URL as the message content. A
+        plain text reply, an unrecognized shape, or several different images is
+        an error, so no file is written for an ambiguous response.
+        """
+        choices = payload.get("choices")
+        first = choices[0] if isinstance(choices, list) and choices else None
+        message = first.get("message") if isinstance(first, dict) else None
+        if not isinstance(message, dict):
+            raise ValueError("chat image response contained no assistant message")
+
+        candidates = self._message_image_candidates(message)
+        if not candidates:
+            raise ValueError(
+                "chat image response was text-only; no image data URL, inline "
+                "image, or message.images entry was present"
+            )
+
+        images: list[bytes] = []
+        for candidate in candidates:
+            image = self._candidate_bytes(candidate)
+            if image and image not in images:
+                images.append(image)
+        if not images:
+            raise ValueError("chat image response contained no image bytes")
+        if len(images) > 1:
+            raise ValueError(
+                "chat image response contained multiple different images; "
+                "refusing to choose one"
+            )
+        return images[0]
+
+    @staticmethod
+    def _message_image_candidates(message: dict[str, Any]) -> list[Any]:
+        candidates: list[Any] = []
+        images = message.get("images")
+        if isinstance(images, list):
+            candidates.extend(images)
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") in _IMAGE_PART_TYPES or "image_url" in part:
+                    candidates.append(part)
+        elif isinstance(content, str) and content.strip().startswith("data:image/"):
+            candidates.append(content.strip())
+        return candidates
+
+    def _candidate_bytes(self, candidate: Any) -> bytes:
+        if isinstance(candidate, str):
+            return self._image_payload_bytes(candidate.strip())
+        if not isinstance(candidate, dict):
+            raise ValueError("image candidate was not an object")
+
+        source = candidate.get("image_url")
+        if isinstance(source, dict):
+            source = source.get("url")
+        if isinstance(source, str) and source.strip():
+            value = source.strip()
+            if value.startswith("data:"):
+                return self._image_payload_bytes(value)
+            return self._download(value)
+        for key in ("b64_json", "data"):
+            value = candidate.get(key)
+            if isinstance(value, str) and value.strip():
+                return self._image_payload_bytes(value.strip())
+        raise ValueError("image candidate carried no image_url or image payload")
+
+    @staticmethod
+    def _image_payload_bytes(value: str) -> bytes:
+        """Decode an image data URL, or an inline base64 image payload."""
+        if value.lower().startswith("data:"):
+            header, separator, encoded = value.partition(",")
+            if not separator or not header.lower().startswith("data:image/"):
+                raise ValueError("image payload was not an image data URL")
+            if ";base64" not in header.lower():
+                raise ValueError("image data URL was not base64 encoded")
+        else:
+            encoded = value
+        try:
+            image = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("image payload contained invalid base64") from exc
+        if not image:
+            raise ValueError("image payload was empty")
+        return image
 
     @staticmethod
     def _multipart(fields: dict[str, str], reference: Path) -> tuple[bytes, str]:
