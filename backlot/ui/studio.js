@@ -1,0 +1,1859 @@
+// Backlot Studio — local workflow surface: versioned documents, channel and
+// competitor profiles, progress/approval, and per-line narration takes.
+//
+// This page never subscribes to the board SSE feed, so a background refresh
+// cannot destroy a textarea caret or an in-flight microphone recording.
+
+import { el, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";
+
+const rawId = location.pathname.split("/studio/")[1] || "";
+const projectId = decodeURIComponent(rawId);
+const pid = encodeURIComponent(projectId);
+const tokenMeta = document.querySelector('meta[name="backlot-token"]');
+const TOKEN = tokenMeta ? tokenMeta.getAttribute("content") : "";
+
+const view = document.getElementById("view");
+const tabsNav = document.getElementById("tabs");
+const crumbsHost = document.getElementById("crumbs");
+const projectTabsHost = document.getElementById("projectTabs");
+const titleEl = document.getElementById("studioTitle");
+const projectIdLabel = document.getElementById("projectIdLabel");
+const savedBadge = document.getElementById("savedBadge");
+const savedText = document.getElementById("savedText");
+
+const THEME_KEY = "backlot.theme";
+document.documentElement.dataset.theme = localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
+
+let tab = "overview";
+let snapshot = null;          // /api/studio payload
+let boardState = null;        // /api/project state (read-only)
+let activeDocId = null;
+let activeDoc = null;         // {version, source, preview_html, versions}
+let docDraft = null;          // string while editing
+let docDirty = false;
+let docSaving = false;
+let channelDraft = null;
+let channelDirty = false;
+let narration = null;
+let narrationDraft = null;    // {digest, targetLanguage, texts: {lineId: string}}
+let narrationDirty = false;
+let narrationError = "";
+let narrationSaving = false;
+let recorder = null;          // {lineId, mediaRecorder, chunks, startedAt, stream}
+let busy = false;
+let refreshing = false;
+let deleteDialogOpen = false;
+let deleteSucceeded = false;
+let lastAggregateSignature = "";
+let newActivity = false;
+// Gate note survives a background refresh of the Progress tab, so an approval
+// note typed before the refresh is still there afterwards.
+const decisionNotes = new Map();
+let refreshTimer = null;
+
+// Reusable profile library (OpenMontage-wide, stored outside any project).
+// Each kind loads lazily the first time its tab renders.
+const library = {
+  channels: { items: null, error: "", loading: false },
+  competitors: { items: null, error: "", loading: false },
+};
+
+const authHeaders = (extra = {}) => ({ "X-Backlot-Token": TOKEN, ...extra });
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    ...options,
+    headers: authHeaders(options.headers || {}),
+  });
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      const body = await res.json();
+      if (body && body.detail) detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+    } catch { /* non-JSON error */ }
+    throw new Error(detail);
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+const sendJSON = (path, method, body) => api(path, {
+  method,
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+function setBadge(text, tone = "") {
+  savedText.textContent = text;
+  savedBadge.classList.toggle("idle", tone !== "ok" && tone !== "warn");
+  savedBadge.style.color = tone === "warn" ? "var(--amber)" : tone === "err" ? "var(--red)" : "";
+}
+
+function flash(text, tone = "ok") {
+  setBadge(text, tone);
+  setTimeout(() => { if (!docDirty && !channelDirty && !narrationDirty) setBadge("READY"); }, 2600);
+}
+
+function isDirty() {
+  return docDirty || channelDirty || narrationDirty;
+}
+
+function guardUnsaved(next) {
+  if (!isDirty()) return true;
+  return window.confirm("Discard unsaved changes and continue?");
+}
+
+// ---------------------------------------------------------------------------
+// Tabs
+// ---------------------------------------------------------------------------
+
+const TABS = [
+  ["overview", "Workflow", "Stage progress and review gates"],
+  ["documents", "Documents", "Versioned project documents"],
+  ["channel", "Channel", "Channel profile and reusable library"],
+  ["competitors", "Competitors", "Competitor profiles and snapshots"],
+  ["narration", "Narration", "Per-line translations and local takes"],
+];
+
+function tabFromHash() {
+  const name = location.hash.replace(/^#/, "");
+  return TABS.some(([id]) => id === name) ? name : "overview";
+}
+
+function syncTabHash({ push = false } = {}) {
+  const suffix = tab === "overview" ? "" : `#${tab}`;
+  const url = location.pathname + location.search + suffix;
+  if (location.pathname + location.search + location.hash === url) return;
+  if (push) history.pushState(null, "", url);
+  else history.replaceState(null, "", url);
+}
+
+function renderTabs() {
+  tabsNav.innerHTML = "";
+  for (const [id, label, hint] of TABS) {
+    tabsNav.append(el("button", {
+      type: "button",
+      class: `studio-tab${tab === id ? " on" : ""}`,
+      role: "tab",
+      title: hint,
+      "aria-selected": tab === id ? "true" : "false",
+      onclick: () => switchTab(id),
+    }, label));
+  }
+}
+
+function switchTab(next, { push = true } = {}) {
+  if (next === tab) return;
+  if (recorder) { flash("Stop the recording before leaving", "warn"); return; }
+  if (!guardUnsaved(next)) return;
+  docDirty = false;
+  channelDirty = false;
+  if (narrationDirty) resetNarrationDraft();
+  tab = next;
+  syncTabHash({ push });
+  renderTabs();
+  render();
+  if (next === "channel" || next === "competitors") {
+    const kind = next === "channel" ? "channels" : "competitors";
+    if (!library[kind].items && !library[kind].loading) {
+      loadLibrary(kind).then(() => { if (tab === next) render(); });
+    }
+  }
+  if (next === "narration") {
+    // Take a fresh digest so a save is bound to the artifact now on disk.
+    api(`/api/studio/${pid}/narration`).then((fresh) => {
+      if (tab === "narration" && !narrationDirty) { applyNarration(fresh); render(); }
+    }).catch((err) => {
+      if (tab === "narration") { narrationError = String(err.message || err); render(); }
+    });
+  }
+}
+
+// Open a versioned document in the Documents editor. The Workflow tab only
+// hands over a doc id; the document bytes are fetched through the guarded API
+// with the header token, so no token ever lands in a URL.
+async function openStudioDoc(docId, version) {
+  if (!guardUnsaved(docId)) return;
+  if (recorder) { flash("Stop the recording before leaving", "warn"); return; }
+  try {
+    await loadDoc(docId, version);
+    tab = "documents";
+    syncTabHash({ push: true });
+    renderTabs();
+    render();
+    flash(`Opened ${activeDoc.title || docId}`, "ok");
+  } catch (err) {
+    flash(String(err.message || err), "err");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Data
+// ---------------------------------------------------------------------------
+
+async function loadStudio() {
+  snapshot = await api(`/api/studio/${pid}`);
+  if (!narrationDirty) {
+    narration = snapshot.narration;
+    resetNarrationDraft();
+  } else {
+    snapshot.narration = narration;
+  }
+  lastAggregateSignature = aggregateSignature(snapshot);
+  return snapshot;
+}
+
+// ---------------------------------------------------------------------------
+// Live refresh (poll + focus/visibility only; never SSE)
+//
+// The aggregate is re-fetched in the background and only the Progress content
+// and the Documents list are re-rendered, and only when the current editor is
+// not dirty and not recording. Anything else raises a manual refresh notice so
+// a textarea caret, a decision note, or a microphone capture is never lost.
+// ---------------------------------------------------------------------------
+
+const REFRESH_INTERVAL_MS = 5000;
+
+function aggregateSignature(payload) {
+  if (!payload) return "";
+  const stages = (payload.stages || []).map((stage) => [
+    stage.name,
+    stage.status,
+    stage.timestamp,
+    stage.human_approved,
+    stage.error,
+    (stage.artifacts || []).map((artifact) => [artifact.name, artifact.available]),
+    (stage.documents || []).map((doc) => [doc.doc_id, doc.latest_version]),
+  ]);
+  const docs = (payload.documents || []).map((doc) => [doc.doc_id, doc.latest_version, doc.updated_at]);
+  const channel = payload.channel_profile || {};
+  const competitors = (payload.competitors || []).map(
+    (item) => [item.id, item.updated_at, (item.snapshots || []).length],
+  );
+  const review = payload.pending_review ? payload.pending_review.review_fingerprint : "";
+  return JSON.stringify([stages, docs, channel.name, channel.updated_at, competitors, review]);
+}
+
+function isSafeToReplace(node) {
+  if (!node || !node.isConnected) return false;
+  const active = document.activeElement;
+  // Replacing a subtree that contains focus would move the caret or drop a
+  // keyboard user's place, so never do it — show the notice instead.
+  return !active || active === document.body || !node.contains(active);
+}
+
+function clearActivityNotice() {
+  const notice = document.getElementById("studioActivity");
+  if (notice) notice.remove();
+  newActivity = false;
+}
+
+function showActivityNotice() {
+  if (!newActivity || document.getElementById("studioActivity")) return;
+  view.prepend(el("div", {
+    id: "studioActivity",
+    class: "studio-activity",
+    role: "status",
+  },
+    el("span", {}, "New activity arrived while you were editing or recording."),
+    el("button", {
+      type: "button",
+      class: "studio-btn",
+      onclick: () => {
+        if (recorder) { flash("Stop the recording, then refresh", "warn"); return; }
+        if (!guardUnsaved("refresh")) return;
+        // The user chose to discard: reset drafts to the last saved state so
+        // the forced refresh has nothing left to protect.
+        docDirty = false;
+        docDraft = activeDoc ? activeDoc.source : null;
+        channelDirty = false;
+        channelDraft = null;
+        resetNarrationDraft();
+        clearActivityNotice();
+        refreshAggregate({ force: true });
+      },
+    }, "Refresh view")));
+}
+
+function applyAggregate(fresh) {
+  if (!narrationDirty) {
+    snapshot = fresh;
+    narration = fresh.narration;
+    resetNarrationDraft();
+  } else {
+    const preserved = narration;
+    snapshot = fresh;
+    snapshot.narration = preserved;
+  }
+  lastAggregateSignature = aggregateSignature(fresh);
+}
+
+async function refreshAggregate({ force = false } = {}) {
+  if (refreshing || busy || deleteDialogOpen) return false;
+  refreshing = true;
+  try {
+    const fresh = await api(`/api/studio/${pid}`);
+    const signature = aggregateSignature(fresh);
+    if (!force && signature === lastAggregateSignature) return false;
+    // Work out what may be re-rendered BEFORE touching state. Only the
+    // Progress content and the Documents list are candidates; a focused
+    // textarea, a gate note, or a microphone capture always survives.
+    let plan = null;
+    if (tab === "overview") {
+      const host = view.querySelector("[data-studio-progress]");
+      if (host && isSafeToReplace(host)) plan = { kind: "progress", host };
+    } else if (tab === "documents" && !docDirty && !docSaving) {
+      // The whole side column (document list + generated setup artifacts) can
+      // be rebuilt; the editor pane and its caret are outside this host.
+      const host = view.querySelector("[data-studio-doclist]");
+      if (host && isSafeToReplace(host)) plan = { kind: "docside", host };
+    }
+    if (!plan && force && !recorder && !isDirty()) plan = { kind: "render" };
+    if (plan) {
+      applyAggregate(fresh);
+      clearActivityNotice();
+      if (plan.kind === "progress") plan.host.replaceChildren(renderOverview());
+      else if (plan.kind === "docside") spliceDocumentSide(plan.host);
+      else render();
+      return true;
+    }
+    if (tab === "overview" || tab === "documents") {
+      // Nothing on this tab is safe to replace: keep the DOM exactly as it is
+      // (a focused editor, a gate note, or a capture) and offer a manual
+      // refresh. The notice is prepended, so it never steals focus.
+      newActivity = true;
+      showActivityNotice();
+    } else if (recorder || isDirty()) {
+      // An editor on another tab holds unsaved work; do not swap the data
+      // underneath it either. Offer the same manual refresh.
+      newActivity = true;
+      showActivityNotice();
+    } else {
+      // No editor is holding input, so updating the in-memory aggregate is
+      // safe; the next render of this tab uses the fresher data.
+      applyAggregate(fresh);
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    refreshing = false;
+  }
+}
+
+function startBackgroundRefresh() {
+  if (refreshTimer) clearInterval(refreshTimer);
+  refreshTimer = setInterval(() => {
+    if (document.visibilityState !== "visible") return;
+    if (recorder || busy || narrationSaving || refreshing || deleteDialogOpen) return;
+    refreshAggregate();
+  }, REFRESH_INTERVAL_MS);
+  window.addEventListener("focus", () => {
+    if (document.visibilityState === "visible") refreshAggregate();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") refreshAggregate();
+  });
+}
+
+function applyNarration(next) {
+  narration = next;
+  if (snapshot) snapshot.narration = next;
+  if (!narrationDirty) resetNarrationDraft();
+}
+
+function resetNarrationDraft() {
+  const lines = (narration && narration.lines) || [];
+  const texts = {};
+  for (const line of lines) texts[line.line_id] = line.translated_text || "";
+  narrationDraft = {
+    digest: (narration && narration.artifact_digest) || "",
+    targetLanguage: (narration && narration.target_language) || "",
+    baseTargetLanguage: (narration && narration.target_language) || "",
+    base: { ...texts },
+    texts,
+  };
+  narrationDirty = false;
+  narrationError = "";
+}
+
+function markNarrationDirty() {
+  narrationDirty = true;
+  setBadge("UNSAVED", "warn");
+}
+
+async function loadBoard() {
+  boardState = await getJSON(`/api/project/${pid}/state`);
+  return boardState;
+}
+
+async function loadDoc(docId, version) {
+  const suffix = version ? `?version=${version}` : "";
+  activeDoc = await api(`/api/studio/${pid}/documents/${encodeURIComponent(docId)}${suffix}`);
+  activeDocId = docId;
+  docDraft = activeDoc.source;
+  docDirty = false;
+}
+
+async function loadLibrary(kind) {
+  const slot = library[kind];
+  if (slot.loading || slot.items) return slot;
+  slot.loading = true;
+  try {
+    const payload = await api(`/api/studio-library/${kind}`);
+    slot.items = (kind === "channels" ? payload.channels : payload.competitors) || [];
+    slot.error = "";
+  } catch (err) {
+    slot.error = String(err.message || err);
+  } finally {
+    slot.loading = false;
+  }
+  return slot;
+}
+
+async function refreshLibrary(kind) {
+  library[kind].items = null;
+  library[kind].error = "";
+  return loadLibrary(kind);
+}
+
+function libraryCard(kind, entry, detail, onCopy) {
+  return el("div", { class: "studio-card studio-library-card" },
+    el("div", { class: "studio-row" },
+      el("h4", {}, entry.name || entry.id),
+      entry.platform ? el("span", { class: "chip" }, entry.platform) : null,
+      el("div", { style: "flex:1" }),
+      el("button", { type: "button", class: "studio-btn primary", onclick: onCopy }, "Copy to project")),
+    detail ? el("p", { class: "studio-muted" }, detail) : null,
+    entry.notes ? el("p", { class: "studio-muted" }, entry.notes) : null,
+    el("span", { class: "sd-meta" },
+      `${kind === "channels" ? "reusable channel" : "reusable competitor"} · ${entry.id}` +
+      (entry.updated_at ? ` · updated ${new Date(entry.updated_at).toLocaleString()}` : "")));
+}
+
+function librarySection(kind, label, onChanged) {
+  const slot = library[kind];
+  const list = el("div", { class: "studio-library-list" });
+  const describe = (entry) => (kind === "channels"
+    ? [entry.audience, entry.tone, (entry.languages || []).join(", ")].filter(Boolean).join(" · ")
+    : [entry.url, (entry.tags || []).join(", "), `${(entry.snapshots || []).length} snapshots`].filter(Boolean).join(" · "));
+  const copy = (entry) => async () => {
+    if (!guardUnsaved()) return;
+    try {
+      if (kind === "channels") {
+        const saved = await api(`/api/studio/${pid}/library/channel/${encodeURIComponent(entry.id)}`, { method: "PUT" });
+        snapshot.channel_profile = saved;
+        channelDraft = null;
+        flash(`Channel snapshot copied from “${entry.name || entry.id}”`, "ok");
+      } else {
+        await api(`/api/studio/${pid}/library/competitors/${encodeURIComponent(entry.id)}`, { method: "POST" });
+        await loadStudio();
+        flash(`Competitor snapshot copied from “${entry.name || entry.id}”`, "ok");
+      }
+      render();
+    } catch (err) { flash(String(err.message || err), "err"); }
+  };
+  if (slot.error) {
+    list.append(el("p", { class: "studio-muted" }, `Reusable library unavailable — ${slot.error}`));
+  } else if (!slot.items) {
+    list.append(el("p", { class: "studio-muted" },
+      slot.loading ? "Loading reusable profiles…" : "Reusable profiles have not loaded yet."));
+    if (!slot.loading) {
+      list.append(el("button", {
+        type: "button",
+        class: "studio-btn",
+        onclick: async () => { await loadLibrary(kind); render(); },
+      }, `Load reusable ${label}`));
+    }
+  } else if (!slot.items.length) {
+    list.append(el("p", { class: "studio-muted" },
+      `No reusable ${label} saved yet. Use “${kind === "channels" ? "Save to reusable library" : "Add + reusable"}” to store the current profile.`));
+  } else {
+    for (const entry of slot.items) list.append(libraryCard(kind, entry, describe(entry), copy(entry)));
+  }
+  if (onChanged) {
+    list.append(el("div", { class: "studio-row" },
+      el("button", {
+        type: "button",
+        class: "studio-btn",
+        onclick: async () => { await refreshLibrary(kind); onChanged(); },
+      }, `Refresh reusable ${label}`)));
+  }
+  return list;
+}
+
+async function saveChannelToLibrary(profile) {
+  const payload = {
+    name: profile.name, handle: profile.handle, platform: profile.platform,
+    audience: profile.audience, tone: profile.tone, niche: profile.niche,
+    languages: profile.languages, cadence: profile.cadence, notes: profile.notes,
+  };
+  const sourceId = profile.library_source && profile.library_source.id;
+  let saved;
+  if (sourceId) {
+    const overwrite = window.confirm(
+      `Update the reusable profile “${sourceId}” with this project's values?\n\n` +
+      "Other films that already copied it keep their own snapshots.",
+    );
+    saved = overwrite
+      ? await sendJSON(`/api/studio-library/channels/${encodeURIComponent(sourceId)}`, "PUT", payload)
+      : await sendJSON("/api/studio-library/channels", "POST", payload);
+  } else {
+    saved = await sendJSON("/api/studio-library/channels", "POST", payload);
+  }
+  library.channels.items = null;
+  return saved;
+}
+
+// ---------------------------------------------------------------------------
+// Overview: step tracker + approval
+// ---------------------------------------------------------------------------
+
+const SETUP_STAGE_NAMES = new Set(["research", "proposal", "script"]);
+
+const STEP_ICONS = {
+  completed: "✓",
+  in_progress: "◉",
+  awaiting_human: "◆",
+  failed: "✕",
+  pending: "○",
+};
+
+function stepStatusText(step) {
+  if (step.awaiting_human) return "Waiting for you";
+  if (step.status === "completed") {
+    if (step.gate && step.approved) return "Approved";
+    if (step.gate) return "Complete · approval not recorded";
+    return "Complete";
+  }
+  if (step.status === "in_progress") return "In progress";
+  if (step.status === "failed") return "Failed";
+  if (step.status === "pending") return "Not started";
+  return step.status || "Unknown";
+}
+function stepTone(step) {
+  if (step.awaiting_human) return "awaiting_human";
+  return step.status || "pending";
+}
+
+function artifactCountText(artifact) {
+  const counts = artifact && artifact.counts;
+  if (!counts) return "";
+  return Object.entries(counts)
+    .map(([key, value]) => `${value} ${key.replace(/_/g, " ")}`)
+    .join(" · ");
+}
+
+function artifactChip(artifact) {
+  const counts = artifactCountText(artifact);
+  const parts = [artifact.label || artifact.name];
+  if (counts) parts.push(counts);
+  if (artifact.title) parts.push(artifact.title);
+  const label = parts.join(" · ");
+  return el("span", {
+    class: `studio-artchip${artifact.available ? " on" : ""}`,
+    title: artifact.summary || (artifact.available ? label : "Not produced yet"),
+  }, label);
+}
+
+function stepDocChip(ref) {
+  return el("button", {
+    type: "button",
+    class: "chip studio-doclink",
+    "aria-label": `Open document ${ref.title || ref.doc_id} version ${ref.latest_version} in the editor`,
+    onclick: () => openStudioDoc(ref.doc_id, ref.latest_version),
+  }, `${ref.title || ref.doc_id} · v${ref.latest_version}`);
+}
+
+function decisionPanel(st) {
+  const review = (snapshot && snapshot.pending_review) || null;
+  const notes = el("textarea", {
+    class: "studio-input studio-notes",
+    rows: "3",
+    placeholder: "Optional note for approval; required when requesting changes.",
+    "aria-label": `Review note for the ${st.label || st.name} stage`,
+  });
+  notes.value = decisionNotes.get(st.name) || "";
+  notes.addEventListener("input", () => decisionNotes.set(st.name, notes.value));
+  const status = el("span", { class: "studio-inline-status" });
+  const act = async (action) => {
+    if (busy) return;
+    const feedback = notes.value.trim();
+    if (action === "request_changes" && !feedback) {
+      status.textContent = "Add a note describing the changes.";
+      return;
+    }
+    if (!review || review.stage !== st.name) {
+      status.textContent = "This review is out of date — reload Studio.";
+      return;
+    }
+    busy = true;
+    status.textContent = "Recording decision…";
+    try {
+      await sendJSON(`/api/studio/${pid}/stages/${encodeURIComponent(st.name)}/decision`, "POST", {
+        action,
+        feedback,
+        review_fingerprint: review.review_fingerprint,
+      });
+      decisionNotes.delete(st.name);
+      await loadBoard();
+      snapshot = await api(`/api/studio/${pid}`);
+      if (!narrationDirty) { narration = snapshot.narration; resetNarrationDraft(); }
+      else snapshot.narration = narration;
+      lastAggregateSignature = aggregateSignature(snapshot);
+      newActivity = false;
+      flash(action === "approve" ? "Gate approved" : "Changes requested", "ok");
+      render();
+    } catch (err) {
+      status.textContent = String(err.message || err);
+    } finally {
+      busy = false;
+    }
+  };
+  return el("div", { class: "studio-decision" },
+    el("div", { class: "studio-decision-title" }, `Review gate · ${st.label || st.name}`),
+    el("p", { class: "studio-muted" },
+      `Artifact ${Array.isArray(st.produces) && st.produces.length ? st.produces.join(", ") : "not declared"}. `,
+      "Approval writes a validated completed checkpoint via lib.checkpoint, bound to this exact revision ",
+      review ? `(${String(review.review_fingerprint).slice(0, 12)}…).` : "(reload to refresh the revision)."),
+    notes,
+    el("div", { class: "studio-row" },
+      el("button", { type: "button", class: "studio-btn primary", onclick: () => act("approve") }, "Approve stage"),
+      el("button", { type: "button", class: "studio-btn", onclick: () => act("request_changes") }, "Request changes"),
+      status),
+  );
+}
+
+function progressStep(step, number, isCurrent) {
+  const tone = stepTone(step);
+  const items = [];
+  items.push(el("span", { class: "studio-step-num", "aria-hidden": "true" }, String(number)));
+  items.push(el("span", { class: "studio-step-icon", "aria-hidden": "true" }, STEP_ICONS[tone] || "○"));
+  items.push(el("div", { class: "studio-step-body" },
+    el("div", { class: "studio-step-head" },
+      el("span", { class: "studio-step-name" }, step.label || step.name),
+      isCurrent ? el("span", { class: "studio-step-current" }, "Current step") : null,
+      el("span", { class: "studio-step-status" }, stepStatusText(step)),
+      step.gate
+        ? el("span", { class: "studio-gate" }, "Approval required")
+        : el("span", { class: "studio-gate auto" }, "Automatic")),
+    step.status === "in_progress" && step.partial_progress
+      ? el("p", { class: "studio-muted" }, partialProgressText(step.partial_progress))
+      : null,
+    step.error ? el("p", { class: "studio-error" }, step.error) : null,
+    step.artifacts && step.artifacts.length
+      ? el("div", { class: "studio-chips" }, step.artifacts.map(artifactChip))
+      : null,
+    step.documents && step.documents.length
+      ? el("div", { class: "studio-chips" }, el("span", { class: "studio-chip-label" }, "Documents"),
+        ...step.documents.map(stepDocChip))
+      : null));
+  return el("li", {
+    class: `studio-step ${tone}${step.awaiting_human ? " focus" : ""}${isCurrent ? " current" : ""}`,
+    "aria-current": isCurrent ? "step" : null,
+  }, ...items);
+}
+
+function partialProgressText(partial) {
+  if (!partial || typeof partial !== "object") return "";
+  const parts = [];
+  for (const [key, value] of Object.entries(partial)) {
+    if (typeof value === "number" || typeof value === "string" || typeof value === "boolean") {
+      parts.push(`${key.replace(/_/g, " ")}: ${value}`);
+    }
+  }
+  return parts.slice(0, 4).join(" · ");
+}
+
+function progressGroup(title, stages, counter, activeName) {
+  if (!stages.length) return null;
+  // role="list" keeps list semantics in browsers that drop them when the
+  // marker is hidden; each status is also plain text inside the item.
+  const list = el("ol", { class: "studio-progress", role: "list", "aria-label": title });
+  for (const step of stages) {
+    counter.value += 1;
+    list.append(progressStep(step, counter.value, step.name === activeName));
+  }
+  return el("section", { class: "studio-phase" },
+    el("h3", { class: "studio-phase-title" }, title),
+    list);
+}
+
+function projectContextCard() {
+  const channel = (snapshot && snapshot.channel_profile) || {};
+  const competitors = (snapshot && snapshot.competitors) || [];
+  const languages = Array.isArray(channel.languages) ? channel.languages : [];
+  const competitorSnapshots = competitors.reduce(
+    (total, item) => total + ((item.snapshots || []).length), 0,
+  );
+  const latestSnapshot = competitors
+    .flatMap((item) => (item.snapshots || []).map((snap) => ({
+      competitor: item.name || item.id,
+      at: snap.taken_at || "",
+    })))
+    .sort((a, b) => String(b.at).localeCompare(String(a.at)))[0] || null;
+  return el("div", { class: "studio-card" },
+    el("h3", {}, "Project context"),
+    el("div", { class: "studio-pills" },
+      el("span", { class: "chip" },
+        channel.name ? `Channel: ${channel.name}` : "Channel profile not saved"),
+      channel.platform ? el("span", { class: "chip" }, channel.platform) : null,
+      el("span", { class: "chip" },
+        `${languages.length} language${languages.length === 1 ? "" : "s"}`),
+      el("span", { class: "chip" },
+        `${competitors.length} competitor${competitors.length === 1 ? "" : "s"}`),
+      el("span", { class: "chip" },
+        `${competitorSnapshots} snapshot${competitorSnapshots === 1 ? "" : "s"}`),
+      latestSnapshot
+        ? el("span", { class: "chip" },
+          `latest snapshot: ${latestSnapshot.competitor}${latestSnapshot.at ? ` · ${latestSnapshot.at}` : ""}`)
+        : null),
+    el("p", { class: "studio-muted" },
+      "Channel and competitor snapshots are project-local copies; the research and proposal steps read them as context. " +
+      "Versioned setup documents are listed under “Generated setup artifacts” below."));
+}
+
+function awaitingStep() {
+  const review = (snapshot && snapshot.pending_review) || null;
+  const stages = (snapshot && snapshot.stages) || [];
+  const match = review
+    ? stages.find((step) => step.name === review.stage)
+    : stages.find((step) => step.awaiting_review || step.status === "awaiting_human");
+  if (match) return match;
+  const boardStages = (boardState && boardState.stages) || [];
+  return boardStages.find((step) => step.status === "awaiting_human") || null;
+}
+
+function progressFallback() {
+  if (!boardState) {
+    return {
+      stages: [],
+      pipelineLabel: (snapshot && snapshot.progress && snapshot.progress.pipeline_label) || "",
+      nextAction: (snapshot && snapshot.progress && snapshot.progress.next_action) || "",
+      activeStage: null,
+    };
+  }
+  const stages = (boardState.stages || []).map((step) => ({
+    name: step.name,
+    label: step.name.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+    status: step.status,
+    gate: Boolean(step.gated),
+    approved: Boolean(step.human_approved),
+    awaiting_human: step.status === "awaiting_human",
+    awaiting_review: step.status === "awaiting_human",
+    produces: step.produces || [],
+    artifacts: [],
+    documents: [],
+    error: step.error || "",
+    gate_skipped: Boolean(step.gate_skipped),
+  }));
+  return {
+    stages,
+    pipelineLabel: (boardState.pipeline && boardState.pipeline.pipeline_type) || "",
+    nextAction: "",
+    activeStage: (stages.find((step) => step.status !== "completed") || {}).name || null,
+  };
+}
+
+function renderOverview() {
+  if (!snapshot && !boardState) return el("div", { class: "studio-muted" }, "Loading board state…");
+  const hasAggregate = Boolean(snapshot && snapshot.stages && snapshot.stages.length);
+  const aggregate = hasAggregate
+    ? {
+      stages: snapshot.stages,
+      pipelineLabel: (snapshot.progress && snapshot.progress.pipeline_label) || "",
+      nextAction: (snapshot.progress && snapshot.progress.next_action) || "",
+      activeStage: (snapshot.progress && snapshot.progress.active_stage) || null,
+    }
+    : progressFallback();
+  const stages = aggregate.stages || [];
+  const awaiting = awaitingStep();
+
+  const counter = { value: 0 };
+  const pipelineType = (snapshot && snapshot.progress && snapshot.progress.pipeline_type)
+    || (boardState && boardState.pipeline && boardState.pipeline.pipeline_type)
+    || "unknown";
+  const isStudioPipeline = pipelineType === "openmontage-studio";
+  const isSetup = (step) => SETUP_STAGE_NAMES.has(step.name) || step.half === "setup";
+  const setupSteps = isStudioPipeline ? stages.filter(isSetup) : [];
+  const productionSteps = isStudioPipeline ? stages.filter((step) => !isSetup(step)) : stages;
+
+  const gateLog = (snapshot && snapshot.gate_log) || [];
+  const log = gateLog.length
+    ? el("div", { class: "studio-log" },
+      el("div", { class: "studio-subtitle" }, "Recent local gate decisions"),
+      ...gateLog.slice().reverse().slice(0, 8).map((entry) => el("div", { class: "studio-log-row" },
+        el("span", { class: "mono" }, entry.decided_at || ""),
+        el("b", {}, entry.stage || ""),
+        el("span", {}, entry.action === "approve" ? "approved" : "changes requested"),
+        entry.feedback ? el("span", { class: "studio-muted" }, `— ${entry.feedback}`) : null)))
+    : null;
+
+  const done = stages.filter((step) => step.status === "completed").length;
+
+  return el("div", { class: "studio-stack" },
+    el("div", { class: "studio-hero" },
+      el("div", { class: "studio-eyebrow" }, "LIVE WORKFLOW"),
+      el("h2", {}, (boardState && boardState.title) || projectId),
+      el("div", { class: "studio-pills" },
+        el("span", { class: "chip" },
+          aggregate.pipelineLabel || (boardState && boardState.pipeline.pipeline_type) || "unknown"),
+        el("span", { class: "chip" }, `${done} of ${stages.length} steps complete`),
+        aggregate.activeStage
+          ? el("span", { class: "chip" }, `Current: ${aggregate.activeStage.replace(/_/g, " ")}`)
+          : null,
+        el("span", { class: "chip" },
+          `updated ${boardState && boardState.last_activity ? new Date(boardState.last_activity * 1000).toLocaleString() : "—"}`)),
+    ),
+    aggregate.nextAction
+      ? el("p", { class: "studio-next", role: "status" }, aggregate.nextAction)
+      : null,
+    awaiting ? decisionPanel(awaiting) : el("p", { class: "studio-muted" },
+      "No stage is awaiting review. Progress refreshes while the agent works."),
+    !hasAggregate
+      ? el("p", { class: "studio-muted" },
+        "Showing the board rail while the Studio progress aggregate loads.")
+      : null,
+    progressGroup(
+      isStudioPipeline ? "Setup · research to script" : "Workflow steps",
+      setupSteps,
+      counter,
+      aggregate.activeStage,
+    ),
+    progressGroup(
+      isStudioPipeline ? "Production · scene plan to publish" : "Workflow steps",
+      productionSteps,
+      counter,
+      aggregate.activeStage,
+    ),
+    projectContextCard(),
+    renderSetupArtifacts(),
+    log,
+    projectDangerCard(),
+  );
+}
+
+
+// ---------------------------------------------------------------------------
+// Permanent project deletion
+//
+// Deliberately the last card in the Studio: one clearly labelled button opens
+// a modal that spells out what is destroyed, requires the exact slug typed,
+// and requires a separate acknowledgement checkbox. The only request this
+// sends is DELETE /api/studio/<id> with the token header; the server re-checks
+// everything before removing exactly one project directory.
+// ---------------------------------------------------------------------------
+
+function projectDangerCard() {
+  return el("section", { class: "studio-danger-zone", "aria-labelledby": "studioDangerTitle" },
+    el("h3", { id: "studioDangerTitle" }, "Danger zone"),
+    el("p", { class: "studio-muted" },
+      "Deleting this project permanently removes its folder from the projects root, including renders, " +
+      "generated assets, documents, gate history, and recorded narration takes. This cannot be undone."),
+    el("div", { class: "studio-row" },
+      el("button", {
+        type: "button",
+        class: "studio-btn danger",
+        id: "deleteProjectBtn",
+        onclick: openDeleteDialog,
+      }, "Delete project permanently"),
+      el("span", { class: "studio-muted" }, `Project id: ${projectId}`)));
+}
+
+const modalHost = document.getElementById("modal");
+let deleteTrigger = null;
+let deleteInFlight = false;
+
+function closeDeleteDialog() {
+  if (!modalHost || !deleteDialogOpen || deleteInFlight) return;
+  deleteDialogOpen = false;
+  modalHost.classList.remove("open");
+  modalHost.replaceChildren();
+  if (deleteTrigger && deleteTrigger.isConnected) deleteTrigger.focus();
+  deleteTrigger = null;
+}
+
+async function deleteProjectForever(statusEl, button, typed, acknowledged) {
+  if (busy || deleteInFlight) return;
+  if (typed !== projectId) {
+    statusEl.textContent = `Type the project id exactly: ${projectId}`;
+    return;
+  }
+  if (!acknowledged) {
+    statusEl.textContent = "Check the acknowledgement box to continue.";
+    return;
+  }
+  busy = true;
+  deleteInFlight = true;
+  button.disabled = true;
+  statusEl.textContent = "Deleting project permanently…";
+  try {
+    await sendJSON(`/api/studio/${pid}`, "DELETE", {
+      confirm_project_id: projectId,
+      acknowledge_permanent_delete: true,
+    });
+    deleteSucceeded = true;
+    try {
+      sessionStorage.setItem("backlot.deletedProject", projectId);
+    } catch { /* notice is optional */ }
+    location.assign("/");
+  } catch (err) {
+    const message = String(err.message || err);
+    statusEl.textContent = /404/.test(message)
+      ? "This project no longer exists — it may already have been deleted. Reload the library."
+      : `Delete failed: ${message}`;
+    button.disabled = false;
+    busy = false;
+    deleteInFlight = false;
+  }
+}
+
+function openDeleteDialog() {
+  if (!modalHost || busy) return;
+  deleteDialogOpen = true;
+  deleteTrigger = document.getElementById("deleteProjectBtn");
+  const typedInput = el("input", {
+    type: "text",
+    class: "studio-input",
+    id: "deleteConfirmInput",
+    autocomplete: "off",
+    spellcheck: "false",
+    "aria-describedby": "deleteConfirmHelp",
+  });
+  const acknowledgeBox = el("input", {
+    type: "checkbox",
+    id: "deleteAcknowledge",
+  });
+  const status = el("p", { class: "studio-error", role: "alert", "aria-live": "assertive" });
+  const confirmBtn = el("button", {
+    type: "button",
+    class: "studio-btn danger",
+    disabled: true,
+    onclick: () => deleteProjectForever(status, confirmBtn, typedInput.value.trim(), acknowledgeBox.checked),
+  }, "Delete permanently");
+  const syncConfirm = () => {
+    confirmBtn.disabled = typedInput.value.trim() !== projectId || !acknowledgeBox.checked;
+  };
+  typedInput.addEventListener("input", syncConfirm);
+  acknowledgeBox.addEventListener("change", syncConfirm);
+  if (isDirty()) {
+    status.textContent = "You have unsaved changes; they will be lost with the project.";
+  }
+  const cancelBtn = el("button", {
+    type: "button",
+    class: "studio-btn",
+    onclick: closeDeleteDialog,
+  }, "Cancel");
+  const panel = el("div", {
+    class: "modal-page studio-delete-dialog",
+    role: "dialog",
+    "aria-modal": "true",
+    "aria-labelledby": "deleteDialogTitle",
+    "aria-describedby": "deleteDialogEffects",
+  },
+    el("h2", { id: "deleteDialogTitle" }, `Permanently delete “${projectId}”?`),
+    el("p", { id: "deleteDialogEffects", class: "studio-muted" },
+      "This removes the entire project folder from the projects root. " +
+      "Renders, generated assets, documents, gate decisions and history, and recorded narration takes " +
+      "are destroyed. Files outside this project, the Backlot cache, and the exports folder are not touched. " +
+      "This action cannot be undone or recovered from Backlot."),
+    el("label", { class: "studio-field", for: "deleteConfirmInput" },
+      el("span", {}, `Type the project id “${projectId}” to confirm`),
+      typedInput),
+    el("p", { class: "studio-muted", id: "deleteConfirmHelp" },
+      "The Delete button stays available only after the id matches exactly and the box below is checked."),
+    el("label", { class: "studio-delete-ack", for: "deleteAcknowledge" },
+      acknowledgeBox,
+      el("span", {}, "I understand this permanently deletes the project and cannot be undone.")),
+    status,
+    el("div", { class: "studio-row" }, cancelBtn, confirmBtn));
+  modalHost.replaceChildren(
+    el("span", { class: "modal-close", role: "button", tabindex: "0",
+      onclick: closeDeleteDialog,
+      onkeydown: (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); closeDeleteDialog(); } } },
+    "ESC · CLOSE"),
+    panel);
+  modalHost.classList.add("open");
+  typedInput.focus();
+}
+
+// Modal keyboard/backdrop handling for the delete dialog only; Escape returns
+// focus to the invoking button instead of leaving it on a detached node, and
+// Tab cycles inside the dialog so focus never lands on the page behind it.
+modalHost?.addEventListener("click", (event) => {
+  if (event.target === modalHost) closeDeleteDialog();
+});
+document.addEventListener("keydown", (event) => {
+  if (!deleteDialogOpen) return;
+  if (event.key === "Escape") {
+    closeDeleteDialog();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const panel = modalHost?.querySelector(".studio-delete-dialog");
+  if (!panel) return;
+  const focusable = [...panel.querySelectorAll("button, input, [tabindex]:not([tabindex='-1'])")]
+    .filter((node) => !node.disabled);
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// Documents: source + preview, version list
+// ---------------------------------------------------------------------------
+
+function renderSetupArtifacts() {
+  const stages = (snapshot && snapshot.stages) || [];
+  const setupStageNames = new Set(
+    stages
+      .filter((stage) => SETUP_STAGE_NAMES.has(stage.name) || stage.half === "setup")
+      .map((stage) => stage.name),
+  );
+  const rows = [];
+  const seenDocs = new Set();
+  for (const stage of stages) {
+    if (!setupStageNames.has(stage.name)) continue;
+    for (const artifact of stage.artifacts || []) {
+      if (!artifact.available) continue;
+      rows.push(el("li", { class: "studio-artifact-row" },
+        el("span", { class: "studio-artifact-name" }, artifact.label || artifact.name),
+        artifact.title ? el("span", { class: "studio-artifact-title" }, artifact.title) : null,
+        artifact.summary ? el("span", { class: "studio-artifact-summary" }, artifact.summary) : null,
+        artifactCountText(artifact)
+          ? el("span", { class: "studio-artifact-counts" }, artifactCountText(artifact))
+          : null));
+    }
+  }
+  // Versioned setup documents: per-stage bindings plus the aggregate's own
+  // setup-document summary (brief, channel, competitor snapshots), deduped.
+  const refs = [];
+  for (const stage of stages) {
+    if (setupStageNames.has(stage.name)) refs.push(...(stage.documents || []));
+  }
+  refs.push(...(((snapshot && snapshot.progress) || {}).setup_documents || []));
+  for (const docRef of refs) {
+    if (!docRef || !docRef.doc_id || seenDocs.has(docRef.doc_id)) continue;
+    seenDocs.add(docRef.doc_id);
+    rows.push(el("li", { class: "studio-artifact-row" },
+      el("span", { class: "studio-artifact-name" }, docRef.title || docRef.doc_id),
+      el("span", { class: "studio-artifact-summary" },
+        `Document · ${docRef.kind || "doc"} · latest v${docRef.latest_version}`),
+      stepDocChip(docRef)));
+  }
+  if (!rows.length) return null;
+  return el("section", { class: "studio-card" },
+    el("h3", {}, "Generated setup artifacts"),
+    el("p", { class: "studio-muted" },
+      "Research, proposal, and script outputs written by the setup workflow. Document links open the version in the editor through the guarded API."),
+    el("ul", { class: "studio-artifact-list", role: "list" }, ...rows));
+}
+
+function renderDocumentList() {
+  const docs = (snapshot && snapshot.documents) || [];
+  const list = el("div", { class: "studio-doclist" });
+  if (!docs.length) {
+    list.append(el("p", { class: "studio-muted" }, "No documents yet. Create one to keep research or scripts under version control."));
+  }
+  for (const doc of docs) {
+    list.append(el("button", {
+      type: "button",
+      class: `studio-doc${activeDocId === doc.doc_id ? " on" : ""}`,
+      onclick: async () => {
+        if (!guardUnsaved(doc.doc_id)) return;
+        try { await loadDoc(doc.doc_id); render(); } catch (err) { flash(String(err.message || err), "err"); }
+      },
+    },
+      el("span", { class: "sd-title" }, doc.title || doc.doc_id),
+      el("span", { class: "sd-meta" }, `${doc.kind || "doc"} · v${doc.latest_version || 0} · ${doc.updated_at ? new Date(doc.updated_at).toLocaleString() : "—"}`),
+    ));
+  }
+  const nameInput = el("input", {
+    class: "studio-input",
+    placeholder: "new-document-id (kebab-case)",
+    pattern: "[a-z0-9][a-z0-9-]*",
+  });
+  list.append(el("div", { class: "studio-row" },
+    nameInput,
+    el("button", {
+      type: "button",
+      class: "studio-btn",
+      onclick: async () => {
+        const docId = nameInput.value.trim().toLowerCase();
+        if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(docId)) { flash("Use kebab-case ids", "warn"); return; }
+        if (!guardUnsaved(docId)) return;
+        try {
+          await sendJSON(`/api/studio/${pid}/documents/${encodeURIComponent(docId)}`, "PUT", {
+            content: "<!-- new document -->\n\n# " + docId.replace(/-/g, " ") + "\n",
+            title: docId.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+            kind: "doc",
+            note: "created in Backlot Studio",
+          });
+          await loadStudio();
+          await loadDoc(docId);
+          flash("Document created", "ok");
+          render();
+        } catch (err) { flash(String(err.message || err), "err"); }
+      },
+    }, "Create")));
+  return list;
+}
+
+function renderDocumentEditor() {
+  if (!activeDoc) {
+    return el("div", { class: "studio-empty" },
+      el("p", {}, "Select a document or create one."),
+      el("p", { class: "studio-muted" }, "Documents are stored under projects/<id>/studio/documents/<id>/ with every saved version kept."));
+  }
+
+  const source = el("textarea", {
+    class: "studio-input studio-doc-source",
+    spellcheck: "false",
+    oninput: (e) => {
+      docDraft = e.target.value;
+      docDirty = docDraft !== activeDoc.source;
+      setBadge(docDirty ? "UNSAVED" : "SAVED", docDirty ? "warn" : "");
+    },
+  });
+  source.value = docDraft != null ? docDraft : activeDoc.source;
+
+  const preview = el("div", { class: "studio-doc-preview" });
+  preview.innerHTML = activeDoc.preview_html || "";
+
+  const picker = el("select", {
+    class: "studio-input studio-version",
+    onchange: async (e) => {
+      const version = Number(e.target.value) || null;
+      if (!guardUnsaved()) { e.target.value = String(activeDoc.version); return; }
+      try { await loadDoc(activeDocId, version); render(); } catch (err) { flash(String(err.message || err), "err"); }
+    },
+  });
+  for (const version of (activeDoc.versions || []).slice().reverse()) {
+    const option = el("option", { value: String(version.version) },
+      `v${version.version} · ${new Date(version.created_at).toLocaleString()}`);
+    if (version.version === activeDoc.version) option.selected = true;
+    picker.append(option);
+  }
+
+  return el("div", { class: "studio-stack" },
+    el("div", { class: "studio-row studio-dochead" },
+      el("h3", {}, activeDoc.title || activeDoc.doc_id),
+      el("span", { class: "chip" }, activeDoc.kind || "doc"),
+      el("div", { class: "spacer", style: "flex:1" }),
+      picker,
+      el("button", {
+        type: "button",
+        class: "studio-btn primary",
+        onclick: async () => {
+          if (!activeDoc) return;
+          const content = source.value;
+          docSaving = true;
+          try {
+            savedText.textContent = "SAVING";
+            activeDoc = await sendJSON(`/api/studio/${pid}/documents/${encodeURIComponent(activeDocId)}`, "PUT", {
+              content,
+              title: activeDoc.title,
+              kind: activeDoc.kind,
+            });
+            docDraft = activeDoc.source;
+            docDirty = false;
+            await loadStudio();
+            flash(`Saved v${activeDoc.version}`, "ok");
+            render();
+          } catch (err) { flash(String(err.message || err), "err"); }
+          finally { docSaving = false; }
+        },
+      }, "Save version")),
+    el("div", { class: "studio-docpanes" },
+      el("div", { class: "studio-pane" },
+        el("div", { class: "studio-pane-head" }, "SOURCE"),
+        source),
+      el("div", { class: "studio-pane" },
+        el("div", { class: "studio-pane-head" }, "PREVIEW"),
+        preview)),
+    el("p", { class: "studio-muted" },
+      "Preview renders a safe markdown subset locally; raw HTML is escaped, never executed."),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Channel profile
+// ---------------------------------------------------------------------------
+
+const CHANNEL_FIELDS = [
+  ["name", "Channel name", "text"],
+  ["handle", "Handle", "text"],
+  ["platform", "Primary platform", "text"],
+  ["niche", "Niche", "text"],
+  ["audience", "Audience", "textarea"],
+  ["tone", "Voice / tone", "textarea"],
+  ["languages", "Languages (comma separated)", "text"],
+  ["cadence", "Publishing cadence", "text"],
+  ["notes", "Notes", "textarea"],
+];
+
+function provenanceChip(source) {
+  if (!source || !source.id) return null;
+  const label = source.edited
+    ? `edited copy of reusable “${source.id}”`
+    : `snapshot of reusable “${source.id}”`;
+  return el("span", { class: "chip" }, label);
+}
+
+function renderChannel() {
+  if (!channelDraft) {
+    const profile = (snapshot && snapshot.channel_profile) || {};
+    channelDraft = {
+      ...profile,
+      languages: Array.isArray(profile.languages) ? profile.languages.join(", ") : profile.languages || "",
+    };
+    channelDirty = false;
+  }
+  const source = (snapshot && snapshot.channel_profile && snapshot.channel_profile.library_source) || null;
+  const fields = CHANNEL_FIELDS.map(([key, label, kind]) => {
+    const input = kind === "textarea"
+      ? el("textarea", {
+        class: "studio-input",
+        rows: "3",
+        oninput: (e) => { channelDraft[key] = e.target.value; markChannelDirty(); },
+      })
+      : el("input", {
+        class: "studio-input",
+        oninput: (e) => { channelDraft[key] = e.target.value; markChannelDirty(); },
+      });
+    input.value = channelDraft[key] != null ? channelDraft[key] : "";
+    return el("label", { class: "studio-field" }, el("span", {}, label), input);
+  });
+
+  const saveProject = async () => {
+    const saved = await sendJSON(`/api/studio/${pid}/channel`, "PUT", channelDraft);
+    snapshot.channel_profile = saved;
+    channelDraft = { ...saved, languages: (saved.languages || []).join(", ") };
+    channelDirty = false;
+    return saved;
+  };
+
+  return el("div", { class: "studio-stack" },
+    el("div", { class: "studio-row" },
+      el("h3", {}, "Channel profile"),
+      provenanceChip(source),
+      el("div", { style: "flex:1" }),
+      el("button", {
+        type: "button",
+        class: "studio-btn primary",
+        onclick: async () => {
+          try {
+            await saveProject();
+            flash("Channel profile saved", "ok");
+            render();
+          } catch (err) { flash(String(err.message || err), "err"); }
+        },
+      }, "Save profile"),
+      el("button", {
+        type: "button",
+        class: "studio-btn",
+        onclick: async () => {
+          try {
+            const saved = await saveProject();
+            const reusable = await saveChannelToLibrary(saved);
+            flash(`Stored as reusable channel “${reusable.id}”`, "ok");
+            await refreshLibrary("channels");
+            render();
+          } catch (err) { flash(String(err.message || err), "err"); }
+        },
+      }, "Save to reusable library")),
+    el("p", { class: "studio-muted" },
+      "Project-local snapshot used for research and script context. Copying a reusable profile writes an independent snapshot here; " +
+      "later library edits never change this project, and editing this profile never changes the reusable one."),
+    el("div", { class: "studio-grid" }, fields),
+    el("div", { class: "studio-card" },
+      el("div", { class: "studio-row" },
+        el("h4", {}, "Reusable channel profiles"),
+        el("span", { class: "chip" }, "OpenMontage-wide · .backlot/studio")),
+      el("p", { class: "studio-muted" },
+        "Shared across films on this machine. Copying writes a project snapshot; the project keeps working if the library entry is renamed or removed."),
+      librarySection("channels", "channel profiles", render)),
+  );
+}
+
+function markChannelDirty() {
+  channelDirty = true;
+  setBadge("UNSAVED", "warn");
+}
+
+// ---------------------------------------------------------------------------
+// Competitors
+// ---------------------------------------------------------------------------
+
+function snapshotRow(competitor, take) {
+  const metrics = Object.entries(take.metrics || {})
+    .map(([key, value]) => `${key}: ${value}`).join(" · ");
+  return el("div", { class: "studio-log-row" },
+    el("span", { class: "mono" }, take.taken_at || ""),
+    el("span", {}, take.source || "manual"),
+    metrics ? el("span", { class: "studio-muted" }, metrics) : null,
+    take.notes ? el("span", { class: "studio-muted" }, `— ${take.notes}`) : null);
+}
+
+function renderCompetitors() {
+  const competitors = (snapshot && snapshot.competitors) || [];
+  const cards = competitors.map((competitor) => {
+    const takes = (competitor.snapshots || []).slice().reverse();
+    const metricsInput = el("input", {
+      class: "studio-input",
+      placeholder: "followers=12000, posts=340",
+    });
+    const notesInput = el("input", { class: "studio-input", placeholder: "Snapshot note" });
+    return el("div", { class: "studio-card" },
+      el("div", { class: "studio-row" },
+        el("h4", {}, competitor.name || competitor.id),
+        provenanceChip(competitor.library_source),
+        competitor.url ? el("a", { class: "chip", href: competitor.url, target: "_blank", rel: "noreferrer" }, "open") : null,
+        el("div", { style: "flex:1" }),
+        el("button", {
+          type: "button",
+          class: "studio-btn",
+          onclick: async () => {
+            const payload = {
+              name: competitor.name, url: competitor.url,
+              tags: competitor.tags, notes: competitor.notes,
+              snapshots: competitor.snapshots || [],
+            };
+            try {
+              const source = competitor.library_source;
+              let reusable;
+              if (source && source.id) {
+                const overwrite = window.confirm(
+                  `Update the reusable profile “${source.id}” with this project's values?\n\n` +
+                  "Other films that already copied it keep their own snapshots.",
+                );
+                reusable = overwrite
+                  ? await sendJSON(`/api/studio-library/competitors/${encodeURIComponent(source.id)}`, "PUT", payload)
+                  : await sendJSON("/api/studio-library/competitors", "POST", payload);
+              } else {
+                reusable = await sendJSON("/api/studio-library/competitors", "POST", payload);
+              }
+              await refreshLibrary("competitors");
+              flash(`Stored as reusable competitor “${reusable.id}”`, "ok");
+              render();
+            } catch (err) { flash(String(err.message || err), "err"); }
+          },
+        }, "Save to library"),
+        el("button", {
+          type: "button",
+          class: "studio-btn danger",
+          onclick: async () => {
+            if (!window.confirm(`Delete ${competitor.name || competitor.id}?`)) return;
+            try {
+              await api(`/api/studio/${pid}/competitors/${encodeURIComponent(competitor.id)}`, { method: "DELETE" });
+              await loadStudio();
+              flash("Competitor removed", "ok");
+              render();
+            } catch (err) { flash(String(err.message || err), "err"); }
+          },
+        }, "Delete")),
+      (competitor.tags || []).length
+        ? el("div", { class: "studio-pills" }, competitor.tags.map((tag) => el("span", { class: "chip" }, tag)))
+        : null,
+      competitor.notes ? el("p", { class: "studio-muted" }, competitor.notes) : null,
+      el("div", { class: "studio-subtitle" }, `Snapshots (${takes.length})`),
+      ...takes.slice(0, 6).map((take) => snapshotRow(competitor, take)),
+      el("div", { class: "studio-row" },
+        metricsInput,
+        notesInput,
+        el("button", {
+          type: "button",
+          class: "studio-btn",
+          onclick: async () => {
+            const metrics = {};
+            for (const part of metricsInput.value.split(",")) {
+              const [key, value] = part.split("=");
+              if (key && value != null && value.trim() !== "" && !Number.isNaN(Number(value))) {
+                metrics[key.trim()] = Number(value);
+              }
+            }
+            try {
+              await sendJSON(`/api/studio/${pid}/competitors/${encodeURIComponent(competitor.id)}/snapshots`, "POST", {
+                metrics,
+                notes: notesInput.value,
+                source: "manual",
+              });
+              await loadStudio();
+              flash("Snapshot recorded", "ok");
+              render();
+            } catch (err) { flash(String(err.message || err), "err"); }
+          },
+        }, "Add snapshot")),
+    );
+  });
+
+  const name = el("input", { class: "studio-input", placeholder: "Competitor name" });
+  const url = el("input", { class: "studio-input", placeholder: "https://…" });
+  const notes = el("input", { class: "studio-input", placeholder: "Why they matter" });
+  const tags = el("input", { class: "studio-input", placeholder: "tags, comma separated" });
+
+  return el("div", { class: "studio-stack" },
+    el("p", { class: "studio-muted" },
+      "Manual competitor profiles with timestamped metric snapshots. Stored in the project; nothing is fetched automatically."),
+    el("div", { class: "studio-card" },
+      el("h4", {}, "Add competitor"),
+      el("div", { class: "studio-grid" }, name, url, notes, tags),
+      el("div", { class: "studio-row" },
+        el("button", {
+          type: "button",
+          class: "studio-btn primary",
+          onclick: async () => {
+            try {
+              const created = await sendJSON(`/api/studio/${pid}/competitors`, "POST", {
+                name: name.value, url: url.value, notes: notes.value, tags: tags.value,
+              });
+              await loadStudio();
+              flash(`Competitor “${created.name || created.id}” added`, "ok");
+              render();
+            } catch (err) { flash(String(err.message || err), "err"); }
+          },
+        }, "Add"),
+        el("button", {
+          type: "button",
+          class: "studio-btn",
+          onclick: async () => {
+            try {
+              const created = await sendJSON(`/api/studio/${pid}/competitors`, "POST", {
+                name: name.value, url: url.value, notes: notes.value, tags: tags.value,
+              });
+              const reusable = await sendJSON("/api/studio-library/competitors", "POST", {
+                id: created.id,
+                name: created.name,
+                url: created.url,
+                notes: created.notes,
+                tags: created.tags,
+                snapshots: created.snapshots || [],
+              });
+              await refreshLibrary("competitors");
+              await loadStudio();
+              flash(`Stored as reusable competitor “${reusable.id}”`, "ok");
+              render();
+            } catch (err) { flash(String(err.message || err), "err"); }
+          },
+        }, "Add + reusable"))),
+    ...cards,
+    el("div", { class: "studio-card" },
+      el("div", { class: "studio-row" },
+        el("h4", {}, "Reusable competitor profiles"),
+        el("span", { class: "chip" }, "OpenMontage-wide · .backlot/studio")),
+      el("p", { class: "studio-muted" },
+        "Shared across films on this machine. Copying writes an independent project snapshot with library provenance; later library edits never change this project."),
+      librarySection("competitors", "competitor profiles", render)),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Narration: bilingual line table + local mic takes
+// ---------------------------------------------------------------------------
+
+const PREFERRED_MIME = [
+  "audio/webm;codecs=opus",
+  "audio/webm",
+  "audio/ogg;codecs=opus",
+  "audio/mp4",
+  "audio/wav",
+];
+
+function pickMime() {
+  if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return "";
+  for (const mime of PREFERRED_MIME) {
+    if (MediaRecorder.isTypeSupported(mime)) return mime;
+  }
+  return "";
+}
+
+function takeMediaPath(lineId, take) {
+  const filename = String(take.media_path || "").split("/").pop();
+  return `/api/studio/${pid}/takes/${encodeURIComponent(lineId)}/${encodeURIComponent(filename)}`;
+}
+
+let playerAudio = null;
+let playerURL = null;
+async function playTake(lineId, take) {
+  try {
+    // The token must not appear in a URL, so fetch the take with the header
+    // and play the resulting object URL.
+    const res = await fetch(takeMediaPath(lineId, take), { headers: authHeaders() });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    const blob = await res.blob();
+    if (!playerAudio) playerAudio = new Audio();
+    if (playerURL) URL.revokeObjectURL(playerURL);
+    playerURL = URL.createObjectURL(blob);
+    playerAudio.pause();
+    playerAudio.src = playerURL;
+    await playerAudio.play();
+  } catch (err) {
+    flash(`Playback failed: ${err.message}`, "err");
+  }
+}
+
+async function startRecording(line) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+    flash("Microphone capture is unavailable in this browser", "warn");
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mime = pickMime();
+    const mediaRecorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    const chunks = [];
+    recorder = { lineId: line.line_id, mediaRecorder, chunks, startedAt: performance.now(), stream };
+    mediaRecorder.ondataavailable = (event) => { if (event.data && event.data.size) chunks.push(event.data); };
+    mediaRecorder.onstop = () => finishRecording(line.line_id);
+    mediaRecorder.start();
+    flash(`Recording ${line.line_id}`, "warn");
+    render();
+  } catch (err) {
+    flash(`Microphone blocked: ${err.message || err}`, "err");
+  }
+}
+
+async function finishRecording(lineId) {
+  const current = recorder;
+  recorder = null;
+  if (!current) return;
+  try {
+    current.stream.getTracks().forEach((track) => track.stop());
+  } catch { /* already stopped */ }
+  const duration = Math.max(0, (performance.now() - current.startedAt) / 1000);
+  const mime = current.mediaRecorder.mimeType || "audio/webm";
+  const blob = new Blob(current.chunks, { type: mime.split(";")[0] });
+  if (!blob.size) { flash("No audio captured", "warn"); render(); return; }
+  try {
+    await api(`/api/studio/${pid}/narration/${encodeURIComponent(lineId)}/takes`, {
+      method: "POST",
+      headers: {
+        "Content-Type": mime,
+        "X-Take-Duration-Seconds": duration.toFixed(3),
+        "X-Take-Label": `retake ${new Date().toLocaleTimeString()}`,
+      },
+      body: blob,
+    });
+    narration = await api(`/api/studio/${pid}/narration`);
+    applyNarration(narration);
+    flash(`Take saved for ${lineId}`, "ok");
+  } catch (err) {
+    flash(`Upload failed: ${err.message || err}`, "err");
+  }
+  render();
+}
+
+function stopRecording() {
+  if (!recorder) return;
+  try { recorder.mediaRecorder.stop(); } catch { recorder = null; render(); }
+}
+
+function takeChips(line) {
+  const takes = line.takes || [];
+  if (!takes.length) return el("span", { class: "studio-muted" }, "no takes");
+  const wrap = el("div", { class: "studio-takes" });
+  takes.slice().reverse().forEach((take, index) => {
+    const number = takes.length - index;
+    wrap.append(el("span", {
+      class: `studio-take${take.selected ? " on" : ""}`,
+      title: `${take.created_at} · ${take.duration_seconds != null ? take.duration_seconds + "s" : "duration unknown"}`,
+    },
+      el("button", {
+        type: "button", class: "st-play", title: "Play take",
+        onclick: () => playTake(line.line_id, take),
+      }, "▶"),
+      el("button", {
+        type: "button", class: "st-pick", title: "Use this take",
+        onclick: async () => {
+          try {
+            const updated = await api(
+              `/api/studio/${pid}/narration/${encodeURIComponent(line.line_id)}/takes/${encodeURIComponent(take.take_id)}/select`,
+              { method: "POST" },
+            );
+            Object.assign(line, updated);
+            if (narration) narration.lines = narration.lines.map((l) => (l.line_id === line.line_id ? line : l));
+            flash(`Take ${number} selected`, "ok");
+            render();
+          } catch (err) { flash(String(err.message || err), "err"); }
+        },
+      }, `T${number}`),
+      el("button", {
+        type: "button", class: "st-del", title: "Delete take",
+        onclick: async () => {
+          if (!window.confirm("Delete this take?")) return;
+          try {
+            const updated = await api(
+              `/api/studio/${pid}/narration/${encodeURIComponent(line.line_id)}/takes/${encodeURIComponent(take.take_id)}`,
+              { method: "DELETE" },
+            );
+            Object.assign(line, updated);
+            flash("Take deleted", "ok");
+            render();
+          } catch (err) { flash(String(err.message || err), "err"); }
+        },
+      }, "✕"),
+    ));
+  });
+  return wrap;
+}
+
+function narrationTargetCell(line) {
+  const editable = narration && narration.editable === true;
+  const input = el("textarea", {
+    class: "studio-input st-target-input",
+    rows: "2",
+    "aria-label": `Translated text for line ${line.line_id}`,
+    placeholder: editable ? "Add the translation" : "Translation editing unavailable",
+    readonly: editable ? null : "readonly",
+    oninput: (e) => {
+      if (!narrationDraft) return;
+      narrationDraft.texts[line.line_id] = e.target.value;
+      if (e.target.value !== (narrationDraft.base[line.line_id] || "")) markNarrationDirty();
+      else if (!Object.keys(narrationDraft.texts).some((id) => narrationDraft.texts[id] !== (narrationDraft.base[id] || ""))) {
+        narrationDirty = false;
+        setBadge("READY");
+      }
+    },
+  });
+  input.value = narrationDraft && narrationDraft.texts[line.line_id] != null
+    ? narrationDraft.texts[line.line_id]
+    : line.translated_text || "";
+  return input;
+}
+
+function narrationRow(line) {
+  const recording = recorder && recorder.lineId === line.line_id;
+  const recButton = el("button", {
+    type: "button",
+    class: `studio-btn${recording ? " danger" : ""}`,
+    onclick: () => (recording ? stopRecording() : startRecording(line)),
+  }, recording ? "■ Stop" : "● Record");
+
+  return el("tr", { class: recording ? "recording" : "" },
+    el("td", { class: "mono" }, line.line_id),
+    el("td", { class: "st-source" }, line.source_text || "—"),
+    el("td", { class: "st-target" }, narrationTargetCell(line)),
+    el("td", { class: "st-direction" },
+      [line.speaker, line.direction].filter(Boolean).join(" · ") || "—"),
+    el("td", {}, recButton),
+    el("td", {}, takeChips(line)),
+  );
+}
+
+function narrationChanges() {
+  if (!narrationDraft) return [];
+  return (narration.lines || [])
+    .filter((line) => (narrationDraft.texts[line.line_id] || "") !== (line.translated_text || ""))
+    .map((line) => ({
+      line_id: line.line_id,
+      translated_text: narrationDraft.texts[line.line_id] || "",
+    }));
+}
+
+async function saveNarration() {
+  if (!narrationDraft || narrationSaving) return;
+  const changes = narrationChanges();
+  const targetLanguage = narrationDraft.targetLanguage.trim();
+  const languageChanged = targetLanguage !== narrationDraft.baseTargetLanguage;
+  if (!changes.length && !languageChanged) {
+    narrationDirty = false;
+    setBadge("READY");
+    render();
+    return;
+  }
+  narrationSaving = true;
+  narrationError = "";
+  flash("SAVING", "warn");
+  try {
+    const saved = await sendJSON(`/api/studio/${pid}/narration`, "PUT", {
+      expected_digest: narrationDraft.digest,
+      target_language: targetLanguage,
+      lines: changes,
+    });
+    narrationSaving = false;
+    narrationDirty = false;
+    applyNarration(saved);
+    // The artifact write invalidates any rendered review fingerprint; refresh
+    // the aggregate so the Progress tab shows the revision now on disk.
+    try { await loadStudio(); } catch { /* keep the saved narration on screen */ }
+    const parts = [];
+    if (changes.length) parts.push(`${changes.length} translation${changes.length === 1 ? "" : "s"}`);
+    if (languageChanged) parts.push(`target language ${targetLanguage || "cleared"}`);
+    flash(`Saved ${parts.join(" · ")}`, "ok");
+  } catch (err) {
+    narrationSaving = false;
+    narrationError = String(err.message || err);
+    flash("TRANSLATIONS NOT SAVED", "err");
+  }
+  render();
+}
+
+async function reloadNarration() {
+  if (narrationDirty && !window.confirm("Discard unsaved translation edits and reload from disk?")) return;
+  try {
+    const fresh = await api(`/api/studio/${pid}/narration`);
+    narrationDirty = false;
+    applyNarration(fresh);
+    flash("Narration reloaded", "ok");
+  } catch (err) {
+    narrationError = String(err.message || err);
+    flash("Reload failed", "err");
+  }
+  render();
+}
+
+function renderNarration() {
+  if (!narration) return el("div", { class: "studio-muted" }, "Loading narration…");
+  if (!narration.found) {
+    return el("div", { class: "studio-empty" },
+      el("p", {}, "No narration_lines artifact yet."),
+      el("p", { class: "studio-muted" },
+        "Backlot reads projects/<id>/artifacts/narration_lines.json (or the narration_lines checkpoint artifact) when the pipeline produces it. " +
+        "Recorded takes are stored now and attach to each line id automatically."));
+  }
+  if (!narrationDraft) resetNarrationDraft();
+  const editable = narration.editable === true;
+  const languageInput = el("input", {
+    class: "studio-input st-language-input",
+    "aria-label": "Target language for this narration artifact",
+    placeholder: "e.g. es-MX",
+    readonly: editable ? null : "readonly",
+    oninput: (e) => {
+      narrationDraft.targetLanguage = e.target.value;
+      if (e.target.value.trim() !== narrationDraft.baseTargetLanguage) markNarrationDirty();
+    },
+  });
+  languageInput.value = narrationDraft.targetLanguage;
+  const header = el("tr", {},
+    el("th", {}, "Line"), el("th", {}, "Source"), el("th", {}, "Translation"),
+    el("th", {}, "Direction"), el("th", {}, "Capture"), el("th", {}, "Takes"));
+  const rows = (narration.lines || []).map(narrationRow);
+  return el("div", { class: "studio-stack" },
+    el("div", { class: "studio-row" },
+      el("h3", {}, narration.title || "Narration lines"),
+      el("span", { class: "chip" }, `${narration.line_count} lines`),
+      narration.source_language ? el("span", { class: "chip" }, narration.source_language) : null,
+      el("label", { class: "studio-field st-language-field" }, el("span", {}, "Target language"), languageInput),
+      el("div", { style: "flex:1" }),
+      recorder ? el("span", { class: "studio-live" }, el("span", { class: "dot" }), "RECORDING") : null),
+    editable ? null : el("p", { class: "studio-muted" },
+      `Translation editing is unavailable: ${narration.edit_blocked_reason || "the canonical narration_lines artifact is not editable"}.`),
+    narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null,
+    el("div", { class: "studio-row" },
+      el("button", {
+        type: "button",
+        class: "studio-btn primary",
+        disabled: !editable || narrationSaving ? "disabled" : null,
+        onclick: saveNarration,
+      }, narrationSaving ? "Saving…" : "Save translations"),
+      el("button", {
+        type: "button",
+        class: "studio-btn",
+        disabled: narrationSaving ? "disabled" : null,
+        onclick: reloadNarration,
+      }, "Reload from disk"),
+      narrationDirty ? el("span", { class: "studio-inline-status" }, "Unsaved translation edits") : null),
+    el("p", { class: "studio-muted" },
+      "Translations save to projects/<id>/artifacts/narration_lines.json (the artifact's single target language), bound to the revision shown here. " +
+      "Recording happens locally in your browser and uploads only to this loopback server; takes are saved per line id under projects/<id>/narration_takes/."),
+    el("div", { class: "studio-tablewrap" },
+      el("table", { class: "studio-table" }, el("thead", {}, header), el("tbody", {}, rows))),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Render
+// ---------------------------------------------------------------------------
+
+function renderDocumentSide() {
+  const side = el("div", { class: "studio-docside", "data-studio-doclist": "1" });
+  side.append(renderDocumentList());
+  const artifacts = renderSetupArtifacts();
+  if (artifacts) side.append(artifacts);
+  return side;
+}
+
+// Rebuild the Documents side column in place (list + setup artifacts) while the
+// editor pane keeps its textarea, caret, and unsaved bytes.
+function spliceDocumentSide(host) {
+  const fresh = renderDocumentSide();
+  host.replaceChildren(...fresh.childNodes);
+}
+
+let projectShellSignature = "";
+
+function renderProjectShell() {
+  const title = (boardState && boardState.title) || projectId;
+  const series = boardState && boardState.series;
+  document.title = `Backlot — ${title} · Studio`;
+  // Background refreshes call render() often; only rebuild the shell when the
+  // identity actually changed so a focused tab link keeps its focus.
+  const signature = JSON.stringify({ projectId, title, series });
+  if (signature === projectShellSignature) return;
+  projectShellSignature = signature;
+  titleEl.textContent = title;
+  projectIdLabel.textContent = projectId;
+  crumbsHost.innerHTML = "";
+  crumbsHost.append(projectBreadcrumb(projectId, title, { series }));
+  projectTabsHost.innerHTML = "";
+  projectTabsHost.append(projectViewTabs(projectId, "studio", { series }));
+}
+
+function render() {
+  renderProjectShell();
+  renderTabs();
+  const nodes = [];
+  if (tab === "overview") {
+    const host = el("div", { "data-studio-progress": "1" });
+    host.append(renderOverview());
+    nodes.push(host);
+  }
+  if (tab === "documents") {
+    nodes.push(el("div", { class: "studio-docgrid" }, renderDocumentSide(), renderDocumentEditor()));
+  }
+  if (tab === "channel") nodes.push(renderChannel());
+  if (tab === "competitors") nodes.push(renderCompetitors());
+  if (tab === "narration") nodes.push(renderNarration());
+  view.innerHTML = "";
+  view.append(...nodes.filter(Boolean));
+  showActivityNotice();
+}
+
+async function boot() {
+  tab = tabFromHash();
+  if (!TOKEN) {
+    view.append(el("div", { class: "studio-empty" }, "Missing Backlot session token. Reload this page from the Backlot server."));
+    return;
+  }
+  try {
+    await Promise.all([loadStudio(), loadBoard()]);
+  } catch (err) {
+    view.innerHTML = "";
+    view.append(el("div", { class: "studio-empty" }, `STUDIO UNAVAILABLE — ${err.message || err}`));
+    return;
+  }
+  render();
+  startBackgroundRefresh();
+}
+
+window.addEventListener("hashchange", () => {
+  const next = tabFromHash();
+  if (next !== tab) switchTab(next, { push: false });
+});
+
+window.addEventListener("beforeunload", (event) => {
+  if (deleteSucceeded) return;
+  if (isDirty() || recorder) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+});
+
+boot();

@@ -1,0 +1,127 @@
+# Proposal Director — OpenMontage Studio Pipeline
+
+## When to Use
+
+You are the proposal stage of an `openmontage-studio` film. You have a validated
+`research_brief`, a channel profile, competitor context, and a scripted topic.
+Your job is to present genuinely different concepts, an honest production plan
+and cost, and to lock the runtime before any media generation.
+
+This is the first human gate. Nothing is generated or spent before the user
+approves.
+
+## Prerequisites
+
+| Layer | Resource | Purpose |
+|-------|----------|---------|
+| Schema | `schemas/artifacts/proposal_packet.schema.json` | Artifact validation |
+| Schema | `schemas/artifacts/decision_log.schema.json` | Decision audit trail |
+| Prior artifact | `research_brief` | Grounding for every concept |
+| Registry | `registry.provider_menu_summary()` | Real capability envelope |
+| Meta | `skills/meta/taste-direction.md` | Design read and taste dials |
+| Meta | `skills/meta/reviewer.md` | Self-review before checkpoint |
+
+## Runtime Selection (required field — `render_runtime`)
+
+Proposals must lock both a `renderer_family` (creative grammar) and a
+`render_runtime` (technical engine).
+
+**Mandatory workflow — present both runtimes, do not silently default:**
+
+1. Query `video_compose.get_info()["render_engines"]`.
+2. If both `remotion` and `hyperframes` are available, present both in plain
+   language for this brief: what each is best at, its honest tradeoff, and your
+   recommendation with the reason.
+3. If only one is available, say so explicitly and proceed with it.
+4. Wait for explicit user approval. Do not write `render_runtime` into
+   `proposal_packet.production_plan` before approval.
+5. Log a `render_runtime_selection` decision in `decision_log` with both
+   runtimes in `options_considered` (plus `ffmpeg` when it was realistic), the
+   user's pick as `selected`, and the rationale as `reason`. An unavailable
+   runtime is recorded as rejected with
+   `rejected_because: "runtime not available on this machine"`.
+
+A `render_runtime_selection` decision with only one option considered while both
+were available is a CRITICAL reviewer finding.
+
+Also present and log the **composition mode** (`composition_mode` decision:
+`templated` vs `atelier`) as its own choice, and resolve the **music plan**
+before the gate — check `registry.get_by_capability("music_library")`,
+`get_by_capability("music_search")`, and `get_by_capability("music_generation")`,
+then let the user pick a library track, bring their own, generate one, or go
+without.
+
+## Process
+
+### Step 1: Absorb the research
+
+Read every angle, data point, and audience question. Note which findings best
+support each candidate concept, and which findings the user was most interested
+in.
+
+### Step 2: Run preflight
+
+Run `registry.provider_menu_summary()` once. Record the real numbers: which
+capability families are configured, which are blocked, and which setup offers
+would change the plan. The production plan must reflect this envelope, not an
+aspirational one.
+
+### Step 3: Design 3+ concepts
+
+Each concept needs an id, a specific title, a hook under 20 words, a narrative
+structure, a visual approach, a target audience and platform, a duration, key
+points, a core message, a call to action, and `grounded_in` references to the
+research. Concepts must differ in structure, hook, or audience — three variations
+of one idea is a review failure.
+
+### Step 4: Build the production plan
+
+Map the stages to actual tools, with a role and an availability flag per tool.
+Include `delivery_promise` (`promise_type`, `motion_required`, `tone_mode`,
+`quality_floor`), `renderer_family`, `render_runtime`, `composition_mode`,
+`music_source`, and `voice_selection` with its delivery style and pacing policy.
+
+### Step 5: Build the cost estimate
+
+Itemize every paid call with tool, operation, quantity, and estimated cost.
+State the budget verdict. Show alternative paths at different price and quality
+points, and name concrete savings options if the plan is near or over budget.
+
+### Step 6: Assemble the approval gate
+
+Set `approval.status: "pending"` until the user decides. Present the concepts,
+the plan, the cost, and the runtime choice in one message, with your
+recommendation and its reasoning.
+
+### Step 7: Gate
+
+Write `checkpoint_proposal.json` with `status: "awaiting_human"`,
+`artifacts.proposal_packet`, and `artifacts.decision_log`, then end the turn.
+The Studio Progress tab and the chat path both record approval; both write
+`human_approved: true` and `metadata.approval_recorded_via`.
+
+The proposal checkpoint can only complete with `approval.status` set to
+`approved` or `approved_with_changes`, and only then may `render_runtime` be
+written. A pending proposal keeps the runtime unset.
+
+## Quality Checklist
+
+- [ ] At least 3 concepts, genuinely different
+- [ ] Every concept grounded in named research findings
+- [ ] Production plan matches the preflight envelope
+- [ ] Cost itemized; budget verdict stated
+- [ ] Both runtimes presented and the choice logged
+- [ ] Composition mode presented and logged
+- [ ] Music plan resolved, not deferred
+- [ ] Voice selection names delivery style and pacing policy
+- [ ] `proposal_packet` and `decision_log` validate against their schemas
+- [ ] Checkpoint is `awaiting_human`; turn ends at the gate
+
+## Failure Handling
+
+| Situation | Action |
+|-----------|--------|
+| Only one runtime available | Proceed with it, say so, log the other as unavailable |
+| No music source configured | Say so at proposal; do not surface it later at assets |
+| Budget too low for the concept | Present the cheaper alternative path with its quality cost |
+| User rejects all concepts | Re-run with new directions; archive the old checkpoint |

@@ -1,4 +1,4 @@
-# Backlot — the living storyboard
+﻿# Backlot — the living storyboard
 
 A read-only local board that shows a production happening: pipeline stages
 lighting up, the script as a screenplay page, the scene plan as a filmstrip
@@ -43,6 +43,22 @@ python scripts/backlot_simulate_run.py          # live demo run (~1 min)
 python -m backlot open backlot-demo-run
 ```
 
+## Navigating one project
+
+Library → project is one workspace with two views, and both pages say so:
+
+- `/p/<id>` — **Overview**: the existing board (stage rail, script, storyboard,
+  review gates).
+- `/studio/<id>` — **Studio**: Workflow, Documents, Channel, Competitors, and
+  Narration. These are Studio sections, not separate projects.
+
+Both pages carry the same breadcrumb (`Backlot / Library / <project title>`),
+the project title and id, a prominent Overview/Studio tab pair, and a
+**Back to project library** link. Library cards expose two explicit actions —
+**Open project** (board) and **Continue workflow** (Studio) — and the title
+links to the board. New videos are still started by the setup workflow in
+chat; Backlot tracks the project once it exists and does not launch it.
+
 ## Series
 
 Several projects can be episodes of one show. Add an optional `series` label
@@ -60,5 +76,34 @@ to each episode's `project.json` (or pass `series=` to
 
 Projects without `series` (including older projects with no `project.json`)
 show as loose cards, exactly as before.
+
+## Deleting a project
+
+A project can be deleted permanently from its Studio page (Workflow tab,
+"Danger zone"). The confirmation dialog names the exact project id, lists what
+is destroyed (renders, assets, documents, gate history, narration takes), makes
+you type the id, and requires a separate acknowledgement checkbox. The library
+has no delete control; there is no undo, trash, or archive step.
+
+Server side, `DELETE /api/studio/<project-id>` is a guarded Studio write. It
+requires the Backlot session token and a loopback Origin, a JSON body of
+`{"confirm_project_id": "<exact id>", "acknowledge_permanent_delete": true}`,
+and an existing direct child of the projects root. The handler refuses `.`/`..`,
+separators, drive syntax, reserved names (`exports`, `.backlot`, `_*`, Windows
+device names), symlinked or junctioned roots and projects, nested links inside
+the tree, anything whose resolved parent is not the resolved root, and module
+source directories. Only then does it call `shutil.rmtree` on that one folder
+and invalidate its summary.
+
+Manual equivalent, deleting only a single project folder under
+`lib.paths.PROJECTS_DIR` (default `<module>/projects`, overridable with
+`OPENMONTAGE_PROJECTS_DIR`):
+
+```bash
+rm -rf "<PROJECTS_DIR>/<project-id>"
+```
+
+Never point that at `PROJECTS_DIR` itself, `.backlot/`, `exports/`, or the
+module root.
 
 Design doc: `internal/design/LIVING_STORYBOARD.md`.

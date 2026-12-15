@@ -1,0 +1,308 @@
+name: openmontage-studio
+version: "1.0"
+description: >
+  OpenMontage Studio film pipeline. Plans one film from a channel profile and
+  competitor research, gates the proposal, script, scene plan, narration lines,
+  and assets, then edits, composes, and exports a local deliverable. Narration
+  is a first-class artifact: each spoken line is recorded or voiced per language
+  in Backlot, so one revised line is re-recorded without discarding the rest.
+  This pipeline is additive; it changes no existing manifest or canonical schema.
+category: custom
+stability: beta
+
+default_checkpoint_policy: guided
+
+# Reference video input support
+reference_input:
+  supported: false
+
+extensions:
+  custom_scripts: true
+  custom_playbooks: true
+  custom_skills: true
+  custom_tools: false
+
+required_skills:
+  - pipelines/openmontage-studio/executive-producer
+  - pipelines/openmontage-studio/research-director
+  - pipelines/openmontage-studio/proposal-director
+  - pipelines/openmontage-studio/script-director
+  - pipelines/openmontage-studio/scene-director
+  - pipelines/openmontage-studio/narration-director
+  - pipelines/openmontage-studio/asset-director
+  - pipelines/openmontage-studio/edit-director
+  - pipelines/openmontage-studio/compose-director
+  - pipelines/openmontage-studio/publish-director
+  - meta/reviewer
+  - meta/checkpoint-protocol
+  - meta/taste-direction
+  - meta/voice-performance-director
+
+orchestration:
+  mode: executive-producer
+  skill: pipelines/openmontage-studio/executive-producer
+  budget_default_usd: 2.00
+  max_revisions_per_stage: 3
+  max_send_backs: 3
+  max_wall_time_minutes: 45
+
+compatible_playbooks:
+  recommended:
+    - clean-professional
+    - premium-minimalist
+  also_works:
+    - flat-motion-graphics
+    - minimalist-diagram
+  custom_allowed: true
+
+metadata:
+  workflow: backlot-studio
+  delivery: local_export_only
+  document_store: backlot_studio
+  narration_artifact: narration_lines
+  paid_voice_consent: per_revision_and_voice
+
+stages:
+  # ── Pre-production ──────────────────────────────────────────────
+
+  - name: research
+    skill: pipelines/openmontage-studio/research-director
+    produces:
+      - research_brief
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Channel profile and competitor context were read before searching
+      - At least 3 existing pieces are mapped with sources
+      - Data points are specific, dated, and sourced rather than vague
+      - Audience questions come from real comments, forums, or reviews
+      - At least 3 genuinely different angles are grounded in findings
+    success_criteria:
+      - Schema-valid research_brief with at least 3 data_points
+      - At least 5 sources cited with URLs
+      - At least 3 angles_discovered, each with grounded_in references
+      - The readable research document is versioned in Backlot
+
+  - name: proposal
+    skill: pipelines/openmontage-studio/proposal-director
+    required_artifacts_in:
+      - research_brief
+    produces:
+      - proposal_packet
+      - decision_log
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - Concept options are genuinely different in structure, hook, and audience
+      - Each concept is grounded in research findings, not generic claims
+      - Production plan reflects the preflight capability envelope
+      - Cost estimate is itemized and honest about paid providers
+      - Both composition runtimes are presented before render_runtime is locked
+      - Music plan is explicit (library, search, generated, or none)
+      - Rendered review fingerprint is shown before the gate
+    success_criteria:
+      - Schema-valid proposal_packet with at least 3 concept_options
+      - selected_concept references a valid concept_id
+      - cost_estimate line_items carry per-tool costs and a budget verdict
+      - approval.status is "approved" or "approved_with_changes" before proceeding
+      - decision_log records render_runtime_selection, concept_selection, and music_source
+
+  - name: script
+    skill: pipelines/openmontage-studio/script-director
+    required_artifacts_in:
+      - proposal_packet
+    optional_artifacts_in:
+      - research_brief
+    produces:
+      - script
+    tools_available:
+      - llm_selector
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - Word count matches the approved concept duration target
+      - Narrative arc holds from hook to landing
+      - Speaker directions and delivery cues are present for voicing
+      - Every factual claim carries a source_ref
+      - Script stays monolingual; translations belong to narration_lines
+    success_criteria:
+      - Schema-valid script with enhancement_cues per section
+      - Total duration matches the selected concept target within 10%
+      - Readable script document versioned in Backlot with a change note
+
+  # ── Production ──────────────────────────────────────────────────
+
+  - name: scene_plan
+    skill: pipelines/openmontage-studio/scene-director
+    required_artifacts_in:
+      - script
+    optional_artifacts_in:
+      - proposal_packet
+    produces:
+      - scene_plan
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - Full approved script duration is covered with no gaps
+      - No three consecutive scenes share the same visual treatment
+      - Every required_asset is feasible with the approved tool path
+      - Scenes reference the approved render_runtime and playbook
+      - Scene ids are stable and match the script sections they carry
+    success_criteria:
+      - Schema-valid scene_plan with required_assets per scene
+      - At least 3 different scene types used
+      - Readable scene plan document versioned in Backlot
+
+  - name: narration_lines
+    skill: pipelines/openmontage-studio/narration-director
+    required_artifacts_in:
+      - script
+      - scene_plan
+    optional_artifacts_in:
+      - proposal_packet
+    produces:
+      - narration_lines
+    tools_available:
+      - llm_selector
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - One entry per spoken line per delivered language
+      - Every line has a stable line_id and a scene_id from the scene plan
+      - Source and translated text match the approved script revision
+      - Voice direction and caption direction are present where they matter
+      - Backlot Narration tab renders the same line count and languages
+      - A paid voice batch has its own exact revision and voice consent
+    success_criteria:
+      - Schema-valid narration_lines artifact with source_language and target_language
+      - No duplicate line_id across lines or languages
+      - Every line's source_text matches its script section text
+      - narration lines document versioned in Backlot
+
+  - name: assets
+    skill: pipelines/openmontage-studio/asset-director
+    required_artifacts_in:
+      - scene_plan
+      - narration_lines
+    optional_artifacts_in:
+      - proposal_packet
+      - script
+    produces:
+      - asset_manifest
+    optional_tools:
+      - image_selector
+      - video_selector
+      - tts_selector
+      - music_gen
+      - frame_sampler
+      - transcriber
+    tools_available:
+      - image_selector
+      - video_selector
+      - tts_selector
+      - music_gen
+      - frame_sampler
+      - transcriber
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - All asset files exist on disk and resolve from the manifest
+      - Narration audio covers every approved narration line
+      - Recorded takes are selected per line; synthetic audio matches its consent
+      - Image and clip style is consistent across scenes
+      - Total spend stays inside the approved budget
+      - Rights and provenance are recorded per asset
+    success_criteria:
+      - Schema-valid asset_manifest with every required asset present
+      - Every file path resolves to an existing file under the project
+      - Every paid asset maps to an approved line item
+
+  - name: edit
+    skill: pipelines/openmontage-studio/edit-director
+    required_artifacts_in:
+      - scene_plan
+      - asset_manifest
+    optional_artifacts_in:
+      - script
+      - narration_lines
+    produces:
+      - edit_decisions
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Every cut references a valid asset from the manifest
+      - render_runtime is carried unchanged from the approved proposal
+      - Narration timing follows the approved narration lines
+      - Subtitles and music ducking are configured
+      - No timeline gaps or overlaps
+    success_criteria:
+      - Schema-valid edit_decisions
+      - Full video duration covered
+      - Edit decisions cite the approved runtime and playbook
+
+  - name: compose
+    skill: pipelines/openmontage-studio/compose-director
+    required_artifacts_in:
+      - edit_decisions
+      - asset_manifest
+    optional_artifacts_in:
+      - scene_plan
+      - narration_lines
+    produces:
+      - render_report
+      - final_review
+    required_tools:
+      - video_compose
+      - audio_mixer
+    optional_tools:
+      - video_stitch
+      - subtitle_gen
+    tools_available:
+      - video_compose
+      - video_stitch
+      - audio_mixer
+      - subtitle_gen
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Output video exists, plays, and matches the approved render_runtime
+      - Duration is within 5% of the approved target
+      - Narration is audible and balanced against music
+      - No silent runtime or fallback swap
+      - final_review checks the actual rendered file
+    success_criteria:
+      - Schema-valid render_report with output paths
+      - Schema-valid final_review with status pass
+      - Output file passes an ffprobe validation
+
+  - name: publish
+    skill: pipelines/openmontage-studio/publish-director
+    required_artifacts_in:
+      - render_report
+      - final_review
+    optional_artifacts_in:
+      - proposal_packet
+      - edit_decisions
+    produces:
+      - publish_log
+    tools_available:
+      - export_bundle
+      - subtitle_gen
+    optional_tools:
+      - subtitle_gen
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - Final export is the exact reviewed render, not a re-render
+      - Export package holds video, narration audio, subtitle file, and metadata
+      - Delivery stays local; no external platform upload
+      - Export path, duration, resolution, and size are reported
+      - publish_log records the local export entry and its path
+    success_criteria:
+      - Schema-valid publish_log with a local exported entry
+      - Export file exists and passes ffprobe validation
+      - The export gate holds an explicit approval for this exact file

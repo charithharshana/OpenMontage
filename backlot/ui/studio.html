@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Backlot Studio</title>
+<link rel="stylesheet" href="/ui/board.css">
+<link rel="stylesheet" href="/ui/studio.css">
+</head>
+<body>
+<div class="wrap studio-wrap" id="studio">
+  <header class="slate studio-slate">
+    <div class="clapper"></div>
+    <div class="slate-id">
+      <div id="crumbs"></div>
+      <h1 id="studioTitle">Studio</h1>
+      <span class="project-id" id="projectIdLabel"></span>
+    </div>
+    <div class="spacer"></div>
+    <span class="live idle" id="savedBadge"><span class="dot"></span><span id="savedText">READY</span></span>
+  </header>
+  <div class="project-shell" id="projectTabs"></div>
+  <div class="studio-sectionbar">
+    <span class="studio-sectionbar-label">Studio sections</span>
+    <nav class="studio-tabs" id="tabs" role="tablist" aria-label="Studio sections"></nav>
+  </div>
+  <div id="view" class="studio-view"></div>
+</div>
+<div class="modal-bg" id="modal"></div>
+<script type="module" src="/ui/studio.js"></script>
+</body>
+</html>

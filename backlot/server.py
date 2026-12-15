@@ -2,7 +2,12 @@
 
 The watcher observes ``projects/`` with watchfiles; on any change it bumps a
 per-project version and wakes SSE subscribers, who tell the browser to
-refetch state. The server never writes to project directories.
+refetch state.
+
+Observation routes are read-only. Workflow writes live in the separate
+``backlot.studio_api`` router behind ``backlot.local_guard`` (loopback origin +
+session token), and gate decisions go through ``lib.checkpoint`` rather than
+raw file writes.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from backlot import local_guard
 from backlot.state import (
     PROJECTS_DIR,
     REPO_ROOT,
@@ -45,7 +51,7 @@ def _ui_html(name: str, assets: tuple[str, ...]) -> HTMLResponse:
         if path.is_file():
             version = str(int(path.stat().st_mtime))
             html = html.replace(f"/ui/{asset}", f"/ui/{asset}?v={version}")
-    return HTMLResponse(html)
+    return HTMLResponse(local_guard.inject_token(html))
 
 
 class ChangeHub:
@@ -294,12 +300,23 @@ def create_app() -> FastAPI:
     async def board_page_path(project_path: str) -> HTMLResponse:
         return _ui_html("board.html", ("board.css", "board.js"))
 
+    @app.get("/studio/{project_id}")
+    async def studio_page(project_id: str) -> HTMLResponse:
+        _safe_project_dir(project_id)  # 404 early for unknown projects
+        return _ui_html("studio.html", ("board.css", "studio.css", "studio.js"))
+
     @app.get("/")
     async def library_page() -> HTMLResponse:
         return _ui_html("index.html", ("board.css", "library.js"))
 
     if UI_DIR.is_dir():
         app.mount("/ui", StaticFiles(directory=UI_DIR), name="ui")
+
+    from backlot.studio_api import library_router as studio_library_router
+    from backlot.studio_api import router as studio_router
+
+    app.include_router(studio_router)
+    app.include_router(studio_library_router)
 
     # The board is a long-lived SPA: a tab keeps running whatever board.js it
     # loaded, and browsers heuristically cache /ui assets. no-cache forces a
@@ -309,7 +326,7 @@ def create_app() -> FastAPI:
     async def ui_no_cache(request, call_next):
         response = await call_next(request)
         path = request.url.path
-        if path == "/" or path.startswith("/ui") or path.startswith("/p/"):
+        if path == "/" or path.startswith("/ui") or path.startswith("/p/") or path.startswith("/studio/"):
             response.headers["Cache-Control"] = "no-cache"
         return response
 

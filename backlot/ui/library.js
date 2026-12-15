@@ -63,12 +63,26 @@ function card(p) {
   );
 
   const staticSuffix = new URLSearchParams(location.search).has("static") ? "?static=1" : "";
-  return el("a", { class: `lib-card${p.live ? " live-card" : ""}`, href: `/p/${p.project_id}${staticSuffix}`, style: "text-decoration:none;color:inherit" },
+  const boardHref = `/p/${p.project_id}${staticSuffix}`;
+  const studioHref = `/studio/${p.project_id}`;
+  const label = p.title || p.project_id;
+  return el("article", { class: `lib-card${p.live ? " live-card" : ""}` },
     poster,
     el("div", { class: "lib-body" },
-      el("h3", {}, (p.title || p.project_id).toUpperCase()),
+      el("h3", {}, el("a", { class: "lib-title-link", href: boardHref }, label.toUpperCase())),
       meta,
       p.stage_states.length ? miniRail(p.stage_states) : null,
+      el("div", { class: "lib-actions", role: "group", "aria-label": `Actions for ${label}` },
+        el("a", {
+          class: "lib-action primary",
+          href: boardHref,
+          title: "Open the project overview board",
+        }, "Open project"),
+        el("a", {
+          class: "lib-action",
+          href: studioHref,
+          title: "Continue the workflow in Backlot Studio",
+        }, "Continue workflow")),
     ),
   );
 }
@@ -162,12 +176,31 @@ function renderNav(current, bySeries, view) {
   }
 }
 
+// A permanent delete completes on the Studio page, which navigates back here
+// with one project id in sessionStorage. Report it once, then drop the key so
+// a refresh does not repeat a notice for a project that is already gone.
+function showDeletedNotice(projectId) {
+  const host = document.getElementById("grid");
+  if (!host || !projectId) return;
+  const notice = el("p", { class: "notice", role: "status" },
+    el("b", {}, "PROJECT DELETED  "),
+    `${projectId} was permanently deleted from the projects root.`);
+  host.before(notice);
+  setTimeout(() => notice.remove(), 10000);
+}
+
 async function render() {
   const projects = await getJSON("/api/projects");
   const { items, bySeries } = group(projects);
   const current = params.get("series");
   const view = params.get("view");
   const shown = current ? (bySeries.get(current) || []) : projects;
+
+  const deleted = sessionStorage.getItem("backlot.deletedProject");
+  if (deleted) {
+    sessionStorage.removeItem("backlot.deletedProject");
+    showDeletedNotice(deleted);
+  }
 
   document.getElementById("title").textContent = current ? current.toUpperCase() : (view === "series" ? "Series" : "Library");
   document.title = current ? `Backlot — ${current}` : "Backlot — Library";
@@ -179,6 +212,9 @@ async function render() {
   badge.classList.toggle("idle", liveCount === 0);
   document.getElementById("liveText").textContent = liveCount ? `${liveCount} LIVE` : "IDLE";
   renderNav(current, bySeries, view);
+
+  const intro = document.getElementById("intro");
+  if (intro) intro.hidden = Boolean(current) || view === "series" || !projects.length;
 
   grid.innerHTML = "";
   const empty = document.getElementById("empty");
@@ -194,7 +230,7 @@ async function render() {
     for (const [name, members] of bySeries) grid.append(seriesCard(name, members));
     return;
   }
-  empty.textContent = "No projects yet — run a production and it will appear here.";
+  empty.textContent = "No projects yet — new videos start with a setup workflow in chat; Backlot tracks each project once it exists.";
   empty.style.display = projects.length ? "none" : "block";
   for (const item of items) {
     grid.append(item.project_id ? card(item) : seriesCard(item.series, bySeries.get(item.series)));

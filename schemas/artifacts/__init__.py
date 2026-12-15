@@ -19,6 +19,7 @@ ARTIFACT_NAMES = [
     "rig_plan",
     "pose_library",
     "scene_plan",
+    "narration_lines",
     "action_timeline",
     "asset_manifest",
     "edit_decisions",

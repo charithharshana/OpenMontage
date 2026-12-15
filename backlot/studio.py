@@ -1,0 +1,2701 @@
+"""Backlot Studio — guarded, project-local workflow data.
+
+Studio owns only collaboration data that Backlot itself writes:
+
+    projects/<id>/studio/documents/<doc_id>/...   versioned source documents
+    projects/<id>/studio/channel_profile.json      project channel snapshot
+    projects/<id>/studio/competitors.json          project competitor profiles/snapshots
+    projects/<id>/studio/gate_decisions.jsonl      local gate decision log
+    projects/<id>/narration_takes/<line_id>/...    per-line recorded takes
+    projects/<id>/artifacts/narration_lines.json   canonical line text and
+                                                   guarded per-line translation
+                                                   edits (validated + atomic)
+
+Reusable profile library (OpenMontage-wide, outside every project and beside
+Backlot's existing ``.backlot/thumbs`` cache):
+
+    .backlot/studio/channels.json                  reusable channel profiles
+    .backlot/studio/competitors.json               reusable competitor profiles
+
+Copying a library profile into a project writes a standalone project snapshot
+with ``library_source`` provenance. The project file never reads the library
+again, so later library edits cannot silently change a film's saved profile.
+Project ``/channel`` and ``/competitors`` routes remain the snapshot routes
+that the skills already use.
+
+Canonical pipeline state stays canonical: gate decisions are written through
+``lib.checkpoint.write_checkpoint`` so artifact schemas, gate enforcement, and
+stage prerequisites remain the module's responsibility. Nothing here writes a
+pipeline manifest, artifact schema, or measured pipeline output.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import html
+import json
+import os
+import re
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from lib.paths import REPO_ROOT
+
+STUDIO_DIRNAME = "studio"
+DOCUMENTS_DIRNAME = "documents"
+TAKES_DIRNAME = "narration_takes"
+GATE_LOG_FILENAME = "gate_decisions.jsonl"
+CHANNEL_FILENAME = "channel_profile.json"
+COMPETITORS_FILENAME = "competitors.json"
+
+LIBRARY_DIRNAME = "studio"
+LIBRARY_CHANNELS_FILENAME = "channels.json"
+LIBRARY_COMPETITORS_FILENAME = "competitors.json"
+
+MAX_DOC_BYTES = 512 * 1024
+MAX_CHANNEL_BYTES = 64 * 1024
+MAX_COMPETITOR_BYTES = 128 * 1024
+MAX_LIBRARY_CHANNEL_BYTES = 256 * 1024
+MAX_LIBRARY_COMPETITOR_BYTES = 512 * 1024
+MAX_LIBRARY_CHANNELS = 100
+MAX_LIBRARY_COMPETITORS = 100
+MAX_LIBRARY_SNAPSHOTS = 50
+MAX_AUDIO_BYTES = 32 * 1024 * 1024
+MAX_NOTE_CHARS = 2000
+MAX_TAKES_PER_LINE = 20
+MAX_NARRATION_TEXT_CHARS = 8000
+MAX_NARRATION_LINE_UPDATES = 5000
+MAX_NARRATION_ARTIFACT_BYTES = 8 * 1024 * 1024
+MAX_LANGUAGE_CHARS = 40
+MAX_FINGERPRINT_FILE_BYTES = 8 * 1024 * 1024
+MAX_BOUND_DOCUMENTS = 50
+MAX_CANONICAL_ARTIFACT_FILES = 50
+
+NARRATION_STAGE = "narration_lines"
+NARRATION_ARTIFACT_FILENAME = "narration_lines.json"
+FINGERPRINT_VERSION = "3"
+MATERIALIZED_TAKES_DIRNAME = "backlot-takes"
+
+AUDIO_TYPES = {
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/flac": ".flac",
+}
+
+# --- Studio progress view bounds -------------------------------------------
+# The progress aggregate is polled by the Studio page, so every part of it is
+# bounded: stages, artifact names per stage, document refs, scanned artifact
+# files, preview text, and the bytes of any standalone artifact JSON read only
+# to build a small preview.
+SETUP_STAGES = ("research", "proposal", "script")
+MAX_PROGRESS_STAGES = 40
+MAX_STAGE_ARTIFACTS = 6
+MAX_STAGE_DOCUMENTS = 4
+MAX_SETUP_DOCUMENTS = 12
+MAX_UNASSIGNED_ARTIFACTS = 6
+MAX_ARTIFACT_FILES_SCAN = 40
+MAX_ARTIFACT_PREVIEW_BYTES = 512 * 1024
+MAX_PREVIEW_TITLE_CHARS = 140
+MAX_PREVIEW_SUMMARY_CHARS = 320
+MAX_PREVIEW_COUNTS = 4
+MAX_STAGE_ERROR_CHARS = 300
+MAX_DOC_REF_TITLE_CHARS = 160
+MAX_KIND_CHARS = 40
+MAX_TIME_CHARS = 40
+MAX_CHECKPOINT_BYTES = 4 * 1024 * 1024
+MAX_PROGRESS_DOC_SCAN = 60
+MAX_PARTIAL_FIELDS = 6
+MAX_PARTIAL_VALUE_CHARS = 120
+
+STAGE_LABELS = {
+    "research": "Research",
+    "proposal": "Proposal",
+    "script": "Script",
+    "scene_plan": "Scene plan",
+    "narration_lines": "Narration lines",
+    "assets": "Assets",
+    "edit": "Edit",
+    "compose": "Compose",
+    "publish": "Publish",
+}
+
+ARTIFACT_LABELS = {
+    "research_brief": "Research brief",
+    "brief": "Brief",
+    "proposal_packet": "Proposal packet",
+    "decision_log": "Decision log",
+    "script": "Script",
+    "scene_plan": "Scene plan",
+    "narration_lines": "Narration lines",
+    "asset_manifest": "Asset manifest",
+    "edit_decisions": "Edit decisions",
+    "render_report": "Render report",
+    "final_review": "Final review",
+    "publish_log": "Publish log",
+}
+
+# Same fallback map the board uses when a manifest stage omits `produces`.
+STAGE_ARTIFACTS = {
+    "research": ["research_brief"],
+    "proposal": ["proposal_packet"],
+    "idea": ["brief"],
+    "script": ["script"],
+    "scene_plan": ["scene_plan"],
+    "narration_lines": ["narration_lines"],
+    "assets": ["asset_manifest"],
+    "edit": ["edit_decisions"],
+    "compose": ["render_report", "final_review"],
+    "publish": ["publish_log"],
+}
+
+# Every artifact name this module can preview or fall back to.
+STAGE_ARTIFACTS_ALL = sorted({
+    name for names in STAGE_ARTIFACTS.values() for name in names
+} | {"decision_log"})
+
+_LOCK = threading.RLock()
+_DOC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+_STAGE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_ARTIFACT_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class StudioError(Exception):
+    """A request error with an HTTP status the server can surface."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _load_json(path: Path) -> Any:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return json.load(handle)
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return None
+
+
+def _load_json_limited(path: Path, max_bytes: int) -> Any:
+    """Read JSON only when the file is within a known bound.
+
+    Library files are user-editable on disk; refusing an oversized file keeps
+    a hand-written multi-hundred-MB JSON from being parsed into memory.
+    """
+    try:
+        if path.stat().st_size > max_bytes:
+            return None
+    except OSError:
+        return None
+    return _load_json(path)
+
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "wb") as handle:
+        handle.write(data)
+    os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    _atomic_write_bytes(
+        path, json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
+    )
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _sanitize_library_source(value: Any) -> Optional[dict]:
+    """Project files are local inputs, but the API/UI should only ever see the
+    small, known provenance shape Backlot writes."""
+    if not isinstance(value, dict):
+        return None
+    source_id = value.get("id")
+    if not isinstance(source_id, str) or not source_id:
+        return None
+    out: dict[str, Any] = {
+        "kind": value.get("kind") if isinstance(value.get("kind"), str) else "",
+        "id": source_id[:120],
+    }
+    for key in ("updated_at", "copied_at"):
+        item = value.get(key)
+        if isinstance(item, str) and item:
+            out[key] = item[:64]
+    digest = value.get("sha256")
+    if isinstance(digest, str) and _SHA256_RE.match(digest):
+        out["sha256"] = digest
+    if value.get("edited") is True:
+        out["edited"] = True
+    return out
+
+
+
+def _clean_text(value: Any, field: str, limit: int, *, required: bool = False) -> str:
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise StudioError(422, f"{field} must be text")
+    value = value.strip()
+    if len(value) > limit:
+        raise StudioError(422, f"{field} is too long (max {limit} characters)")
+    if required and not value:
+        raise StudioError(422, f"{field} is required")
+    return value
+
+
+def _clean_string_list(
+    value: Any, field: str, *, max_items: int = 50, max_len: int = 200
+) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [part.strip() for part in value.split(",")]
+    if not isinstance(value, list):
+        raise StudioError(422, f"{field} must be a list of strings")
+    out: list[str] = []
+    for item in value:
+        if item is None or item == "":
+            continue
+        if not isinstance(item, str):
+            raise StudioError(422, f"{field} must be a list of strings")
+        item = item.strip()
+        if not item:
+            continue
+        if len(item) > max_len:
+            raise StudioError(422, f"{field} entries are too long (max {max_len})")
+        out.append(item)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _as_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_count(value: Any) -> Optional[int]:
+    number = _as_number(value)
+    if number is None or number < 0 or number != int(number):
+        return None
+    return int(number)
+
+
+def _require_stage(stage: str) -> str:
+    if not isinstance(stage, str) or not _STAGE_RE.match(stage):
+        raise StudioError(400, "invalid stage name")
+    return stage
+
+
+def _require_doc_id(doc_id: str) -> str:
+    if not isinstance(doc_id, str) or not _DOC_ID_RE.match(doc_id):
+        raise StudioError(400, "invalid document id")
+    return doc_id
+
+
+def _require_id(value: str, field: str) -> str:
+    if not isinstance(value, str) or not _ID_RE.match(value):
+        raise StudioError(400, f"invalid {field}")
+    return value
+
+
+def _require_line_id(value: str) -> str:
+    """Narration line ids come from the artifact, so accept any non-path text.
+
+    Storage is derived with ``line_storage_id`` — the raw id never becomes a
+    path component, so spaces or punctuation are safe here.
+    """
+    if not isinstance(value, str) or not value.strip() or len(value) > 120:
+        raise StudioError(400, "invalid line id")
+    if any(char in value for char in ("/", "\\", ":", "\x00")) or value in (".", ".."):
+        raise StudioError(400, "invalid line id")
+    return value.strip()
+
+
+def _slug(text: str, fallback: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", str(text).strip().lower()).strip("-")
+    return (slug or fallback)[:64]
+
+
+def line_storage_id(raw: Any) -> str:
+    """Filesystem-safe per-line take folder name."""
+    value = re.sub(r"[^A-Za-z0-9._-]+", "-", str(raw or "").strip()).strip("-._")
+    if not value:
+        value = "line"
+    return value[:80]
+
+
+# ---------------------------------------------------------------------------
+# Markdown preview (escape everything first, then decorate a small subset)
+# ---------------------------------------------------------------------------
+
+_MD_LINK = re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)")
+_MD_CODE = re.compile(r"`([^`\n]+)`")
+_MD_BOLD = re.compile(r"\*\*([^*\n]+)\*\*")
+_MD_ITALIC = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+_MD_UNDER = re.compile(r"(?<!\w)_([^_\n]+)_(?!\w)")
+_MD_HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+_MD_HR = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$")
+_MD_UL = re.compile(r"^\s*[-*+]\s+(.*)$")
+_MD_OL = re.compile(r"^\s*\d+[.)]\s+(.*)$")
+_MD_FENCE = re.compile(r"^\s*```([A-Za-z0-9_+-]*)\s*$")
+
+
+def _inline_md(text: str) -> str:
+    out = html.escape(text, quote=False)
+    out = _MD_CODE.sub(lambda match: f"<code>{match.group(1)}</code>", out)
+    out = _MD_LINK.sub(
+        lambda match: (
+            f'<a href="{match.group(2)}" rel="noreferrer noopener">'
+            f"{match.group(1)}</a>"
+        ),
+        out,
+    )
+    out = _MD_BOLD.sub(lambda match: f"<strong>{match.group(1)}</strong>", out)
+    out = _MD_ITALIC.sub(lambda match: f"<em>{match.group(1)}</em>", out)
+    out = _MD_UNDER.sub(lambda match: f"<em>{match.group(1)}</em>", out)
+    return out
+
+
+def render_markdown(source: str) -> str:
+    """Render a safe, small markdown subset to HTML (no raw HTML passthrough)."""
+    lines = str(source or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    index = 0
+    list_open: Optional[str] = None
+
+    def close_list() -> None:
+        nonlocal list_open
+        if list_open:
+            out.append(f"</{list_open}>")
+            list_open = None
+
+    while index < len(lines):
+        line = lines[index]
+        fence = _MD_FENCE.match(line)
+        if fence:
+            close_list()
+            code: list[str] = []
+            index += 1
+            while index < len(lines) and not _MD_FENCE.match(lines[index]):
+                code.append(lines[index])
+                index += 1
+            index += 1
+            language = fence.group(1) or ""
+            attr = f' class="language-{html.escape(language)}"' if language else ""
+            out.append(f"<pre><code{attr}>{html.escape(chr(10).join(code))}</code></pre>")
+            continue
+
+        if not line.strip():
+            close_list()
+            index += 1
+            continue
+
+        if _MD_HR.match(line):
+            close_list()
+            out.append("<hr>")
+            index += 1
+            continue
+
+        heading = _MD_HEADING.match(line.strip())
+        if heading:
+            close_list()
+            level = len(heading.group(1))
+            out.append(f"<h{level}>{_inline_md(heading.group(2))}</h{level}>")
+            index += 1
+            continue
+
+        if line.lstrip().startswith(">"):
+            close_list()
+            quote: list[str] = []
+            while index < len(lines) and lines[index].lstrip().startswith(">"):
+                quote.append(lines[index].lstrip()[1:].lstrip())
+                index += 1
+            out.append(f"<blockquote><p>{_inline_md(' '.join(quote))}</p></blockquote>")
+            continue
+
+        bullet = _MD_UL.match(line)
+        ordered = _MD_OL.match(line)
+        if bullet or ordered:
+            tag = "ul" if bullet else "ol"
+            if list_open != tag:
+                close_list()
+                out.append(f"<{tag}>")
+                list_open = tag
+            out.append(f"<li>{_inline_md((bullet or ordered).group(1))}</li>")
+            index += 1
+            continue
+
+        close_list()
+        paragraph = [line.strip()]
+        index += 1
+        while index < len(lines):
+            nxt = lines[index]
+            if (
+                not nxt.strip()
+                or _MD_FENCE.match(nxt)
+                or _MD_HEADING.match(nxt.strip())
+                or _MD_HR.match(nxt)
+                or _MD_UL.match(nxt)
+                or _MD_OL.match(nxt)
+                or nxt.lstrip().startswith(">")
+            ):
+                break
+            paragraph.append(nxt.strip())
+            index += 1
+        out.append(f"<p>{_inline_md(' '.join(paragraph))}</p>")
+
+    close_list()
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Project roots
+# ---------------------------------------------------------------------------
+
+def studio_root(project_dir: Path) -> Path:
+    return Path(project_dir) / STUDIO_DIRNAME
+
+
+def _documents_root(project_dir: Path) -> Path:
+    return studio_root(project_dir) / DOCUMENTS_DIRNAME
+
+
+def _takes_root(project_dir: Path) -> Path:
+    return Path(project_dir) / TAKES_DIRNAME
+
+
+def read_gate_log(project_dir: Path, limit: int = 50) -> list[dict]:
+    path = studio_root(project_dir) / GATE_LOG_FILENAME
+    entries: list[dict] = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    item = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(item, dict):
+                    entries.append(item)
+    except OSError:
+        return []
+    return entries[-max(1, limit):]
+
+
+def _append_gate_log(project_dir: Path, entry: dict) -> None:
+    path = studio_root(project_dir) / GATE_LOG_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# Versioned documents
+# ---------------------------------------------------------------------------
+
+def _doc_dir(project_dir: Path, doc_id: str) -> Path:
+    return _documents_root(project_dir) / _require_doc_id(doc_id)
+
+
+def _read_doc_manifest(project_dir: Path, doc_id: str) -> Optional[dict]:
+    manifest = _load_json(_doc_dir(project_dir, doc_id) / "manifest.json")
+    return manifest if isinstance(manifest, dict) else None
+
+
+def _public_doc(manifest: dict) -> dict:
+    return {
+        "doc_id": manifest.get("doc_id"),
+        "title": manifest.get("title") or manifest.get("doc_id"),
+        "kind": manifest.get("kind") or "doc",
+        "created_at": manifest.get("created_at"),
+        "updated_at": manifest.get("updated_at"),
+        "latest_version": manifest.get("latest_version") or 0,
+        "versions": [
+            {
+                "version": v.get("version"),
+                "created_at": v.get("created_at"),
+                "sha256": v.get("sha256"),
+                "bytes": v.get("bytes"),
+                "note": v.get("note") or "",
+            }
+            for v in (manifest.get("versions") or [])
+            if isinstance(v, dict)
+        ],
+    }
+
+
+def list_documents(project_dir: Path) -> list[dict]:
+    root = _documents_root(project_dir)
+    if not root.is_dir():
+        return []
+    docs = []
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or entry.name.startswith((".", "_")):
+            continue
+        manifest = _load_json(entry / "manifest.json")
+        if isinstance(manifest, dict):
+            docs.append(_public_doc(manifest))
+    docs.sort(key=lambda d: str(d.get("updated_at") or ""), reverse=True)
+    return docs
+
+
+def get_document(project_dir: Path, doc_id: str, version: Optional[int] = None) -> dict:
+    manifest = _read_doc_manifest(project_dir, doc_id)
+    if manifest is None:
+        raise StudioError(404, f"unknown document: {doc_id}")
+    versions = [v for v in (manifest.get("versions") or []) if isinstance(v, dict)]
+    if not versions:
+        raise StudioError(404, "document has no versions")
+    wanted = manifest.get("latest_version") if version is None else version
+    entry = next((v for v in versions if v.get("version") == wanted), None)
+    if entry is None:
+        raise StudioError(404, f"unknown version: {version}")
+    source_path = _doc_dir(project_dir, doc_id) / str(entry.get("file") or "")
+    try:
+        source = source_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        raise StudioError(404, "document version file missing")
+    payload = _public_doc(manifest)
+    payload.update({
+        "version": entry.get("version"),
+        "source": source,
+        "preview_html": render_markdown(source),
+        "sha256": entry.get("sha256"),
+        "created_at": entry.get("created_at"),
+        "note": entry.get("note") or "",
+    })
+    return payload
+
+
+def save_document(project_dir: Path, doc_id: str, payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
+    content = payload.get("content")
+    if not isinstance(content, str):
+        raise StudioError(422, "content must be text")
+    raw = content.encode("utf-8")
+    if len(raw) > MAX_DOC_BYTES:
+        raise StudioError(413, f"document exceeds {MAX_DOC_BYTES} bytes")
+    title = _clean_text(payload.get("title"), "title", 200)
+    kind = _clean_text(payload.get("kind"), "kind", 40) or "doc"
+    note = _clean_text(payload.get("note"), "note", 500)
+
+    with _LOCK:
+        manifest = _read_doc_manifest(project_dir, doc_id)
+        doc_dir = _doc_dir(project_dir, doc_id)
+        if manifest is None:
+            manifest = {
+                "version": "1.0",
+                "doc_id": doc_id,
+                "title": title or doc_id.replace("-", " ").title(),
+                "kind": kind,
+                "created_at": _now_iso(),
+                "versions": [],
+            }
+        versions = manifest.get("versions") or []
+        latest = max([int(v.get("version") or 0) for v in versions if isinstance(v, dict)] or [0])
+        next_version = latest + 1
+        filename = f"v{next_version:03d}.md"
+        _atomic_write_bytes(doc_dir / filename, raw)
+        entry = {
+            "version": next_version,
+            "file": filename,
+            "created_at": _now_iso(),
+            "sha256": _sha256(raw),
+            "bytes": len(raw),
+            "note": note,
+        }
+        versions.append(entry)
+        if title:
+            manifest["title"] = title
+        manifest["kind"] = kind or manifest.get("kind") or "doc"
+        manifest["latest_version"] = next_version
+        manifest["updated_at"] = entry["created_at"]
+        manifest["versions"] = versions[-200:]
+        _atomic_write_json(doc_dir / "manifest.json", manifest)
+    return get_document(project_dir, doc_id)
+
+
+# ---------------------------------------------------------------------------
+# Channel profile
+# ---------------------------------------------------------------------------
+
+def _clean_channel_fields(payload: dict) -> dict:
+    return {
+        "name": _clean_text(payload.get("name"), "name", 120),
+        "handle": _clean_text(payload.get("handle"), "handle", 120),
+        "platform": _clean_text(payload.get("platform"), "platform", 60),
+        "audience": _clean_text(payload.get("audience"), "audience", 400),
+        "tone": _clean_text(payload.get("tone"), "tone", 200),
+        "niche": _clean_text(payload.get("niche"), "niche", 200),
+        "languages": _clean_string_list(payload.get("languages"), "languages", max_items=12, max_len=40),
+        "cadence": _clean_text(payload.get("cadence"), "cadence", 80),
+        "notes": _clean_text(payload.get("notes"), "notes", 2000),
+    }
+
+
+def get_channel_profile(project_dir: Path) -> dict:
+    data = _load_json(studio_root(project_dir) / CHANNEL_FILENAME)
+    if not isinstance(data, dict):
+        data = {}
+    source = data.get("library_source")
+    return {
+        "name": data.get("name") or "",
+        "handle": data.get("handle") or "",
+        "platform": data.get("platform") or "",
+        "audience": data.get("audience") or "",
+        "tone": data.get("tone") or "",
+        "niche": data.get("niche") or "",
+        "languages": data.get("languages") or [],
+        "cadence": data.get("cadence") or "",
+        "notes": data.get("notes") or "",
+        "updated_at": data.get("updated_at"),
+        "library_source": _sanitize_library_source(source),
+    }
+
+
+def _write_channel_snapshot(project_dir: Path, profile: dict) -> None:
+    encoded = json.dumps(profile).encode("utf-8")
+    if len(encoded) > MAX_CHANNEL_BYTES:
+        raise StudioError(413, "channel profile too large")
+    with _LOCK:
+        _atomic_write_json(studio_root(project_dir) / CHANNEL_FILENAME, profile)
+
+
+def save_channel_profile(project_dir: Path, payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
+    fields = _clean_channel_fields(payload)
+    with _LOCK:
+        profile = {"version": "1.0", **fields, "updated_at": _now_iso()}
+        # Copy provenance is history, not a live link: the record keeps naming
+        # the reusable origin and is flagged edited once its values differ from
+        # the copied snapshot. Library edits never rewrite this project file.
+        existing = _load_json(studio_root(project_dir) / CHANNEL_FILENAME)
+        source = (existing or {}).get("library_source") if isinstance(existing, dict) else None
+        if isinstance(source, dict):
+            profile["library_source"] = source
+        _record_snapshot_edit(profile, fields)
+        _write_channel_snapshot(project_dir, profile)
+    return get_channel_profile(project_dir)
+
+
+# ---------------------------------------------------------------------------
+# Competitors + snapshots
+# ---------------------------------------------------------------------------
+
+def _load_competitors(project_dir: Path) -> dict:
+
+    data = _load_json(studio_root(project_dir) / COMPETITORS_FILENAME)
+    if not isinstance(data, dict) or not isinstance(data.get("competitors"), list):
+        data = {"version": "1.0", "competitors": []}
+    data["competitors"] = [c for c in data["competitors"] if isinstance(c, dict) and c.get("id")]
+    return data
+
+
+def list_competitors(project_dir: Path) -> list[dict]:
+    competitors = _load_competitors(project_dir)["competitors"]
+    return sorted(
+        (_public_competitor(item) for item in competitors),
+        key=lambda c: str(c.get("name") or c.get("id") or "").lower(),
+    )
+
+
+
+def _clean_metrics(value: Any) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise StudioError(422, "metrics must be an object")
+    clean: dict[str, Any] = {}
+    for key, item in list(value.items())[:20]:
+        name = _clean_text(key, "metric name", 40)
+        if not name:
+            continue
+        if isinstance(item, bool) or item is None:
+            if isinstance(item, bool):
+                clean[name] = item
+            continue
+        number = _as_number(item)
+        if number is not None:
+            clean[name] = number
+    return clean
+
+
+def save_competitor(project_dir: Path, payload: dict, competitor_id: Optional[str] = None) -> dict:
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
+    with _LOCK:
+        data = _load_competitors(project_dir)
+        competitors = data["competitors"]
+        target = None
+        if competitor_id:
+            target = next((c for c in competitors if c.get("id") == competitor_id), None)
+            if target is None:
+                raise StudioError(404, f"unknown competitor: {competitor_id}")
+        name = _clean_text(payload.get("name"), "name", 120)
+        if target is None:
+            name = name or "Untitled competitor"
+            base = _slug(name, "competitor")
+            existing = {c.get("id") for c in competitors}
+            new_id, suffix = base, 2
+            while new_id in existing:
+                new_id = f"{base}-{suffix}"
+                suffix += 1
+            target = {"id": new_id, "created_at": _now_iso(), "snapshots": []}
+            competitors.append(target)
+        target["name"] = name or target.get("name") or target["id"]
+        target["url"] = _clean_text(payload.get("url"), "url", 500)
+        target["notes"] = _clean_text(payload.get("notes"), "notes", 2000)
+        target["tags"] = _clean_string_list(payload.get("tags"), "tags", max_items=20, max_len=60)
+        target["updated_at"] = _now_iso()
+        _record_competitor_snapshot_edit(target)
+        data["competitors"] = competitors
+        encoded = json.dumps(data).encode("utf-8")
+        if len(encoded) > MAX_COMPETITOR_BYTES:
+            raise StudioError(413, "competitor file too large")
+        _atomic_write_json(studio_root(project_dir) / COMPETITORS_FILENAME, data)
+    return _public_competitor(target)
+
+
+def add_competitor_snapshot(project_dir: Path, competitor_id: str, payload: dict) -> dict:
+
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
+    with _LOCK:
+        data = _load_competitors(project_dir)
+        target = next((c for c in data["competitors"] if c.get("id") == competitor_id), None)
+        if target is None:
+            raise StudioError(404, f"unknown competitor: {competitor_id}")
+        snapshot = {
+            "id": f"snap-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}",
+            "taken_at": _clean_text(payload.get("taken_at"), "taken_at", 40) or _now_iso(),
+            "source": _clean_text(payload.get("source"), "source", 200),
+            "notes": _clean_text(payload.get("notes"), "notes", 2000),
+            "metrics": _clean_metrics(payload.get("metrics")),
+        }
+        snapshots = target.get("snapshots") if isinstance(target.get("snapshots"), list) else []
+        snapshots.append(snapshot)
+        target["snapshots"] = snapshots[-50:]
+        data["competitors"] = [c for c in data["competitors"]]
+        encoded = json.dumps(data).encode("utf-8")
+        if len(encoded) > MAX_COMPETITOR_BYTES:
+            raise StudioError(413, "competitor file too large")
+        _atomic_write_json(studio_root(project_dir) / COMPETITORS_FILENAME, data)
+    return snapshot
+
+
+def delete_competitor(project_dir: Path, competitor_id: str) -> list[dict]:
+    with _LOCK:
+        data = _load_competitors(project_dir)
+        before = len(data["competitors"])
+        data["competitors"] = [c for c in data["competitors"] if c.get("id") != competitor_id]
+        if len(data["competitors"]) == before:
+            raise StudioError(404, f"unknown competitor: {competitor_id}")
+        _atomic_write_json(studio_root(project_dir) / COMPETITORS_FILENAME, data)
+    return list_competitors(project_dir)
+
+
+# ---------------------------------------------------------------------------
+# Reusable profile library (OpenMontage-wide, outside every project)
+#
+# Live at .backlot/studio/ beside Backlot's .backlot/thumbs cache. Channel and
+# competitor records here are the reusable source; copying one into a project
+# writes a standalone project snapshot with library_source provenance. The
+# project file is never read from the library afterwards, so editing a library
+# profile cannot silently change a film that already copied it.
+# ---------------------------------------------------------------------------
+
+_LIBRARY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def library_root() -> Path:
+    return Path(REPO_ROOT) / ".backlot" / LIBRARY_DIRNAME
+
+
+def _require_library_id(value: str, field: str = "profile id") -> str:
+    if not isinstance(value, str) or not _LIBRARY_ID_RE.match(value):
+        raise StudioError(400, f"invalid {field}")
+    return value
+
+
+def _unique_library_id(base: str, existing: set[str]) -> str:
+    """Pick a kebab id that keeps its suffix after the 64-char cut."""
+    if base not in existing:
+        return base
+    stem = base[:56]
+    suffix = 2
+    while f"{stem}-{suffix}" in existing:
+        suffix += 1
+    return f"{stem}-{suffix}"
+
+
+def _library_digest(payload: dict) -> str:
+    material = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _sha256(material.encode("utf-8"))
+
+
+def _record_snapshot_edit(record: dict, fields: dict) -> None:
+    """Keep copied-snapshot provenance honest after a project-local edit.
+
+    Provenance is history, not a live link. When the saved values stop matching
+    the values that were copied, the snapshot is marked ``edited`` so the UI
+    never presents changed project data as an untouched library copy.
+    """
+    source = record.get("library_source")
+    if not isinstance(source, dict):
+        return
+    copied_digest = source.get("sha256")
+    if copied_digest and copied_digest != _library_digest(fields):
+        source["edited"] = True
+
+
+def _competitor_profile_fields(record: dict) -> dict:
+    return {
+        "name": record.get("name") or "",
+        "url": record.get("url") or "",
+        "tags": record.get("tags") if isinstance(record.get("tags"), list) else [],
+        "notes": record.get("notes") or "",
+    }
+
+
+def _record_competitor_snapshot_edit(record: dict) -> None:
+    _record_snapshot_edit(record, _competitor_profile_fields(record))
+
+
+def _sanitize_metric_value(value: Any) -> Any:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _sanitize_snapshot_item(raw: Any) -> Optional[dict]:
+    """Resilient read-side snapshot shape (never raises on hand-edited JSON)."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    snapshot_id = raw.get("id")
+    if isinstance(snapshot_id, str) and _ID_RE.match(snapshot_id):
+        out["id"] = snapshot_id
+    taken_at = raw.get("taken_at")
+    out["taken_at"] = taken_at[:40] if isinstance(taken_at, str) else ""
+    for key in ("source", "notes"):
+        item = raw.get(key)
+        out[key] = item[:2000] if isinstance(item, str) else ""
+    metrics = raw.get("metrics")
+    if isinstance(metrics, dict):
+        clean: dict[str, Any] = {}
+        for key, value in list(metrics.items())[:20]:
+            if not isinstance(key, str) or not key.strip():
+                continue
+            name = key.strip()[:40]
+            if not name:
+                continue
+            number = _sanitize_metric_value(value)
+            if number is not None:
+                clean[name] = number
+        out["metrics"] = clean
+    else:
+        out["metrics"] = {}
+    return out
+
+
+def _sanitize_snapshots(raw: Any) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    items = [item for item in (_sanitize_snapshot_item(entry) for entry in raw) if item]
+    return items[-50:]
+
+
+def _public_competitor(record: dict) -> dict:
+    payload = dict(record)
+    payload["snapshots"] = _sanitize_snapshots(record.get("snapshots"))
+    payload["library_source"] = _sanitize_library_source(record.get("library_source"))
+    return payload
+
+
+def _load_library_channels() -> dict:
+    data = _load_json_limited(library_root() / LIBRARY_CHANNELS_FILENAME, MAX_LIBRARY_CHANNEL_BYTES)
+    if not isinstance(data, dict) or not isinstance(data.get("channels"), list):
+        data = {"version": "1.0", "channels": []}
+    data["channels"] = [
+        entry for entry in data["channels"]
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    ]
+    return data
+
+
+def _public_library_channel(entry: dict) -> dict:
+    fields = {
+        "id": entry.get("id"),
+        "name": entry.get("name") or "",
+        "handle": entry.get("handle") or "",
+        "platform": entry.get("platform") or "",
+        "audience": entry.get("audience") or "",
+        "tone": entry.get("tone") or "",
+        "niche": entry.get("niche") or "",
+        "languages": entry.get("languages") if isinstance(entry.get("languages"), list) else [],
+        "cadence": entry.get("cadence") or "",
+        "notes": entry.get("notes") or "",
+        "created_at": entry.get("created_at"),
+        "updated_at": entry.get("updated_at"),
+    }
+    return fields
+
+
+def list_library_channels() -> list[dict]:
+    channels = [_public_library_channel(entry) for entry in _load_library_channels()["channels"]]
+    return sorted(channels, key=lambda c: str(c.get("name") or c.get("id") or "").lower())
+
+
+def get_library_channel(channel_id: str) -> dict:
+    channel_id = _require_library_id(channel_id, "channel id")
+    entry = next(
+        (item for item in _load_library_channels()["channels"] if item.get("id") == channel_id),
+        None,
+    )
+    if entry is None:
+        raise StudioError(404, f"unknown reusable channel profile: {channel_id}")
+    return _public_library_channel(entry)
+
+
+def save_library_channel(payload: dict, channel_id: Optional[str] = None) -> dict:
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
+    fields = _clean_channel_fields(payload)
+    if not fields["name"]:
+        raise StudioError(422, "name is required for a reusable channel profile")
+    with _LOCK:
+        data = _load_library_channels()
+        channels = data["channels"]
+        existing = {item.get("id") for item in channels}
+        if channel_id:
+            channel_id = _require_library_id(channel_id, "channel id")
+            target = next((item for item in channels if item.get("id") == channel_id), None)
+            if target is None:
+                # PUT is strict: an update to a missing id must not create a
+                # record at an address the caller did not see in the list.
+                raise StudioError(404, f"unknown reusable channel profile: {channel_id}")
+        else:
+            base = _slug(payload.get("id") or fields["name"], "channel")
+            channel_id = _unique_library_id(base, existing)
+            target = {"id": channel_id, "created_at": _now_iso()}
+            channels.append(target)
+        if len(channels) > MAX_LIBRARY_CHANNELS:
+            raise StudioError(409, "reusable channel profile limit reached")
+        target.update(fields)
+        target["updated_at"] = _now_iso()
+        data["channels"] = channels
+        encoded = json.dumps(data).encode("utf-8")
+        if len(encoded) > MAX_LIBRARY_CHANNEL_BYTES:
+            raise StudioError(413, "reusable channel library is too large")
+        _atomic_write_json(library_root() / LIBRARY_CHANNELS_FILENAME, data)
+    return get_library_channel(channel_id)
+
+
+def copy_channel_from_library(project_dir: Path, channel_id: str) -> dict:
+    library = get_library_channel(channel_id)
+    fields = {
+        key: library[key]
+        for key in ("name", "handle", "platform", "audience", "tone", "niche", "languages", "cadence", "notes")
+    }
+    profile = {
+        "version": "1.0",
+        **fields,
+        "updated_at": _now_iso(),
+        "library_source": {
+            "kind": "channel",
+            "id": library["id"],
+            "updated_at": library.get("updated_at"),
+            "copied_at": _now_iso(),
+            "sha256": _library_digest(fields),
+        },
+    }
+    _write_channel_snapshot(project_dir, profile)
+    return get_channel_profile(project_dir)
+
+
+def _load_library_competitors() -> dict:
+    data = _load_json_limited(library_root() / LIBRARY_COMPETITORS_FILENAME, MAX_LIBRARY_COMPETITOR_BYTES)
+    if not isinstance(data, dict) or not isinstance(data.get("competitors"), list):
+        data = {"version": "1.0", "competitors": []}
+    data["competitors"] = [
+        entry for entry in data["competitors"]
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    ]
+    return data
+
+
+def _public_library_competitor(entry: dict) -> dict:
+    return {
+        "id": entry.get("id"),
+        "name": entry.get("name") or "",
+        "url": entry.get("url") or "",
+        "tags": entry.get("tags") if isinstance(entry.get("tags"), list) else [],
+        "notes": entry.get("notes") or "",
+        "snapshots": _sanitize_snapshots(entry.get("snapshots")),
+        "created_at": entry.get("created_at"),
+        "updated_at": entry.get("updated_at"),
+    }
+
+
+def list_library_competitors() -> list[dict]:
+    competitors = [
+        _public_library_competitor(entry)
+        for entry in _load_library_competitors()["competitors"]
+    ]
+    return sorted(competitors, key=lambda c: str(c.get("name") or c.get("id") or "").lower())
+
+
+def get_library_competitor(competitor_id: str) -> dict:
+    competitor_id = _require_library_id(competitor_id, "competitor id")
+    entry = next(
+        (item for item in _load_library_competitors()["competitors"] if item.get("id") == competitor_id),
+        None,
+    )
+    if entry is None:
+        raise StudioError(404, f"unknown reusable competitor profile: {competitor_id}")
+    return _public_library_competitor(entry)
+
+
+def _clean_snapshot_entries(value: Any) -> list[dict]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise StudioError(422, "snapshots must be a list")
+    cleaned: list[dict] = []
+    used: set[str] = set()
+    for position, raw in enumerate(value[-MAX_LIBRARY_SNAPSHOTS:]):
+        if not isinstance(raw, dict):
+            continue
+        raw_id = raw.get("id")
+        snapshot_id = (
+            raw_id if isinstance(raw_id, str) and _ID_RE.match(raw_id) and raw_id not in used
+            else f"snap-{position + 1:03d}"
+        )
+        used.add(snapshot_id)
+        cleaned.append({
+            "id": snapshot_id,
+            "taken_at": _clean_text(raw.get("taken_at"), "taken_at", 40) or _now_iso(),
+            "source": _clean_text(raw.get("source"), "source", 200),
+            "notes": _clean_text(raw.get("notes"), "notes", 2000),
+            "metrics": _clean_metrics(raw.get("metrics")),
+        })
+    return cleaned
+
+
+def _clean_library_competitor_fields(payload: dict) -> dict:
+    return {
+        "name": _clean_text(payload.get("name"), "name", 120),
+        "url": _clean_text(payload.get("url"), "url", 500),
+        "tags": _clean_string_list(payload.get("tags"), "tags", max_items=20, max_len=60),
+        "notes": _clean_text(payload.get("notes"), "notes", 2000),
+        "snapshots": _clean_snapshot_entries(payload.get("snapshots")),
+    }
+
+
+def save_library_competitor(payload: dict, competitor_id: Optional[str] = None) -> dict:
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
+    fields = _clean_library_competitor_fields(payload)
+    if not fields["name"]:
+        raise StudioError(422, "name is required for a reusable competitor profile")
+    with _LOCK:
+        data = _load_library_competitors()
+        competitors = data["competitors"]
+        existing = {item.get("id") for item in competitors}
+        if competitor_id:
+            competitor_id = _require_library_id(competitor_id, "competitor id")
+            target = next((item for item in competitors if item.get("id") == competitor_id), None)
+            if target is None:
+                # PUT is strict: no create at an address the caller never listed.
+                raise StudioError(404, f"unknown reusable competitor profile: {competitor_id}")
+        else:
+            base = _slug(payload.get("id") or fields["name"], "competitor")
+            competitor_id = _unique_library_id(base, existing)
+            target = {"id": competitor_id, "created_at": _now_iso()}
+            competitors.append(target)
+        if len(competitors) > MAX_LIBRARY_COMPETITORS:
+            raise StudioError(409, "reusable competitor profile limit reached")
+        target.update(fields)
+        target["updated_at"] = _now_iso()
+        data["competitors"] = competitors
+        encoded = json.dumps(data).encode("utf-8")
+        if len(encoded) > MAX_LIBRARY_COMPETITOR_BYTES:
+            raise StudioError(413, "reusable competitor library is too large")
+        _atomic_write_json(library_root() / LIBRARY_COMPETITORS_FILENAME, data)
+    return get_library_competitor(competitor_id)
+
+
+def copy_competitor_from_library(project_dir: Path, competitor_id: str) -> dict:
+    library = get_library_competitor(competitor_id)
+    profile_fields = {
+        "name": library["name"],
+        "url": library["url"],
+        "tags": library["tags"],
+        "notes": library["notes"],
+    }
+    source = {
+        "kind": "competitor",
+        "id": library["id"],
+        "updated_at": library.get("updated_at"),
+        "copied_at": _now_iso(),
+        # Digest covers copied profile fields, not later per-project snapshots.
+        "sha256": _library_digest(profile_fields),
+    }
+    with _LOCK:
+        data = _load_competitors(project_dir)
+        target = next((c for c in data["competitors"] if c.get("id") == library["id"]), None)
+        if target is not None and not isinstance(target.get("library_source"), dict):
+            raise StudioError(
+                409,
+                f"project competitor '{library['id']}' already exists from a project-local edit; "
+                "rename or delete it before copying the reusable profile",
+            )
+        if target is None:
+            target = {"id": library["id"], "created_at": _now_iso(), "snapshots": []}
+            # The first copy carries the reusable baseline observations.
+            target["snapshots"] = json.loads(json.dumps(library["snapshots"]))
+            data["competitors"].append(target)
+        # Re-copy refreshes profile fields only: metric snapshots recorded in
+        # this film are project observations and must survive a re-copy.
+        target.update(profile_fields)
+        target["library_source"] = source
+        target["updated_at"] = _now_iso()
+        encoded = json.dumps(data).encode("utf-8")
+        if len(encoded) > MAX_COMPETITOR_BYTES:
+            raise StudioError(413, "competitor file too large")
+        _atomic_write_json(studio_root(project_dir) / COMPETITORS_FILENAME, data)
+    return _public_competitor(target)
+
+
+# ---------------------------------------------------------------------------
+# Narration takes (local mic captures, stored beside the project artifacts)
+# ---------------------------------------------------------------------------
+
+
+def _line_index_path(project_dir: Path, line_id: str) -> Path:
+    return _takes_root(project_dir) / line_storage_id(line_id) / "index.json"
+
+
+def _load_line_index(project_dir: Path, line_id: str) -> dict:
+    data = _load_json(_line_index_path(project_dir, line_id))
+    if not isinstance(data, dict):
+        data = {"version": "1.0", "line_id": line_id, "selected_take_id": None, "takes": []}
+    data["takes"] = [t for t in data.get("takes") or [] if isinstance(t, dict) and t.get("take_id")]
+    return data
+
+
+def _public_take(index: dict, take: dict, project_dir: Path, line_id: str) -> dict:
+    folder = line_storage_id(line_id)
+    return {
+        "take_id": take.get("take_id"),
+        "media_path": f"{TAKES_DIRNAME}/{folder}/{take.get('file')}",
+        "created_at": take.get("created_at"),
+        "duration_seconds": take.get("duration_seconds"),
+        "mime": take.get("mime"),
+        "bytes": take.get("bytes"),
+        "sha256": take.get("sha256"),
+        "label": take.get("label") or "",
+        "selected": take.get("take_id") == index.get("selected_take_id"),
+    }
+
+
+def _line_takes(index: dict, project_dir: Path, line_id: str) -> list[dict]:
+    return [_public_take(index, take, project_dir, line_id) for take in index["takes"]]
+
+
+def list_line_takes(project_dir: Path, line_id: str) -> dict:
+    line_id = _require_line_id(line_id)
+    index = _load_line_index(project_dir, line_id)
+    return {
+        "line_id": line_id,
+        "selected_take_id": index.get("selected_take_id"),
+        "takes": _line_takes(index, project_dir, line_id),
+    }
+
+
+def save_take(
+    project_dir: Path,
+    line_id: str,
+    data: bytes,
+    content_type: str,
+    duration_seconds: Optional[float],
+    label: str = "",
+) -> dict:
+    line_id = _require_line_id(line_id)
+    if not data:
+        raise StudioError(422, "audio body is empty")
+    if len(data) > MAX_AUDIO_BYTES:
+        raise StudioError(413, f"audio exceeds {MAX_AUDIO_BYTES} bytes")
+    mime = (content_type or "").split(";")[0].strip().lower()
+    extension = AUDIO_TYPES.get(mime)
+    if extension is None:
+        raise StudioError(415, f"unsupported audio type: {mime or 'unknown'}")
+    duration = _as_number(duration_seconds)
+    if duration is not None and (duration < 0 or duration > 3600):
+        raise StudioError(422, "duration_seconds is out of range")
+    label = _clean_text(label, "label", 120)
+
+    with _LOCK:
+        index = _load_line_index(project_dir, line_id)
+        folder = _takes_root(project_dir) / line_storage_id(line_id)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        filename = f"take_{stamp}{extension}"
+        _atomic_write_bytes(folder / filename, data)
+        take = {
+            "take_id": f"take-{stamp}",
+            "file": filename,
+            "created_at": _now_iso(),
+            "duration_seconds": round(duration, 3) if duration is not None else None,
+            "mime": mime,
+            "bytes": len(data),
+            "sha256": _sha256(data),
+            "label": label,
+        }
+        index["takes"].append(take)
+        # Bound per-line disk usage; retakes keep the newest captures.
+        while len(index["takes"]) > MAX_TAKES_PER_LINE:
+            dropped = index["takes"].pop(0)
+            try:
+                (folder / str(dropped.get("file") or "")).unlink()
+            except OSError:
+                pass
+            if index.get("selected_take_id") == dropped.get("take_id"):
+                index["selected_take_id"] = None
+        if index.get("selected_take_id") is None:
+            index["selected_take_id"] = take["take_id"]
+        index["updated_at"] = _now_iso()
+        _atomic_write_json(folder / "index.json", index)
+        return {
+            "take": _public_take(index, take, project_dir, line_id),
+            "line": list_line_takes(project_dir, line_id),
+        }
+
+
+def select_take(project_dir: Path, line_id: str, take_id: str) -> dict:
+    line_id = _require_line_id(line_id)
+    take_id = _require_id(take_id, "take id")
+    with _LOCK:
+        index = _load_line_index(project_dir, line_id)
+        if not any(t.get("take_id") == take_id for t in index["takes"]):
+            raise StudioError(404, f"unknown take: {take_id}")
+        index["selected_take_id"] = take_id
+        index["updated_at"] = _now_iso()
+        _atomic_write_json(_line_index_path(project_dir, line_id), index)
+    return list_line_takes(project_dir, line_id)
+
+
+def delete_take(project_dir: Path, line_id: str, take_id: str) -> dict:
+    line_id = _require_line_id(line_id)
+    take_id = _require_id(take_id, "take id")
+    with _LOCK:
+        index = _load_line_index(project_dir, line_id)
+        target = next((t for t in index["takes"] if t.get("take_id") == take_id), None)
+        if target is None:
+            raise StudioError(404, f"unknown take: {take_id}")
+        folder = _takes_root(project_dir) / line_storage_id(line_id)
+        try:
+            (folder / str(target.get("file") or "")).unlink()
+        except OSError:
+            pass
+        index["takes"] = [t for t in index["takes"] if t.get("take_id") != take_id]
+        if index.get("selected_take_id") == take_id:
+            index["selected_take_id"] = (index["takes"][0] or {}).get("take_id") if index["takes"] else None
+        index["updated_at"] = _now_iso()
+        _atomic_write_json(_line_index_path(project_dir, line_id), index)
+    return list_line_takes(project_dir, line_id)
+
+
+# ---------------------------------------------------------------------------
+# Narration lines (canonical artifact; resilient to schema shape)
+#
+# Reads stay tolerant because earlier projects may carry a checkpoint-inline
+# artifact or a legacy key shape. Writes are strict: only the canonical
+# artifacts/narration_lines.json file is edited, the whole updated artifact is
+# validated against schemas/artifacts/narration_lines.schema.json, and the file
+# is swapped atomically. A line edit never rewrites a checkpoint directly; the
+# checkpoint fingerprint binds the canonical file digest, so an open narration
+# review goes stale until it is reloaded and approved again.
+# ---------------------------------------------------------------------------
+
+def _narration_artifact_path(project_dir: Path) -> Path:
+    return Path(project_dir) / "artifacts" / NARRATION_ARTIFACT_FILENAME
+
+
+def _validate_narration_artifact(artifact: Any) -> Optional[str]:
+    if not isinstance(artifact, dict):
+        return "artifact root must be a JSON object"
+    try:
+        from schemas.artifacts import validate_artifact
+        validate_artifact(NARRATION_STAGE, artifact)
+    except Exception as exc:  # noqa: BLE001 - schema/jsonschema error text is the detail
+        return str(exc)
+    return None
+
+
+def _narration_artifact_state(project_dir: Path) -> dict:
+    """Describe the canonical narration file, without raising for a bad file."""
+    path = _narration_artifact_path(project_dir)
+    relative = f"artifacts/{NARRATION_ARTIFACT_FILENAME}"
+    state: dict[str, Any] = {
+        "path": relative,
+        "present": False,
+        "editable": False,
+        "digest": "",
+        "revision": "",
+        "bytes": None,
+        "updated_at": None,
+        "schema_valid": False,
+        "reason": "",
+        "artifact": None,
+    }
+    try:
+        stat = path.stat()
+    except OSError:
+        state["reason"] = (
+            "canonical narration artifact is missing; the narration stage must "
+            f"write {relative}"
+        )
+        return state
+    state["present"] = True
+    state["bytes"] = stat.st_size
+    state["updated_at"] = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
+    if stat.st_size > MAX_NARRATION_ARTIFACT_BYTES:
+        state["reason"] = (
+            f"canonical narration artifact exceeds {MAX_NARRATION_ARTIFACT_BYTES} bytes"
+        )
+        return state
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        state["reason"] = "canonical narration artifact is unreadable"
+        return state
+    digest = _sha256(raw)
+    state["digest"] = digest
+    state["revision"] = digest
+    try:
+        artifact = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        state["reason"] = "canonical narration artifact is not valid UTF-8 JSON"
+        return state
+    if isinstance(artifact, dict):
+        state["artifact"] = artifact
+    error = _validate_narration_artifact(artifact)
+    if error:
+        state["reason"] = f"canonical narration artifact fails narration_lines schema: {error}"
+        return state
+    state["schema_valid"] = True
+    state["editable"] = True
+    return state
+
+
+def _find_narration_artifact(project_dir: Path) -> Optional[dict]:
+    direct = _load_json(project_dir / "artifacts" / "narration_lines.json")
+    if isinstance(direct, dict):
+        return direct
+    for path in sorted(project_dir.glob("checkpoint_*.json")):
+        checkpoint = _load_json(path)
+        if not isinstance(checkpoint, dict):
+            continue
+        artifacts = checkpoint.get("artifacts") or {}
+        value = artifacts.get("narration_lines") if isinstance(artifacts, dict) else None
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, str) and value:
+            candidate = Path(value)
+            if not candidate.is_absolute():
+                candidate = project_dir / value
+            try:
+                candidate.resolve().relative_to(Path(project_dir).resolve())
+            except (ValueError, OSError):
+                continue
+            data = _load_json(candidate)
+            if isinstance(data, dict):
+                return data
+    return None
+
+
+def _first_text(*values: Any) -> str:
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _line_texts(raw: dict, artifact: dict) -> tuple[str, str, str, str]:
+    source = _first_text(
+        raw.get("source_text"), raw.get("original_text"), raw.get("source"),
+        raw.get("text_source"), raw.get("narration"),
+    )
+    target = _first_text(
+        raw.get("translated_text"), raw.get("translation"), raw.get("target_text"),
+        raw.get("text_target"), raw.get("localized_text"),
+    )
+    text = raw.get("text")
+    if isinstance(text, dict):
+        source = source or _first_text(
+            text.get("source"), text.get("original"), text.get("primary"),
+            text.get("script"), text.get("native"),
+        )
+        target = target or _first_text(
+            text.get("translation"), text.get("target"), text.get("translated"),
+            text.get("localized"), text.get("secondary"),
+        )
+    elif isinstance(text, str):
+        source = source or text.strip()
+    if not source:
+        source = _first_text(raw.get("line"), raw.get("content"), raw.get("value"), raw.get("caption"))
+    if not target:
+        target = _first_text(raw.get("translated"), raw.get("target"), raw.get("subtitle"))
+    source_language = _first_text(
+        raw.get("language"), raw.get("source_language"), artifact.get("source_language"),
+        artifact.get("language"),
+    )
+    target_language = _first_text(
+        raw.get("target_language"), artifact.get("target_language"),
+        artifact.get("translation_language"),
+    )
+    return source, target, source_language, target_language
+
+
+def _extract_line_list(artifact: dict) -> list:
+    key = _line_list_key(artifact)
+    return artifact.get(key) if key else []
+
+
+def _line_list_key(artifact: dict) -> str:
+    for key in ("lines", "segments", "sections", "narration_lines", "items"):
+        value = artifact.get(key)
+        if isinstance(value, list):
+            return key
+    return ""
+
+
+def _narration_line_key(raw: dict, position: int) -> str:
+    """The same stable id ``get_narration`` shows for a raw line."""
+    raw_id = raw.get("line_id") or raw.get("id") or raw.get("key")
+    line_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else ""
+    return line_id or f"line-{position + 1:03d}"
+
+
+def get_narration(project_dir: Path) -> dict:
+    artifact = _find_narration_artifact(project_dir)
+    canonical = _narration_artifact_state(project_dir)
+    meta = {
+        "artifact_path": canonical["path"],
+        "artifact_present": canonical["present"],
+        "artifact_digest": canonical["digest"],
+        "artifact_revision": canonical["revision"],
+        "editable": canonical["editable"],
+        "edit_blocked_reason": canonical["reason"],
+    }
+    if artifact is None:
+        return {
+            "found": False,
+            "title": "",
+            "source_language": "",
+            "target_language": "",
+            "updated_at": None,
+            "line_count": 0,
+            "lines": [],
+            **meta,
+        }
+    path = project_dir / "artifacts" / "narration_lines.json"
+    updated_at = None
+    try:
+        if path.is_file():
+            updated_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+    except OSError:
+        pass
+    raw_lines = _extract_line_list(artifact)
+    lines: list[dict] = []
+    for position, raw in enumerate(raw_lines):
+        if not isinstance(raw, dict):
+            continue
+        source, target, source_language, target_language = _line_texts(raw, artifact)
+        raw_id = raw.get("line_id") or raw.get("id") or raw.get("key")
+        line_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else f"line-{position + 1:03d}"
+        index = _load_line_index(project_dir, line_id)
+        lines.append({
+            "line_id": line_id,
+            "scene_id": raw.get("scene_id") or raw.get("scene"),
+            "speaker": _first_text(raw.get("speaker"), raw.get("character"), raw.get("role")),
+            "label": _first_text(raw.get("label"), raw.get("title")),
+            "source_text": source,
+            "translated_text": target,
+            "source_language": source_language or _first_text(artifact.get("source_language"), artifact.get("language")),
+            "target_language": target_language or _first_text(artifact.get("target_language")),
+            "start_seconds": _as_number(raw.get("start_seconds") or raw.get("start")),
+            "end_seconds": _as_number(raw.get("end_seconds") or raw.get("end")),
+            "direction": _first_text(
+                raw.get("voice_direction"), raw.get("direction"), raw.get("delivery"),
+                raw.get("speaker_directions"),
+            ),
+            "notes": _first_text(raw.get("notes"), raw.get("note")),
+            "takes": _line_takes(index, project_dir, line_id),
+            "selected_take_id": index.get("selected_take_id"),
+        })
+    return {
+        "found": True,
+        "title": _first_text(artifact.get("title")),
+        "source_language": _first_text(artifact.get("source_language"), artifact.get("language")),
+        "target_language": _first_text(artifact.get("target_language"), artifact.get("translation_language")),
+        "updated_at": updated_at,
+        "line_count": len(lines),
+        "lines": lines,
+        **meta,
+    }
+
+
+def _line_update_text(value: Any, line_id: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise StudioError(422, f"translated_text for {line_id} must be text")
+    if len(value) > MAX_NARRATION_TEXT_CHARS:
+        raise StudioError(
+            413, f"translated_text for {line_id} exceeds {MAX_NARRATION_TEXT_CHARS} characters"
+        )
+    return value if value.strip() else ""
+
+
+def save_narration_translations(project_dir: Path, payload: dict) -> dict:
+    """Save per-line translated text and the single target language.
+
+    The canonical ``artifacts/narration_lines.json`` is the only write target:
+    the checkpoint-inline fallback read by ``get_narration`` is never edited.
+    ``expected_digest`` binds the edit to the exact artifact revision the UI
+    rendered. Every other artifact and line field is left untouched; the whole
+    updated artifact is validated against the narration_lines schema and
+    swapped atomically.
+    """
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
+    expected = _clean_text(payload.get("expected_digest"), "expected_digest", 64)
+    if not _DIGEST_RE.match(expected):
+        raise StudioError(422, "expected_digest must be the artifact sha256 digest")
+    target_language = _clean_text(
+        payload.get("target_language"), "target_language", MAX_LANGUAGE_CHARS
+    )
+    updates = payload.get("lines")
+    if not isinstance(updates, list):
+        raise StudioError(422, "lines must be a list of line updates")
+    if len(updates) > MAX_NARRATION_LINE_UPDATES:
+        raise StudioError(413, f"too many line updates (max {MAX_NARRATION_LINE_UPDATES})")
+
+    changes: dict[str, str] = {}
+    for item in updates:
+        if not isinstance(item, dict):
+            raise StudioError(422, "each line update must be an object")
+        line_id = _require_line_id(item.get("line_id"))
+        if line_id in changes:
+            raise StudioError(422, f"duplicate line update: {line_id}")
+        changes[line_id] = _line_update_text(item.get("translated_text"), line_id)
+
+    path = _narration_artifact_path(project_dir)
+    with _LOCK:
+        state = _narration_artifact_state(project_dir)
+        if not state["present"]:
+            raise StudioError(409, state["reason"] or "canonical narration artifact is missing")
+        if not state["editable"] or not isinstance(state["artifact"], dict):
+            raise StudioError(
+                409,
+                state["reason"] or "canonical narration artifact is not editable",
+            )
+        if expected != state["digest"]:
+            raise StudioError(
+                409,
+                "narration_lines changed since it was loaded — reload the narration "
+                "tab and reapply the translation edits",
+            )
+        artifact = state["artifact"]
+        list_key = _line_list_key(artifact)
+        raw_lines = artifact.get(list_key) if list_key else []
+        raw_lines = raw_lines if isinstance(raw_lines, list) else []
+
+        known: dict[str, dict] = {}
+        for position, raw in enumerate(raw_lines):
+            if isinstance(raw, dict):
+                known[_narration_line_key(raw, position)] = raw
+        unknown = sorted(set(changes) - set(known))
+        if unknown:
+            raise StudioError(422, f"unknown narration line: {unknown[0]}")
+
+        previous_target = _first_text(artifact.get("target_language"))
+        if target_language and previous_target and target_language != previous_target:
+            # The artifact carries exactly one delivered language. Retargeting
+            # while untouched lines still hold the old translation would label
+            # those lines with the wrong language.
+            for line_id, raw in known.items():
+                if line_id in changes:
+                    continue
+                if _line_texts(raw, artifact)[1]:
+                    raise StudioError(
+                        409,
+                        f"line {line_id} still carries a {previous_target} translation; "
+                        f"update or clear it before switching target_language to "
+                        f"{target_language}",
+                    )
+
+        remaining_translation = any(
+            _line_texts(raw, artifact)[1]
+            for line_id, raw in known.items()
+            if line_id not in changes
+        ) or any(bool(text) for text in changes.values())
+        if not target_language and remaining_translation:
+            raise StudioError(
+                422,
+                "target_language is required while any line carries a translation",
+            )
+
+        for line_id, text in changes.items():
+            raw = known[line_id]
+            if text:
+                raw["translated_text"] = text
+            else:
+                raw.pop("translated_text", None)
+        if target_language:
+            artifact["target_language"] = target_language
+        else:
+            artifact.pop("target_language", None)
+
+        error = _validate_narration_artifact(artifact)
+        if error:
+            raise StudioError(
+                422,
+                f"updated narration artifact fails narration_lines schema: {error}",
+            )
+        encoded = json.dumps(artifact, indent=2, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > MAX_NARRATION_ARTIFACT_BYTES:
+            raise StudioError(413, "updated narration artifact is too large")
+        _atomic_write_bytes(path, encoded)
+        result = get_narration(project_dir)
+    result["saved_line_ids"] = sorted(changes)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Gate decisions (validated by lib.checkpoint, never a raw artifact write)
+# ---------------------------------------------------------------------------
+
+def _load_checkpoint_file(project_dir: Path, stage: str) -> Optional[dict]:
+    data = _load_json(Path(project_dir) / f"checkpoint_{stage}.json")
+    return data if isinstance(data, dict) else None
+
+
+def _manifest_stage_gated(pipeline_type: Optional[str], stage: str) -> bool:
+    if not pipeline_type or pipeline_type == "unknown":
+        return False
+    try:
+        from lib.pipeline_loader import get_stage_human_approval_default, load_pipeline_readonly
+        manifest = load_pipeline_readonly(pipeline_type)
+        return bool(get_stage_human_approval_default(manifest, stage))
+    except Exception:
+        return False
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _normalized_token(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(value or "").strip().lower()).strip("-")
+
+
+def _stage_document_tokens(stage: str) -> set[str]:
+    """Names a stage's readable document may carry as its id or kind."""
+    tokens = {_normalized_token(stage)}
+    for name in STAGE_ARTIFACTS.get(stage, []):
+        tokens.add(_normalized_token(name))
+    tokens.discard("")
+    return tokens
+
+
+def _bound_documents(project_dir: Path, stage: str, checkpoint: dict) -> list[dict]:
+    """Digest the versioned Backlot documents that belong to this stage.
+
+    The checkpoint's artifact map only covers what the agent embedded (or the
+    path string it wrote, which names no content). A gate reviewer also reads
+    the versioned document Backlot renders, so bind its latest version bytes —
+    content, version number, and digest — into the review fingerprint.
+
+    Mapping is by document ``kind`` or ``doc_id`` against the stage name and
+    its declared artifact names (``script``, ``scene_plan``,
+    ``narration_lines``, ``research_brief``, ...). A checkpoint may instead
+    name the exact documents in ``metadata.studio_documents`` when a pipeline
+    uses an unusual id or kind.
+    """
+    metadata = checkpoint.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    explicit = metadata.get("studio_documents")
+    explicit_ids: Optional[set[str]] = None
+    if isinstance(explicit, list):
+        explicit_ids = {
+            item.strip()
+            for item in explicit
+            if isinstance(item, str) and item.strip()
+        }
+
+    tokens = _stage_document_tokens(stage)
+    root = _documents_root(project_dir)
+    if not root.is_dir():
+        return []
+
+    bound: list[dict] = []
+    for entry_dir in sorted(root.iterdir()):
+        if not entry_dir.is_dir() or entry_dir.name.startswith((".", "_")):
+            continue
+        doc_id = entry_dir.name
+        manifest = _load_json(entry_dir / "manifest.json")
+        if not isinstance(manifest, dict):
+            continue
+        matched = (
+            doc_id in explicit_ids
+            if explicit_ids is not None
+            else (
+                _normalized_token(doc_id) in tokens
+                or _normalized_token(manifest.get("kind")) in tokens
+            )
+        )
+        if not matched:
+            continue
+        versions = [v for v in (manifest.get("versions") or []) if isinstance(v, dict)]
+        latest_version = manifest.get("latest_version")
+        entry = next((v for v in versions if v.get("version") == latest_version), None)
+        if entry is None and versions:
+            entry = versions[-1]
+        record: dict[str, Any] = {
+            "doc_id": doc_id,
+            "kind": manifest.get("kind") or "doc",
+            "latest_version": entry.get("version") if entry else latest_version,
+            "declared_sha256": entry.get("sha256") if entry else None,
+            "bytes": entry.get("bytes") if entry else None,
+        }
+        version_file = entry_dir / str((entry or {}).get("file") or "")
+        try:
+            if version_file.is_file() and entry is not None:
+                record["sha256"] = _file_sha256(version_file)
+            else:
+                record["missing"] = True
+        except OSError:
+            record["unreadable"] = True
+        bound.append(record)
+        if len(bound) >= MAX_BOUND_DOCUMENTS:
+            break
+    return bound
+
+
+def _artifact_file_digests(project_dir: Path, artifacts: Any) -> list[dict]:
+    """Digest artifact values stored as paths, since a path string is not content."""
+    if not isinstance(artifacts, dict):
+        return []
+    project_root = Path(project_dir).resolve()
+    bound: list[dict] = []
+    for name in sorted(artifacts.keys()):
+        value = artifacts.get(name)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        candidate = Path(value)
+        if not candidate.is_absolute():
+            candidate = Path(project_dir) / value
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(project_root)
+        except (ValueError, OSError):
+            continue
+        record: dict[str, Any] = {"artifact": name, "path": value}
+        try:
+            if resolved.is_file() and resolved.stat().st_size <= MAX_FINGERPRINT_FILE_BYTES:
+                record["sha256"] = _file_sha256(resolved)
+            elif resolved.is_file():
+                record["oversize"] = True
+            else:
+                record["missing"] = True
+        except OSError:
+            record["unreadable"] = True
+        bound.append(record)
+    return bound
+
+
+def _canonical_stage_artifact_digests(project_dir: Path, stage: str, artifacts: Any) -> list[dict]:
+    """Digest canonical artifact files the stage gate is actually reviewing.
+
+    ``narration_lines`` may reach a checkpoint only as a path string or not at
+    all, so the gate must bind the canonical file Backlot edits directly. An
+    in-Studio translation save then invalidates that review fingerprint.
+    """
+    bound: list[dict] = []
+    names = set(STAGE_ARTIFACTS.get(stage, []))
+    if isinstance(artifacts, dict):
+        names.update(artifacts.keys())
+    if stage != NARRATION_STAGE and NARRATION_STAGE not in names:
+        return bound
+    path = _narration_artifact_path(project_dir)
+    record: dict[str, Any] = {
+        "artifact": NARRATION_STAGE,
+        "path": f"artifacts/{NARRATION_ARTIFACT_FILENAME}",
+    }
+    try:
+        if path.is_file() and path.stat().st_size <= MAX_FINGERPRINT_FILE_BYTES:
+            record["sha256"] = _file_sha256(path)
+        elif path.is_file():
+            record["oversize"] = True
+        else:
+            record["missing"] = True
+    except OSError:
+        record["unreadable"] = True
+    bound.append(record)
+    return bound
+
+
+def checkpoint_fingerprint(checkpoint: Optional[dict], project_dir: Optional[Path] = None) -> str:
+    """Stable identity for the exact review a decision is answering.
+
+    Binds an approval to the checkpoint revision on screen — timestamp plus a
+    canonical hash of the artifact map — and, when a project directory is
+    given, to the Backlot document versions, path-string artifact files, and
+    canonical narration_lines file that belong to that stage. If the agent
+    rewrites the checkpoint, a bound document, or the narration lines between
+    render and click, the fingerprint changes and the write is rejected as
+    stale.
+    """
+    if not isinstance(checkpoint, dict):
+        return ""
+    material: dict[str, Any] = {
+        "stage": checkpoint.get("stage"),
+        "status": checkpoint.get("status"),
+        "timestamp": checkpoint.get("timestamp"),
+        "artifacts": checkpoint.get("artifacts"),
+    }
+    if project_dir is not None:
+        stage = str(checkpoint.get("stage") or "")
+        binding: dict[str, Any] = {
+            "fingerprint_version": FINGERPRINT_VERSION,
+            "stage": stage,
+            "status": checkpoint.get("status"),
+            "timestamp": checkpoint.get("timestamp"),
+            "artifacts": checkpoint.get("artifacts"),
+            "documents": _bound_documents(project_dir, stage, checkpoint),
+            "artifact_files": _artifact_file_digests(project_dir, checkpoint.get("artifacts")),
+            "canonical_artifacts": _canonical_stage_artifact_digests(
+                project_dir, stage, checkpoint.get("artifacts")
+            ),
+        }
+        checkpoint_path = Path(project_dir) / f"checkpoint_{stage}.json"
+        try:
+            if checkpoint_path.is_file():
+                binding["checkpoint_file_sha256"] = _file_sha256(checkpoint_path)
+        except OSError:
+            binding["checkpoint_file_unreadable"] = True
+        material = binding
+    encoded = json.dumps(
+        material,
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return _sha256(encoded.encode("utf-8"))
+
+
+def pending_review(project_dir: Path, stage: Optional[str] = None) -> Optional[dict]:
+    """The gate awaiting human review, with the fingerprint of that revision.
+
+    ``stage`` binds the answer to the stage the board is actually showing, so
+    two awaiting checkpoints cannot disagree between board and Studio. Empty
+    when no gated checkpoint is in ``awaiting_human`` state.
+    """
+    for path in sorted(Path(project_dir).glob("checkpoint_*.json")):
+        checkpoint = _load_json(path)
+        if not isinstance(checkpoint, dict) or checkpoint.get("status") != "awaiting_human":
+            continue
+        checkpoint_stage = checkpoint.get("stage") or path.stem[len("checkpoint_"):]
+        if stage and checkpoint_stage != stage:
+            continue
+        if not _manifest_stage_gated(checkpoint.get("pipeline_type"), checkpoint_stage):
+            continue
+        artifacts = checkpoint.get("artifacts") if isinstance(checkpoint.get("artifacts"), dict) else {}
+        return {
+            "stage": checkpoint_stage,
+            "pipeline_type": checkpoint.get("pipeline_type"),
+            "timestamp": checkpoint.get("timestamp"),
+            "artifacts": list(artifacts.keys()),
+            "documents": _bound_documents(project_dir, checkpoint_stage, checkpoint),
+            "fingerprint_version": FINGERPRINT_VERSION,
+            "review_fingerprint": checkpoint_fingerprint(checkpoint, project_dir),
+        }
+    return None
+
+
+
+def _gate_log_entry(
+    stage: str,
+    action: str,
+    status: str,
+    feedback: str,
+    actor: str,
+    fingerprint: str,
+) -> dict:
+    return {
+        "decided_at": _now_iso(),
+        "stage": stage,
+        "action": action,
+        "checkpoint_status": status,
+        "feedback": feedback,
+        "actor": actor,
+        "review_fingerprint": fingerprint,
+    }
+
+
+def record_gate_decision(
+    project_dir: Path,
+    stage: str,
+    action: str,
+    feedback: str,
+    expected_fingerprint: Optional[str] = None,
+    *,
+    actor: str = "local-user",
+) -> dict:
+    stage = _require_stage(stage)
+    if action not in ("approve", "request_changes"):
+        raise StudioError(422, "action must be 'approve' or 'request_changes'")
+    feedback = _clean_text(feedback, "feedback", MAX_NOTE_CHARS)
+    if action == "request_changes" and not feedback:
+        raise StudioError(422, "feedback is required when requesting changes")
+
+    with _LOCK:
+        checkpoint = _load_checkpoint_file(project_dir, stage)
+        if checkpoint is None:
+            raise StudioError(404, f"no checkpoint for stage: {stage}")
+        status = checkpoint.get("status")
+        if status != "awaiting_human":
+            raise StudioError(409, f"stage is not awaiting review (status: {status})")
+        pipeline_type = checkpoint.get("pipeline_type")
+        if not _manifest_stage_gated(pipeline_type, stage):
+            raise StudioError(409, f"stage {stage} is not a human approval gate in pipeline {pipeline_type}")
+
+        # Bind the decision to the review the UI actually rendered. A missing
+        # fingerprint is refused rather than trusted: approving blind is the
+        # exact stale-review defect this guard exists to prevent. The
+        # fingerprint covers the checkpoint revision, the stage's bound Backlot
+        # document versions, and any artifact stored by path.
+        fingerprint = checkpoint_fingerprint(checkpoint, project_dir)
+        expected = (expected_fingerprint or "").strip()
+        if not expected:
+            raise StudioError(422, "review_fingerprint is required")
+        if expected != fingerprint:
+            raise StudioError(
+                409,
+                "this review is stale — the checkpoint or a bound document changed "
+                "since the page loaded; reload and review again",
+            )
+
+        if action == "request_changes":
+            entry = _gate_log_entry(stage, action, "awaiting_human", feedback, actor, fingerprint)
+            _append_gate_log(project_dir, entry)
+            return {
+                "stage": stage,
+                "action": action,
+                "status": "awaiting_human",
+                "human_approved": False,
+                "timestamp": checkpoint.get("timestamp"),
+                "review_fingerprint": fingerprint,
+                "gate_log": entry,
+            }
+
+        artifacts = checkpoint.get("artifacts")
+        if not isinstance(artifacts, dict):
+            raise StudioError(409, "checkpoint has no artifact map to approve")
+        updated = {name: value for name, value in artifacts.items()}
+        if stage == "proposal":
+            proposal = updated.get("proposal_packet")
+            if not isinstance(proposal, dict):
+                raise StudioError(409, "proposal packet is not inline JSON; approve it in chat")
+            proposal = json.loads(json.dumps(proposal))
+            approval = proposal.get("approval")
+            if not isinstance(approval, dict):
+                approval = {}
+            approval["status"] = "approved_with_changes" if feedback else "approved"
+            if feedback:
+                approval["user_notes"] = feedback
+            proposal["approval"] = approval
+            updated["proposal_packet"] = proposal
+
+        from lib.checkpoint import CheckpointValidationError, write_checkpoint
+        metadata = checkpoint.get("metadata")
+        metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        metadata["approval_recorded_via"] = "backlot-studio gate decision"
+        try:
+            path = write_checkpoint(
+                Path(project_dir).parent,
+                Path(project_dir).name,
+                stage,
+                "completed",
+                updated,
+                pipeline_type=pipeline_type,
+                style_playbook=checkpoint.get("style_playbook"),
+                checkpoint_policy=checkpoint.get("checkpoint_policy") or "guided",
+                human_approval_required=True,
+                human_approved=True,
+                review=checkpoint.get("review"),
+                cost_snapshot=checkpoint.get("cost_snapshot"),
+                metadata=metadata,
+            )
+        except CheckpointValidationError as exc:
+            raise StudioError(409, str(exc)) from exc
+        except (OSError, ValueError) as exc:
+            raise StudioError(500, f"checkpoint write failed: {exc}") from exc
+
+        entry = _gate_log_entry(stage, action, "completed", feedback, actor, fingerprint)
+        entry["checkpoint_file"] = Path(path).name
+        _append_gate_log(project_dir, entry)
+        return {
+            "stage": stage,
+            "action": action,
+            "status": "completed",
+            "human_approved": True,
+            "timestamp": _now_iso(),
+            "review_fingerprint": fingerprint,
+            "gate_log": entry,
+        }
+
+# ---------------------------------------------------------------------------
+# Progress: manifest-derived step tracker for the Studio Progress tab
+#
+# The board already derives a stage rail (backlot.state). Studio needs the same
+# truth plus the setup half the board shows less clearly (research, proposal,
+# script) and small, read-only artifact previews. This reads the project
+# manifest via lib.pipeline_loader, the per-stage checkpoint files, and
+# artifacts/*.json; it writes nothing and never changes a manifest or schema.
+# ---------------------------------------------------------------------------
+
+def _pipeline_label(pipeline_type: str) -> str:
+    labels = {
+        "openmontage-studio": "OpenMontage Studio",
+    }
+    return labels.get(pipeline_type) or pipeline_type or "unknown"
+
+
+def _stage_label(stage: str) -> str:
+    return STAGE_LABELS.get(stage) or str(stage).replace("_", " ").title()
+
+
+def _artifact_label(name: str) -> str:
+    return ARTIFACT_LABELS.get(name) or str(name).replace("_", " ").title()
+
+
+def _stage_half(stage: str) -> str:
+    """Setup (research/proposal/script) vs production for the tracker grouping."""
+    return "setup" if stage in SETUP_STAGES else "production"
+
+
+def _clip_text(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.split())
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _progress_document_ref(doc_id: str, manifest: Optional[dict]) -> dict:
+    """Small, tokenless reference to one versioned Studio document.
+
+    The Studio page opens a document by hitting the guarded API with its
+    header token; the reference carries no URL and no token, so it is safe in
+    the aggregate payload.
+    """
+    if not isinstance(manifest, dict):
+        return {
+            "doc_id": doc_id,
+            "title": doc_id.replace("-", " ").title()[:MAX_DOC_REF_TITLE_CHARS],
+            "kind": "doc",
+            "latest_version": 0,
+            "updated_at": None,
+            "available": False,
+        }
+    title = _clip_text(manifest.get("title") or doc_id, MAX_DOC_REF_TITLE_CHARS)
+    latest = manifest.get("latest_version") or 0
+    version = int(latest) if isinstance(latest, int) and not isinstance(latest, bool) else 0
+    updated = manifest.get("updated_at")
+    return {
+        "doc_id": doc_id,
+        "title": title,
+        "kind": _clip_text(manifest.get("kind") or "doc", MAX_KIND_CHARS),
+        "latest_version": max(0, version),
+        "updated_at": _clip_text(updated, MAX_TIME_CHARS) or None,
+        "available": version > 0,
+    }
+
+
+def _document_index(project_dir: Path) -> list[tuple[str, dict]]:
+    """Every readable document manifest, loaded once per aggregate call."""
+    root = _documents_root(project_dir)
+    if not root.is_dir():
+        return []
+    out: list[tuple[str, dict]] = []
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return []
+    for entry_dir in entries[:MAX_PROGRESS_DOC_SCAN]:
+        if not entry_dir.is_dir() or entry_dir.name.startswith((".", "_")):
+            continue
+        if not _DOC_ID_RE.match(entry_dir.name):
+            continue
+        manifest = _load_json_limited(entry_dir / "manifest.json", MAX_DOC_BYTES)
+        if isinstance(manifest, dict):
+            out.append((entry_dir.name, manifest))
+    return out
+
+
+def _documents_for_stage(
+    stage: str,
+    checkpoint: Optional[dict],
+    document_index: list[tuple[str, dict]],
+) -> list[dict]:
+    """Versioned Studio documents this stage produced (bounded)."""
+    explicit_ids: Optional[set[str]] = None
+    if isinstance(checkpoint, dict):
+        metadata = checkpoint.get("metadata")
+        explicit = (metadata or {}).get("studio_documents") if isinstance(metadata, dict) else None
+        if isinstance(explicit, list):
+            ids = {
+                item.strip()
+                for item in explicit
+                if isinstance(item, str) and item.strip()
+            }
+            # An empty list means "not declared", not "bind nothing".
+            if ids:
+                explicit_ids = ids
+    tokens = _stage_document_tokens(stage)
+    found: list[dict] = []
+    for doc_id, manifest in document_index:
+        matched = (
+            doc_id in explicit_ids
+            if explicit_ids is not None
+            else (
+                _normalized_token(doc_id) in tokens
+                or _normalized_token(manifest.get("kind")) in tokens
+            )
+        )
+        if not matched:
+            continue
+        ref = _progress_document_ref(doc_id, manifest)
+        if ref["available"]:
+            found.append(ref)
+        if len(found) >= MAX_STAGE_DOCUMENTS:
+            break
+    found.sort(key=lambda d: str(d.get("updated_at") or ""), reverse=True)
+    return found
+
+
+def _resolve_checkpoint_artifact(project_dir: Path, value: Any) -> tuple[Any, bool]:
+    """Resolve an inline artifact or a bounded path reference.
+
+    Older checkpoints may store a project-relative path instead of inline JSON.
+    Paths are followed only inside the project (same rule as
+    ``backlot.state._resolve_artifact``) and only under a size cap, so the
+    progress aggregate cannot be made to read arbitrary or huge files.
+    """
+    if isinstance(value, str) and value:
+        candidate = Path(value)
+        if not candidate.is_absolute():
+            candidate = Path(project_dir) / value
+        try:
+            candidate.resolve().relative_to(Path(project_dir).resolve())
+        except (ValueError, OSError):
+            return None, True
+        return _load_json_limited(candidate, MAX_ARTIFACT_PREVIEW_BYTES), True
+    return value, False
+
+
+def _artifact_preview(name: str, artifact: Any) -> dict:
+    """A bounded title/summary/counts view of one artifact (never the full JSON)."""
+    preview: dict[str, Any] = {"name": name, "label": _artifact_label(name)}
+    if isinstance(artifact, str):
+        preview["source"] = "path"
+        return preview
+    if not isinstance(artifact, dict):
+        preview["source"] = "unknown"
+        return preview
+
+    title = ""
+    for key in ("title", "topic", "name"):
+        value = artifact.get(key)
+        if isinstance(value, str) and value.strip():
+            title = value
+            break
+    if not title and name == "proposal_packet":
+        selected = artifact.get("selected_concept")
+        if isinstance(selected, dict):
+            concept_id = selected.get("concept_id")
+            if isinstance(concept_id, str) and concept_id:
+                title = f"Concept {concept_id}"
+                for option in artifact.get("concept_options") or []:
+                    if isinstance(option, dict) and option.get("id") == concept_id:
+                        option_title = option.get("title")
+                        if isinstance(option_title, str) and option_title.strip():
+                            title = option_title
+                        break
+    if title:
+        preview["title"] = _clip_text(title, MAX_PREVIEW_TITLE_CHARS)
+
+    summary = ""
+    if name == "research_brief":
+        summary = _clip_text(artifact.get("research_summary") or "", MAX_PREVIEW_SUMMARY_CHARS)
+        if not summary:
+            landscape = artifact.get("landscape")
+            if isinstance(landscape, dict):
+                existing = landscape.get("existing_content")
+                if isinstance(existing, list):
+                    summary = f"{len(existing)} existing pieces mapped"
+    elif name == "proposal_packet":
+        selected = artifact.get("selected_concept")
+        if isinstance(selected, dict):
+            summary = _clip_text(selected.get("rationale") or "", MAX_PREVIEW_SUMMARY_CHARS)
+        if not summary:
+            plan = artifact.get("production_plan")
+            if isinstance(plan, dict):
+                runtime = plan.get("render_runtime")
+                if isinstance(runtime, str) and runtime:
+                    summary = f"Selected runtime: {runtime}"
+    elif name == "script":
+        title_value = artifact.get("title")
+        title_text = _clip_text(title_value, MAX_PREVIEW_SUMMARY_CHARS) if isinstance(title_value, str) else ""
+        total = _as_number(artifact.get("total_duration_seconds"))
+        duration = f"{round(total, 1)}s target" if total is not None else ""
+        summary = " · ".join(part for part in (title_text, duration) if part)
+    elif name == "decision_log":
+        decisions = artifact.get("decisions")
+        if isinstance(decisions, list) and decisions:
+            latest = decisions[-1]
+            if isinstance(latest, dict):
+                summary = _clip_text(
+                    str(latest.get("subject") or latest.get("category") or ""),
+                    MAX_PREVIEW_SUMMARY_CHARS,
+                )
+    elif name == "final_review":
+        status = artifact.get("status")
+        if isinstance(status, str) and status:
+            summary = f"Status: {status}"
+    if summary:
+        preview["summary"] = summary
+
+    counts: dict[str, int] = {}
+    def add_count(key: str, value: Any) -> None:
+        if len(counts) >= MAX_PREVIEW_COUNTS:
+            return
+        if isinstance(value, list):
+            counts[key] = len(value)
+        elif isinstance(value, dict):
+            counts[key] = len(value)
+
+    if name == "research_brief":
+        add_count("data_points", artifact.get("data_points"))
+        add_count("angles", artifact.get("angles_discovered"))
+        add_count("sources", artifact.get("sources"))
+    elif name == "proposal_packet":
+        add_count("concepts", artifact.get("concept_options"))
+        cost = artifact.get("cost_estimate")
+        if isinstance(cost, dict):
+            total = _as_number(cost.get("total_estimated_usd"))
+            if total is not None:
+                preview["estimated_usd"] = round(total, 2)
+            add_count("cost_items", cost.get("line_items"))
+    elif name == "script":
+        add_count("sections", artifact.get("sections"))
+    elif name == "scene_plan":
+        add_count("scenes", artifact.get("scenes"))
+    elif name == "narration_lines":
+        add_count("lines", artifact.get("lines"))
+        source_language = artifact.get("source_language")
+        if isinstance(source_language, str) and source_language:
+            preview["source_language"] = source_language[:40]
+        target_language = artifact.get("target_language")
+        if isinstance(target_language, str) and target_language:
+            preview["target_language"] = target_language[:40]
+    elif name == "asset_manifest":
+        add_count("assets", artifact.get("assets"))
+        total = _as_number(artifact.get("total_cost_usd"))
+        if total is not None:
+            preview["estimated_usd"] = round(total, 2)
+    elif name == "edit_decisions":
+        add_count("cuts", artifact.get("cuts"))
+    elif name == "decision_log":
+        add_count("decisions", artifact.get("decisions"))
+    elif name == "publish_log":
+        add_count("entries", artifact.get("entries"))
+    if counts:
+        preview["counts"] = counts
+    return preview
+
+
+def _load_standalone_artifacts(project_dir: Path) -> dict[str, Any]:
+    """artifacts/*.json keyed by artifact name (bounded, defensive).
+
+    Only files whose stem matches a registered artifact name are read, so a
+    hand-dropped file cannot inject an arbitrary key or an unbounded payload.
+    """
+    out: dict[str, Any] = {}
+    art_dir = Path(project_dir) / "artifacts"
+    if not art_dir.is_dir():
+        return out
+    try:
+        entries = sorted(art_dir.glob("*.json"))
+    except OSError:
+        return out
+    allowed = set(STAGE_ARTIFACTS_ALL)
+    for path in entries[:MAX_ARTIFACT_FILES_SCAN]:
+        name = path.stem
+        if name not in allowed:
+            continue
+        try:
+            if not path.is_file() or path.stat().st_size > MAX_ARTIFACT_PREVIEW_BYTES:
+                continue
+        except OSError:
+            continue
+        data = _load_json(path)
+        if isinstance(data, dict):
+            out[name] = data
+    return out
+
+
+def _load_stage_checkpoints(project_dir: Path) -> dict[str, dict]:
+    """checkpoint_<stage>.json per stage (bounded; malformed files skipped)."""
+    out: dict[str, dict] = {}
+    try:
+        paths = sorted(Path(project_dir).glob("checkpoint_*.json"))
+    except OSError:
+        return out
+    for path in paths[:MAX_PROGRESS_STAGES]:
+        stage = path.stem[len("checkpoint_"):]
+        if not _STAGE_RE.match(stage):
+            continue
+        data = _load_json_limited(path, MAX_CHECKPOINT_BYTES)
+        if isinstance(data, dict):
+            out[stage] = data
+    return out
+
+
+def _manifest_stages(pipeline_type: str) -> list[dict]:
+    """Ordered stage defs (name/gated/produces) from the manifest, or fallback.
+
+    Reuses ``backlot.state``'s manifest cache so the board rail and the Studio
+    tracker read the same fields from the same parse.
+    """
+    if pipeline_type and pipeline_type != "unknown":
+        try:
+            from backlot.state import _load_pipeline_meta
+            meta = _load_pipeline_meta(pipeline_type)
+            stages = [
+                {
+                    "name": stage["name"],
+                    "gated": bool(stage.get("gated")),
+                    "produces": [
+                        str(name) for name in (stage.get("produces") or [])
+                        if isinstance(name, str) and name
+                    ],
+                }
+                for stage in meta.get("stages", [])
+                if isinstance(stage, dict) and stage.get("name")
+            ]
+            if stages:
+                return stages
+        except Exception:
+            pass
+    # Same fallback rail the board uses, so an unknown pipeline still shows a
+    # familiar step list instead of nothing.
+    try:
+        from backlot.state import FALLBACK_STAGES
+        names = list(FALLBACK_STAGES)
+    except Exception:
+        names = list(STAGE_ARTIFACTS)
+    return [
+        {"name": name, "gated": False, "produces": []}
+        for name in names
+    ]
+
+
+def _project_pipeline_type(project_dir: Path, checkpoints: dict[str, dict]) -> str:
+    marker = _load_json_limited(Path(project_dir) / "project.json", 64 * 1024)
+    pipeline_type = marker.get("pipeline_type") if isinstance(marker, dict) else None
+    if isinstance(pipeline_type, str) and pipeline_type:
+        return pipeline_type
+    for checkpoint in checkpoints.values():
+        value = checkpoint.get("pipeline_type")
+        if isinstance(value, str) and value and value != "unknown":
+            return value
+    return "unknown"
+
+
+def _stage_status(checkpoint: Optional[dict]) -> str:
+    if not isinstance(checkpoint, dict):
+        return "pending"
+    status = checkpoint.get("status")
+    return status if isinstance(status, str) and status else "pending"
+
+
+def _bounded_partial_progress(partial: Any) -> Optional[dict]:
+    """Flatten heartbeat metadata into a few short scalar fields.
+
+    The setup skill writes ``metadata.partial_progress`` (step + updated_at and
+    occasionally counters). Only scalars survive, clipped, so a hand-written
+    checkpoint cannot inflate the polled aggregate.
+    """
+    if not isinstance(partial, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key, value in list(partial.items())[:MAX_PARTIAL_FIELDS]:
+        if not isinstance(key, str) or not key or len(key) > 40:
+            continue
+        if isinstance(value, bool) or isinstance(value, (int, float)):
+            out[key] = value
+        elif isinstance(value, str):
+            out[key] = _clip_text(value, MAX_PARTIAL_VALUE_CHARS)
+        elif isinstance(value, (list, dict)):
+            # Aggregate detail (scene ids, counters) becomes a count.
+            out[f"{key}_count"] = len(value)
+    return out or None
+
+
+def _next_action_text(stages: list[dict], awaiting: Optional[dict]) -> str:
+    if awaiting is not None:
+        label = _stage_label(awaiting["name"])
+        return (
+            f"Waiting for you: review the {label.lower()} checkpoint in "
+            "the panel above, then approve it or request changes."
+        )
+    for stage in stages:
+        if stage["status"] == "failed":
+            return (
+                f"The {_stage_label(stage['name']).lower()} stage failed. "
+                "Check the error, then ask your agent to retry the stage."
+            )
+    active = next((s for s in stages if s["status"] != "completed"), None)
+    if active is None:
+        return "Every stage is complete. Review the published export."
+    name = active["name"]
+    label = _stage_label(name)
+    if active["status"] == "in_progress":
+        if name in SETUP_STAGES:
+            return f"Your agent is working on {label.lower()}. This page updates as it finishes."
+        return f"Your agent is producing {label.lower()}. This page updates as it finishes."
+    if name in SETUP_STAGES:
+        return (
+            f"Next step: finish setup at {label.lower()}. Tell your agent to "
+            f"start the {label.lower()} stage in chat."
+        )
+    return (
+        f"Next step: {label.lower()}. Run the production workflow in chat "
+        "to continue; this page updates as each stage finishes."
+    )
+
+
+def get_progress(project_dir: Path) -> dict:
+    """Manifest-derived step tracker with small artifact/document summaries.
+
+    Reads the project manifest, checkpoint files, standalone artifacts, and the
+    versioned Studio documents. Writes nothing; every list and preview is bound
+    so a polled aggregate cannot grow without limit.
+    """
+    project_dir = Path(project_dir)
+    checkpoints = _load_stage_checkpoints(project_dir)
+    pipeline_type = _project_pipeline_type(project_dir, checkpoints)
+    stage_defs = _manifest_stages(pipeline_type)[:MAX_PROGRESS_STAGES]
+    standalone = _load_standalone_artifacts(project_dir)
+    document_index = _document_index(project_dir)
+
+    active_stage: Optional[str] = None
+    awaiting_stage: Optional[str] = None
+    stage_views: list[dict] = []
+
+    for stage_def in stage_defs:
+        name = stage_def["name"]
+        checkpoint = checkpoints.get(name)
+        status = _stage_status(checkpoint)
+        artifacts_map = (
+            checkpoint.get("artifacts") if isinstance(checkpoint, dict)
+            and isinstance(checkpoint.get("artifacts"), dict) else {}
+        )
+        produces = list(stage_def.get("produces") or [])
+        if not produces and name in STAGE_ARTIFACTS:
+            produces = list(STAGE_ARTIFACTS[name])
+        completed = status == "completed"
+        approved = completed and bool(
+            isinstance(checkpoint, dict) and checkpoint.get("human_approved")
+        )
+        awaiting_review = status == "awaiting_human"
+        if awaiting_review and awaiting_stage is None:
+            awaiting_stage = name
+        if status != "completed" and active_stage is None:
+            active_stage = name
+
+        artifact_previews: list[dict] = []
+        for artifact_name in produces:
+            if len(artifact_previews) >= MAX_STAGE_ARTIFACTS:
+                break
+            if artifact_name in artifacts_map:
+                raw = artifacts_map[artifact_name]
+                resolved, _ = _resolve_checkpoint_artifact(project_dir, raw)
+                if isinstance(resolved, dict):
+                    preview = _artifact_preview(artifact_name, resolved)
+                    preview["available"] = True
+                elif isinstance(raw, str):
+                    # A path reference: shown, but its content is not exposed.
+                    preview = {
+                        "name": artifact_name,
+                        "label": _artifact_label(artifact_name),
+                        "source": "path",
+                        "available": False,
+                    }
+                else:
+                    preview = _artifact_preview(artifact_name, resolved)
+                    preview["available"] = False
+                artifact_previews.append(preview)
+            elif artifact_name in standalone:
+                # A standalone artifacts/<name>.json exists even when the
+                # checkpoint embedded only a path (or nothing yet).
+                preview = _artifact_preview(artifact_name, standalone[artifact_name])
+                preview["available"] = True
+                artifact_previews.append(preview)
+            else:
+                artifact_previews.append({
+                    "name": artifact_name,
+                    "label": _artifact_label(artifact_name),
+                    "available": False,
+                })
+
+        stage_view: dict[str, Any] = {
+            "name": name,
+            "label": _stage_label(name),
+            "half": _stage_half(name),
+            # ``gate`` is the manifest's human_approval_default; ``gated`` is
+            # kept as the field name the board's stage rail already uses.
+            "gate": bool(stage_def.get("gated")),
+            "gated": bool(stage_def.get("gated")),
+            "status": status,
+            "completed": completed,
+            "approved": approved,
+            "awaiting_review": awaiting_review,
+            "awaiting_human": status == "awaiting_human",
+            "produces": produces,
+            "artifacts": artifact_previews,
+            "documents": _documents_for_stage(name, checkpoint, document_index),
+            "timestamp": checkpoint.get("timestamp") if isinstance(checkpoint, dict) else None,
+        }
+        if isinstance(checkpoint, dict):
+            if checkpoint.get("human_approved") is False:
+                stage_view["human_approved"] = False
+            partial = (checkpoint.get("metadata") or {}).get("partial_progress") \
+                if isinstance(checkpoint.get("metadata"), dict) else None
+            if partial is not None:
+                stage_view["partial_progress"] = _bounded_partial_progress(partial)
+            error = checkpoint.get("error")
+            if error:
+                stage_view["error"] = _clip_text(str(error), MAX_STAGE_ERROR_CHARS)
+        stage_views.append(stage_view)
+
+    # Setup artifacts + versioned docs beyond the per-stage list (durable
+    # visibility in the Progress and Documents tabs).
+    setup_documents: list[dict] = []
+    seen_docs: set[str] = set()
+    setup_roles = {
+        "research", "research-brief", "brief", "proposal", "proposal-packet",
+        "script", "channel", "competitors",
+    }
+    for doc_id, manifest in document_index:
+        if len(setup_documents) >= MAX_SETUP_DOCUMENTS:
+            break
+        ref = _progress_document_ref(doc_id, manifest)
+        if not ref["available"]:
+            continue
+        kind = _normalized_token(ref["kind"])
+        if kind not in setup_roles or ref["doc_id"] in seen_docs:
+            continue
+        seen_docs.add(ref["doc_id"])
+        ref["role"] = kind
+        setup_documents.append(ref)
+    role_order = {
+        "research": 0, "research-brief": 0, "brief": 1,
+        "proposal": 2, "proposal-packet": 2, "script": 3,
+        "channel": 4, "competitors": 5,
+    }
+    setup_documents.sort(
+        key=lambda d: (role_order.get(d["role"], len(role_order)), str(d.get("updated_at") or ""))
+    )
+
+    assigned_names = {
+        name for stage in stage_views for name in stage["produces"]
+    }
+    unassigned_artifacts = []
+    for name in standalone:
+        if name in assigned_names:
+            continue
+        preview = _artifact_preview(name, standalone[name])
+        preview["available"] = True
+        unassigned_artifacts.append(preview)
+        if len(unassigned_artifacts) >= MAX_UNASSIGNED_ARTIFACTS:
+            break
+
+    awaiting_view = next(
+        (stage for stage in stage_views if stage["name"] == awaiting_stage),
+        None,
+    )
+    return {
+        "pipeline_type": pipeline_type,
+        "pipeline_label": _pipeline_label(pipeline_type),
+        "stages": stage_views,
+        "active_stage": active_stage,
+        "awaiting_human_stage": awaiting_stage,
+        "active_stage_label": _stage_label(active_stage) if active_stage else None,
+        "next_action": _next_action_text(stage_views, awaiting_view),
+        "setup_documents": setup_documents,
+        "unassigned_artifacts": unassigned_artifacts,
+        "generated_at": _now_iso(),
+    }

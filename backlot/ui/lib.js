@@ -95,6 +95,43 @@ export function waveBars(container, seedStr, count = 26, maxH = 14) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Project workspace navigation
+//
+// The board (/p/<id>) and Studio (/studio/<id>) are two views of one project.
+// Both pages render the same breadcrumb and project tabs so the relationship
+// is explicit and moving between views never feels like leaving the project.
+// ---------------------------------------------------------------------------
+
+export function projectBreadcrumb(projectId, title, { series = null } = {}) {
+  const libraryHref = series ? `/?${new URLSearchParams({ series })}` : "/";
+  return el("nav", { class: "project-crumbs", "aria-label": "Breadcrumb" },
+    el("a", { href: "/", title: "Back to the project library" }, "Backlot"),
+    el("span", { class: "sep", "aria-hidden": "true" }, "/"),
+    el("a", {
+      href: libraryHref,
+      title: series ? `Back to the ${series} series` : "Back to the project library",
+    }, "Library"),
+    el("span", { class: "sep", "aria-hidden": "true" }, "/"),
+    el("span", { class: "current", "aria-current": "page" }, title || projectId || "Project"));
+}
+
+export function projectViewTabs(projectId, active, { series = null, suffix = "" } = {}) {
+  const id = encodeURIComponent(projectId);
+  const libraryHref = series ? `/?${new URLSearchParams({ series })}` : "/";
+  const tab = (key, label, sub, href) => el("a", {
+    class: `project-tab${active === key ? " on" : ""}`,
+    href,
+    "aria-current": active === key ? "page" : null,
+  },
+    el("span", { class: "pt-label" }, label),
+    el("span", { class: "pt-sub" }, sub));
+  return el("nav", { class: "project-tabs", "aria-label": "Project views" },
+    tab("overview", "Overview", "Storyboard, stages, and review gates", `/p/${id}${suffix}`),
+    tab("studio", "Studio", "Workflow, documents, channel & competitors, narration", `/studio/${id}`),
+    el("a", { class: "project-library-link", href: libraryHref }, "← Back to project library"));
+}
+
 export const STAGE_ICONS = {
   completed: "✓",
   in_progress: "◉",

@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "openmontage/artifacts/narration_lines",
+  "title": "Narration Lines",
+  "description": "Line-level narration contract for a bilingual or dubbed film. One entry per spoken line per delivered language, with a stable line_id so a recorded take, a paid voice call, and a caption all point at the same unit. The script artifact stays monolingual; translation and per-line performance direction live here.",
+  "type": "object",
+  "required": ["version", "source_language", "lines"],
+  "properties": {
+    "version": { "type": "string", "const": "1.0" },
+    "title": { "type": "string" },
+    "source_language": {
+      "type": "string",
+      "description": "Language the approved script is written in (BCP-47 tag or plain name)."
+    },
+    "target_language": {
+      "type": "string",
+      "description": "Language this line set delivers when the film is translated or dubbed. Omit for a source-only film."
+    },
+    "script_revision": {
+      "type": "string",
+      "description": "Document version or artifact hash of the script revision these lines follow."
+    },
+    "lines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["line_id", "scene_id", "source_text"],
+        "properties": {
+          "line_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Stable id for this spoken line in this language, e.g. s02-l003-en. Takes and consent records reference it."
+          },
+          "scene_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Scene this line plays in; must match a scene_plan scene id."
+          },
+          "script_section_id": {
+            "type": "string",
+            "description": "Script section this line is spoken from."
+          },
+          "language": {
+            "type": "string",
+            "description": "Language tag for this line when the artifact carries mixed rows; otherwise the artifact-level source_language/target_language applies."
+          },
+          "speaker": {
+            "type": "string",
+            "description": "Speaker or role, e.g. narrator, host, guest-a."
+          },
+          "label": { "type": "string" },
+          "source_text": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Line text as written in the approved script language."
+          },
+          "translated_text": {
+            "type": "string",
+            "description": "Delivered text in the target language. Absent for a source-only film."
+          },
+          "direction": {
+            "type": "string",
+            "description": "Plain-language performance direction for this line, e.g. warm, slow, emphatic on the final noun."
+          },
+          "pronunciation_guides": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["word", "phonetic"],
+              "properties": {
+                "word": { "type": "string" },
+                "phonetic": { "type": "string" }
+              },
+              "additionalProperties": false
+            }
+          },
+          "caption_direction": {
+            "type": "string",
+            "enum": ["ltr", "rtl", "auto"],
+            "description": "Base text direction for burned or sidecar captions."
+          },
+          "start_seconds": { "type": "number", "minimum": 0 },
+          "end_seconds": { "type": "number", "minimum": 0 },
+          "notes": { "type": "string" }
+        },
+        "additionalProperties": false
+      },
+      "minItems": 1
+    },
+    "metadata": { "type": "object" }
+  },
+  "additionalProperties": false
+}

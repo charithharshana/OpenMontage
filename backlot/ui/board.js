@@ -2,12 +2,13 @@
 
 import {
   STAGE_ICONS, el, fmtAgo, fmtClock, fmtDuration, fmtMoney,
-  getJSON, mediaURL, subscribe, thumbURL, waveBars,
+  getJSON, mediaURL, projectBreadcrumb, projectViewTabs, subscribe, thumbURL, waveBars,
 } from "/ui/lib.js";
 
 const rawProjectPath = location.pathname.split("/p/")[1] || "";
 const projectId = decodeURIComponent(rawProjectPath);
 const encodedProjectId = encodeURIComponent(projectId);
+const isStatic = new URLSearchParams(location.search).has("static");
 const app = document.getElementById("app");
 const modal = document.getElementById("modal");
 const player = document.getElementById("player");
@@ -91,13 +92,10 @@ function renderSlate(s) {
 
   return el("header", { class: "slate" },
     el("div", { class: "clapper" }),
-    el("div", {},
-      el("a", {
-        class: "wordmark", style: "text-decoration:none",
-        href: s.series ? `/?${new URLSearchParams({ series: s.series })}` : "/",
-        title: s.series ? `Back to series ${s.series}` : "Back to library",
-      }, s.series ? `Backlot / ${s.series}` : "Backlot"),
+    el("div", { class: "slate-id" },
+      projectBreadcrumb(s.project_id || projectId, s.title, { series: s.series }),
       el("h1", {}, s.title),
+      el("span", { class: "project-id" }, projectId),
     ),
     ...chips,
     el("div", { class: "spacer" }),
@@ -105,6 +103,12 @@ function renderSlate(s) {
     liveEl,
     cost,
   );
+}
+
+function renderProjectNav(s) {
+  const suffix = isStatic ? "?static=1" : "";
+  return el("div", { class: "project-shell" },
+    projectViewTabs(s.project_id || projectId, "overview", { series: s.series, suffix }));
 }
 
 // ---------------------------------------------------------------------------
@@ -515,9 +519,11 @@ function renderApprovalReview(s) {
       el("div", {},
         el("div", { class: "approval-eyebrow" }, "REVIEW GATE"),
         el("h2", {}, `${humanize(awaiting.name)} is ready for your review`),
-        el("p", {}, "Review the artifact here, then reply in chat to approve it or request changes."),
+        el("p", {}, "Review the artifact here, then reply in chat or open Studio to record the decision."),
       ),
-      el("span", { class: "approval-status" }, "PENDING APPROVAL"),
+      el("div", { class: "approval-review-actions" },
+        el("span", { class: "approval-status" }, "PENDING APPROVAL"),
+        el("a", { class: "chip", href: `/studio/${encodedProjectId}` }, "OPEN STUDIO →")),
     ),
     reviewSummary ? el("div", { class: "approval-review-note" },
       el("b", {}, "SELF-REVIEW  "), shortText(reviewSummary, 260)) : null,
@@ -888,7 +894,9 @@ function renderAwaitingNotice(s) {
     el("span", { style: "font-size:calc(16px * var(--fs-scale))" }, "◈"),
     el("span", {},
       el("b", {}, `The ${awaiting.name} stage is waiting for your review. `),
-      "The agent is paused at this gate — reply ", el("b", {}, "in chat"), " to approve or request changes."));
+      "The agent is paused at this gate — approve or request changes ",
+      el("a", { href: `/studio/${encodedProjectId}` }, "in Studio"), ", or reply ",
+      el("b", {}, "in chat"), "."));
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,6 +1071,7 @@ function render() {
   firstPaint = false;
   app.innerHTML = "";
   app.append(renderSlate(s));
+  app.append(renderProjectNav(s));
   app.append(renderRail(s));
   const replayBar = renderReplayBar(state);
   if (replayBar) app.append(replayBar);
