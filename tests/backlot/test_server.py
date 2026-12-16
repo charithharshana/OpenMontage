@@ -18,6 +18,7 @@ from PIL import Image
 
 from backlot import server as server_mod
 from backlot import state as state_mod
+from backlot import local_guard
 
 
 @pytest.fixture
@@ -90,6 +91,92 @@ class TestBacklotServerApi:
         response = client.get("/api/health")
         assert response.status_code == 200
         assert response.json() == {"ok": True, "app": "backlot"}
+
+    def test_a6_translation_returns_digest_bound_preview_without_editing_artifact(self, client, projects_root, monkeypatch):
+        from tools.base_tool import ToolResult
+        from tools.text.a6_llm import A6LLM
+
+        project = _make_project(projects_root, "film")
+        artifact = {
+            "version": "1.0", "source_language": "en",
+            "lines": [{"line_id": "s01-l001-en", "scene_id": "s01", "source_text": "Light becomes electricity."}],
+        }
+        path = project / "artifacts" / "narration_lines.json"
+        path.write_text(json.dumps(artifact), encoding="utf-8")
+        digest = client.get("/api/studio/film/narration", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}).json()["artifact_digest"]
+        calls = []
+
+        def fake_execute(self, payload):
+            calls.append(payload)
+            return ToolResult(success=True, data={"text": json.dumps({"translations": [{"line_id": "s01-l001-en", "translated_text": "ආලෝකය විදුලිය බවට පත්වේ."}]}), "model": "test-model"})
+
+        monkeypatch.setattr(A6LLM, "execute", fake_execute)
+        response = client.post(
+            "/api/studio/film/narration/translate",
+            headers={"X-Backlot-Token": local_guard.SESSION_TOKEN},
+            json={"expected_digest": digest, "target_language": "Sinhala (si)"},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["lines"][0]["translated_text"] == "ආලෝකය විදුලිය බවට පත්වේ."
+        assert response.json()["model"] == "test-model"
+        assert len(calls) == 1
+        assert json.loads(path.read_text(encoding="utf-8")) == artifact
+
+    def test_a6_translation_refuses_stale_digest_without_calling_provider(self, client, projects_root, monkeypatch):
+        from tools.text.a6_llm import A6LLM
+
+        project = _make_project(projects_root, "film")
+        (project / "artifacts" / "narration_lines.json").write_text(json.dumps({
+            "version": "1.0", "source_language": "en",
+            "lines": [{"line_id": "s01-l001-en", "scene_id": "s01", "source_text": "Hello."}],
+        }), encoding="utf-8")
+        monkeypatch.setattr(A6LLM, "execute", lambda self, payload: pytest.fail("provider must not run for stale digest"))
+        response = client.post(
+            "/api/studio/film/narration/translate",
+            headers={"X-Backlot-Token": local_guard.SESSION_TOKEN},
+            json={"expected_digest": "0" * 64, "target_language": "si"},
+        )
+        assert response.status_code == 409
+
+    def test_local_transcription_attaches_word_timing_to_the_take(self, client, projects_root, monkeypatch):
+        from tools.base_tool import ToolResult
+        from tools.analysis.transcriber import Transcriber
+        from backlot import studio
+
+        project = _make_project(projects_root, "film")
+        (project / "artifacts" / "narration_lines.json").write_text(json.dumps({
+            "version": "1.0", "source_language": "en",
+            "lines": [{"line_id": "s01-l001-en", "scene_id": "s01", "source_text": "Hello there."}],
+        }), encoding="utf-8")
+        take = studio.save_take(project, "s01-l001-en", b"local audio", "audio/wav", 1.0, "recording")["take"]
+        monkeypatch.setattr(Transcriber, "execute", lambda self, payload: ToolResult(success=True, data={
+            "language": "en", "duration_seconds": 1.0,
+            "segments": [{"start": 0, "end": 1, "text": "Hello there.", "words": [
+                {"word": "Hello", "start": 0, "end": .4}, {"word": "there.", "start": .41, "end": 1},
+            ]}],
+        }))
+        response = client.post(
+            f"/api/studio/film/narration/s01-l001-en/takes/{take['take_id']}/transcribe",
+            headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}, json={"language": "en"},
+        )
+        assert response.status_code == 200, response.text
+        saved = response.json()["lines"][0]["takes"][0]["transcript"]
+        assert saved["segments"][0]["words"][1]["word"] == "there."
+        assert saved["reviewed"] is False
+
+    def test_ai33_batch_requires_explicit_confirmation(self, client, projects_root, monkeypatch):
+        project = _make_project(projects_root, "film")
+        (project / "artifacts" / "narration_lines.json").write_text(json.dumps({
+            "version": "1.0", "source_language": "en",
+            "lines": [{"line_id": "s01-l001-en", "scene_id": "s01", "source_text": "Hello."}],
+        }), encoding="utf-8")
+        response = client.post(
+            "/api/studio/film/narration/voice-batch",
+            headers={"X-Backlot-Token": local_guard.SESSION_TOKEN},
+            json={"voice": "Aaron Ralby", "line_ids": ["s01-l001-en"], "expected_digest": "0" * 64},
+        )
+        assert response.status_code == 422
 
     def test_projects_shape_and_state(self, client, projects_root):
         _make_project(projects_root, "film")

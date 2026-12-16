@@ -1226,6 +1226,14 @@ def _load_line_index(project_dir: Path, line_id: str) -> dict:
 
 def _public_take(index: dict, take: dict, project_dir: Path, line_id: str) -> dict:
     folder = line_storage_id(line_id)
+    transcript = take.get("transcript")
+    if take.get("take_id") != index.get("selected_take_id") and isinstance(transcript, dict):
+        transcript = {
+            "language": transcript.get("language", ""),
+            "reviewed": transcript.get("reviewed") is True,
+            "segment_count": len(transcript.get("segments") or []),
+            "available": True,
+        }
     return {
         "take_id": take.get("take_id"),
         "media_path": f"{TAKES_DIRNAME}/{folder}/{take.get('file')}",
@@ -1235,7 +1243,11 @@ def _public_take(index: dict, take: dict, project_dir: Path, line_id: str) -> di
         "bytes": take.get("bytes"),
         "sha256": take.get("sha256"),
         "label": take.get("label") or "",
+        "language": take.get("language") or "",
+        "kind": take.get("kind") or "recorded",
+        "provenance": take.get("provenance") or {},
         "selected": take.get("take_id") == index.get("selected_take_id"),
+        "transcript": transcript,
     }
 
 
@@ -1260,6 +1272,9 @@ def save_take(
     content_type: str,
     duration_seconds: Optional[float],
     label: str = "",
+    language: str = "",
+    kind: str = "recorded",
+    provenance: Optional[dict] = None,
 ) -> dict:
     line_id = _require_line_id(line_id)
     if not data:
@@ -1274,6 +1289,13 @@ def save_take(
     if duration is not None and (duration < 0 or duration > 3600):
         raise StudioError(422, "duration_seconds is out of range")
     label = _clean_text(label, "label", 120)
+    language = _clean_text(language, "language", MAX_LANGUAGE_CHARS)
+    if kind not in {"recorded", "imported", "synthetic"}:
+        raise StudioError(422, "take kind must be recorded, imported, or synthetic")
+    provenance = provenance if isinstance(provenance, dict) else {}
+    provenance = {str(key)[:64]: str(value)[:500] for key, value in provenance.items() if key in {
+        "source_tool", "provider", "voice_name", "voice_id", "task_id", "request_id", "decision_id", "narration_digest"
+    }}
 
     with _LOCK:
         index = _load_line_index(project_dir, line_id)
@@ -1290,18 +1312,23 @@ def save_take(
             "bytes": len(data),
             "sha256": _sha256(data),
             "label": label,
+            "language": language,
+            "kind": kind,
+            "provenance": provenance,
         }
         index["takes"].append(take)
         # Bound per-line disk usage; retakes keep the newest captures.
         while len(index["takes"]) > MAX_TAKES_PER_LINE:
-            dropped = index["takes"].pop(0)
+            candidates = [item for item in index["takes"] if item.get("kind") != "synthetic"] or index["takes"]
+            dropped = candidates[0]
+            index["takes"].remove(dropped)
             try:
                 (folder / str(dropped.get("file") or "")).unlink()
             except OSError:
                 pass
             if index.get("selected_take_id") == dropped.get("take_id"):
                 index["selected_take_id"] = None
-        if index.get("selected_take_id") is None:
+        if index.get("selected_take_id") is None and kind != "synthetic":
             index["selected_take_id"] = take["take_id"]
         index["updated_at"] = _now_iso()
         _atomic_write_json(folder / "index.json", index)
@@ -1343,6 +1370,94 @@ def delete_take(project_dir: Path, line_id: str, take_id: str) -> dict:
         index["updated_at"] = _now_iso()
         _atomic_write_json(_line_index_path(project_dir, line_id), index)
     return list_line_takes(project_dir, line_id)
+
+
+def save_take_transcript(project_dir: Path, line_id: str, take_id: str, transcript: dict) -> dict:
+    """Attach reviewed ASR evidence to a take without changing narration text."""
+    line_id = _require_line_id(line_id)
+    take_id = _require_id(take_id, "take id")
+    if not isinstance(transcript, dict):
+        raise StudioError(422, "transcript must be an object")
+    segments = transcript.get("segments")
+    if not isinstance(segments, list) or len(segments) > 2000:
+        raise StudioError(422, "transcript segments must be a bounded list")
+    clean_segments = []
+    for item in segments:
+        if not isinstance(item, dict):
+            raise StudioError(422, "transcript segment must be an object")
+        start, end = _as_number(item.get("start")), _as_number(item.get("end"))
+        text = _clean_text(item.get("text"), "transcript text", 2000)
+        if start is None or end is None or end < start:
+            raise StudioError(422, "transcript segment timing is invalid")
+        words = item.get("words") or []
+        if not isinstance(words, list) or len(words) > 500:
+            raise StudioError(422, "transcript words must be a bounded list")
+        clean_words = []
+        for word in words:
+            if not isinstance(word, dict):
+                raise StudioError(422, "transcript word must be an object")
+            word_start, word_end = _as_number(word.get("start")), _as_number(word.get("end"))
+            if word_start is None or word_end is None or word_end < word_start:
+                raise StudioError(422, "transcript word timing is invalid")
+            clean_words.append({
+                "word": _clean_text(word.get("word"), "transcript word", 200),
+                "start": round(word_start, 3), "end": round(word_end, 3),
+            })
+        clean_segments.append({"start": round(start, 3), "end": round(end, 3), "text": text, "words": clean_words})
+    result = {
+        "language": _clean_text(transcript.get("language") or "", "transcript language", MAX_LANGUAGE_CHARS),
+        "segments": clean_segments,
+        "duration_seconds": _as_number(transcript.get("duration_seconds")),
+        "created_at": _now_iso(),
+        "reviewed": False,
+    }
+    if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > 1024 * 1024:
+        raise StudioError(413, "transcript exceeds 1 MiB")
+    with _LOCK:
+        index = _load_line_index(project_dir, line_id)
+        take = next((item for item in index["takes"] if item.get("take_id") == take_id), None)
+        if take is None:
+            raise StudioError(404, f"unknown take: {take_id}")
+        take["transcript"] = result
+        index["updated_at"] = _now_iso()
+        _atomic_write_json(_line_index_path(project_dir, line_id), index)
+    return list_line_takes(project_dir, line_id)
+
+
+def record_voice_batch_consent(project_dir: Path, payload: dict) -> str:
+    """Persist the exact per-batch authorization before any TTS request."""
+    if not isinstance(payload, dict) or payload.get("confirmed") is not True:
+        raise StudioError(422, "explicit voice-batch consent is required")
+    digest = _clean_text(payload.get("narration_digest"), "narration_digest", 64)
+    if not _DIGEST_RE.match(digest):
+        raise StudioError(422, "narration_digest must be an artifact sha256 digest")
+    voice = _clean_text(payload.get("voice_name"), "voice_name", 120, required=True)
+    line_ids = payload.get("line_ids")
+    if not isinstance(line_ids, list) or not 1 <= len(line_ids) <= 20:
+        raise StudioError(422, "voice batch must contain 1–20 line ids")
+    clean_ids = [_require_line_id(item) for item in line_ids]
+    if len(clean_ids) != len(set(clean_ids)):
+        raise StudioError(422, "voice batch line ids must be unique")
+    decision_id = f"voice-consent-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{_sha256(os.urandom(16))[:8]}"
+    consent = {
+        "decision_id": decision_id,
+        "decided_at": _now_iso(),
+        "provider": "ai33",
+        "source_tool": "tts_selector",
+        "voice_name": voice,
+        "line_ids": clean_ids,
+        "line_count": len(clean_ids),
+        "narration_digest": digest,
+        "cost_status": "unquoted",
+        "confirmed": True,
+    }
+    path = studio_root(Path(project_dir)) / "narration_voice_consents.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _LOCK, open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(consent, ensure_ascii=False, separators=(",", ":")) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    return decision_id
 
 
 # ---------------------------------------------------------------------------
@@ -1558,6 +1673,7 @@ def get_narration(project_dir: Path) -> dict:
         lines.append({
             "line_id": line_id,
             "scene_id": raw.get("scene_id") or raw.get("scene"),
+            "script_section_id": raw.get("script_section_id") or raw.get("section_id"),
             "speaker": _first_text(raw.get("speaker"), raw.get("character"), raw.get("role")),
             "label": _first_text(raw.get("label"), raw.get("title")),
             "source_text": source,
@@ -1584,6 +1700,96 @@ def get_narration(project_dir: Path) -> dict:
         "lines": lines,
         **meta,
     }
+
+
+def prepare_narration_from_script(project_dir: Path) -> dict:
+    """Create the canonical editable line artifact from an approved script."""
+    project_dir = Path(project_dir)
+    with _LOCK:
+        existing = _narration_artifact_state(project_dir)
+        if existing["present"]:
+            raise StudioError(409, "narration_lines already exists; reload it instead")
+        checkpoint = _load_json(project_dir / "checkpoint_script.json")
+        if not isinstance(checkpoint, dict) or checkpoint.get("status") != "completed" or checkpoint.get("human_approved") is not True:
+            raise StudioError(409, "the script must pass its approval gate before narration preparation")
+        artifacts = checkpoint.get("artifacts") or {}
+        script = artifacts.get("script") if isinstance(artifacts, dict) else None
+        if not isinstance(script, dict):
+            script = _load_json(project_dir / "artifacts" / "script.json")
+        if not isinstance(script, dict):
+            raise StudioError(404, "approved script artifact is unavailable")
+        scene_checkpoint = _load_json(project_dir / "checkpoint_scene_plan.json")
+        scene_plan = None
+        if isinstance(scene_checkpoint, dict) and scene_checkpoint.get("status") == "completed" and scene_checkpoint.get("human_approved") is True:
+            scene_artifacts = scene_checkpoint.get("artifacts") or {}
+            scene_plan = scene_artifacts.get("scene_plan") if isinstance(scene_artifacts, dict) else None
+            if not isinstance(scene_plan, dict):
+                scene_plan = _load_json(project_dir / "artifacts" / "scene_plan.json")
+        scenes_by_section: dict[str, list[str]] = {}
+        for scene in (scene_plan or {}).get("scenes") or []:
+            if not isinstance(scene, dict) or not scene.get("id") or not scene.get("script_section_id"):
+                continue
+            scenes_by_section.setdefault(str(scene["script_section_id"]), []).append(str(scene["id"]))
+        sections = script.get("sections")
+        if not isinstance(sections, list) or not sections:
+            raise StudioError(422, "approved script has no sections to prepare")
+        source_language = _first_text(script.get("source_language"), script.get("language"), "en")
+        lines = []
+        for index, section in enumerate(sections, 1):
+            if not isinstance(section, dict):
+                continue
+            text = _first_text(section.get("text"), section.get("narration"), section.get("spoken_text"))
+            if not text:
+                continue
+            section_id = _first_text(section.get("id"), section.get("section_id"), f"s{index:02d}")
+            safe_id = re.sub(r"[^a-z0-9-]+", "-", section_id.lower()).strip("-") or f"s{index:02d}"
+            line_id = f"{safe_id}-l001-{re.sub(r'[^a-z0-9-]+', '-', source_language.lower()).strip('-')}"
+            mapped_scenes = scenes_by_section.get(section_id, [])
+            row = {
+                "line_id": line_id[:80],
+                # The script stage precedes scene planning. A section id is a
+                # stable provisional scene join; narration-director resolves it
+                # to approved scene ids before the narration gate.
+                "scene_id": mapped_scenes[0] if mapped_scenes else section_id,
+                "script_section_id": section_id,
+                "source_text": text,
+            }
+            if section.get("start_seconds") is not None:
+                row["start_seconds"] = section["start_seconds"]
+            if section.get("end_seconds") is not None:
+                row["end_seconds"] = section["end_seconds"]
+            delivery_cues = section.get("delivery_cues") if isinstance(section.get("delivery_cues"), dict) else {}
+            direction = _first_text(section.get("speaker_directions"), section.get("direction"), section.get("delivery"), delivery_cues.get("delivery_note"))
+            if direction:
+                row["direction"] = direction
+            lines.append(row)
+        if not lines:
+            raise StudioError(422, "approved script has no spoken text")
+        ids = [line["line_id"] for line in lines]
+        if len(ids) != len(set(ids)):
+            raise StudioError(422, "script sections do not produce unique narration line ids")
+        artifact = {
+            "version": "1.0",
+            "title": _first_text(script.get("title"), "Narration lines"),
+            "source_language": source_language,
+            "script_revision": _sha256(json.dumps(script, sort_keys=True, ensure_ascii=False).encode("utf-8")),
+            "lines": lines,
+            "metadata": {
+                "prepared_in_backlot": True,
+                "scene_mapping_pending": not bool(scene_plan),
+                **({"scene_plan_revision": _sha256(json.dumps(scene_plan, sort_keys=True, ensure_ascii=False).encode("utf-8"))} if scene_plan else {}),
+            },
+        }
+        error = _validate_narration_artifact(artifact)
+        if error:
+            raise StudioError(422, f"prepared narration_lines fails schema: {error}")
+        encoded = json.dumps(artifact, indent=2, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > MAX_NARRATION_ARTIFACT_BYTES:
+            raise StudioError(413, "prepared narration_lines artifact is too large")
+        path = _narration_artifact_path(project_dir)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_bytes(path, encoded)
+    return get_narration(project_dir)
 
 
 def _line_update_text(value: Any, line_id: str) -> str:

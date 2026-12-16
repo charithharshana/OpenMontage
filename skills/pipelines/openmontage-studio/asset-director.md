@@ -76,6 +76,12 @@ line in the approved `narration_lines` artifact:
 1. Read its take folder `projects/<project-id>/narration_takes/<line-folder>/index.json`
    and the `selected_take_id`. No selected take (and no consented synthetic
    source) blocks the gate for that line.
+   If the selected take has Backlot transcript evidence in its `index.json`,
+   write a separate transcript JSON under `assets/audio/transcripts/` and carry
+   that path, language, and take id in the open
+   `asset_manifest.metadata.narration_handoff` row. Verify the evidence belongs
+   to the selected take; it supports review/caption work and never replaces
+   narration text or audio.
 2. Copy the selected take to `assets/audio/<line_id><ext>`, where `<ext>` is the
    take's real extension from its `mime`. Copy, never move: the take folder is
    Backlot's ledger and a later reselect must not break it.
@@ -88,7 +94,7 @@ If the runtime cannot read the take's container, transcode to `.wav` at copy tim
 record `transcoded: true` plus both digests, and keep the take's own `sha256` as
 provenance. A byte-for-byte copy is the default.
 
-Read the take's `label` before classifying it. A label naming a synthetic voice
+Read the take's `label` and `provenance` before classifying it. A label naming a synthetic voice
 or revision marks the row `state: "synthetic_voice"` with that `voice_id`, so a
 synthetic audition uploaded to the takes route never masquerades as a live
 capture. A paid synthetic line written directly under `assets/audio/` is recorded
@@ -144,14 +150,21 @@ so no schema change) with the narration digest once per artifact:
       "asset_id": "narration-s02-l003-en",
       "asset_path": "assets/audio/s02-l003-en.webm",
       "copy_sha256": "9f2c...",
-      "transcoded": false
+      "transcoded": false,
+      "transcript": {
+        "path": "assets/audio/transcripts/s02-l003-en_take-20261215T101500123456Z.json",
+        "language": "en",
+        "take_id": "take-20261215T101500123456Z"
+      }
     }
   ]
 }
 ```
 
-A synthetic row records `state: "synthetic_voice"`, the `voice_id`, the consent
-`decision_id`, `asset_id`, and `asset_path`, and omits the take fields.
+A synthetic Backlot audition row records `state: "synthetic_voice"`, the take
+fields, the `voice_id`, and the consent `decision_id`. A paid synthetic line
+generated directly into `assets/audio/` has no Backlot take and therefore omits
+the take fields.
 
 `narration_artifact_digest` is the sha256 of the raw bytes of
 `artifacts/narration_lines.json`, the same value Backlot reports as

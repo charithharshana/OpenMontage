@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import stat
 import threading
 from pathlib import Path
@@ -30,6 +31,25 @@ from backlot import local_guard, studio
 
 router = APIRouter(prefix="/api/studio", tags=["studio"])
 library_router = APIRouter(prefix="/api/studio-library", tags=["studio-library"])
+
+
+def _asr_language(value: object) -> Optional[str]:
+    """Normalize user-facing language labels to faster-whisper ISO-639-1."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip().lower()
+    match = re.search(r"\(([a-z]{2})\)", raw)
+    if match:
+        return match.group(1)
+    aliases = {
+        "sinhala": "si", "english": "en", "tamil": "ta", "spanish": "es",
+        "french": "fr", "german": "de", "hindi": "hi", "arabic": "ar",
+        "japanese": "ja", "korean": "ko", "chinese": "zh", "portuguese": "pt",
+        "italian": "it", "russian": "ru", "dutch": "nl", "swedish": "sv",
+    }
+    if raw in aliases:
+        return aliases[raw]
+    return raw if re.fullmatch(r"[a-z]{2}", raw) else None
 
 # Permanent project deletion is the one destructive operation Backlot offers.
 # It is deliberately narrow: one existing direct child of PROJECTS_DIR, named
@@ -537,6 +557,153 @@ async def narration_translations_save(project_id: str, request: Request) -> dict
         raise _studio_error(exc) from exc
 
 
+@router.post("/{project_id}/narration/prepare")
+async def narration_prepare(project_id: str, request: Request) -> dict:
+    _guard(request)
+    try:
+        return await _run(studio.prepare_narration_from_script, _project_dir(project_id))
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+
+
+@router.post("/{project_id}/narration/translate")
+async def narration_translate_preview(project_id: str, request: Request) -> dict:
+    """Return an A6 translation preview; canonical artifact is unchanged."""
+    _guard(request)
+    payload = await _json_body(request, 256 * 1024)
+    expected = payload.get("expected_digest") if isinstance(payload, dict) else None
+    target = payload.get("target_language") if isinstance(payload, dict) else None
+    if not isinstance(target, str) or not target.strip() or len(target) > studio.MAX_LANGUAGE_CHARS:
+        raise HTTPException(status_code=422, detail="target_language is required")
+    current = await _run(studio.get_narration, _project_dir(project_id))
+    if not current.get("editable") or expected != current.get("artifact_digest"):
+        raise HTTPException(status_code=409, detail="narration revision changed; reload before translating")
+    lines = current.get("lines") or []
+    if not lines or len(lines) > 200:
+        raise HTTPException(status_code=422, detail="translation requires 1–200 narration lines")
+    line_ids = [line.get("line_id") for line in lines]
+    if len(line_ids) != len(set(line_ids)):
+        raise HTTPException(status_code=409, detail="narration line ids are not unique; repair the artifact before translating")
+    if any(len(str(line.get("source_text") or "")) > studio.MAX_NARRATION_TEXT_CHARS for line in lines):
+        raise HTTPException(status_code=422, detail="a narration line exceeds the translation text limit")
+    from tools.text.a6_llm import A6LLM
+    request_lines = [{"line_id": line["line_id"], "text": line["source_text"]} for line in lines]
+    tool = A6LLM()
+    result = await asyncio.to_thread(tool.execute, {
+        "system_prompt": (
+            "Translate voice-over narration accurately into the requested language. "
+            "Preserve IDs, proper names, quantities, and spoken naturalness. "
+            "Return only a JSON object {\"translations\":[{\"line_id\":string,\"translated_text\":string}]} with one item per input line."
+        ),
+        "prompt": json.dumps({"target_language": target.strip(), "lines": request_lines}, ensure_ascii=False),
+        "temperature": 0.2,
+        "max_tokens": min(12000, max(1000, sum(len(x["text"]) for x in request_lines) * 3)),
+    })
+    if not result.success:
+        raise HTTPException(status_code=503, detail=result.error or "A6 translation unavailable")
+    try:
+        raw_text = (result.data or {}).get("text") or ""
+        raw_text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw_text, flags=re.IGNORECASE)
+        decoded = json.loads(raw_text)
+        translations = decoded["translations"]
+        if not isinstance(translations, list) or len(translations) != len(lines):
+            raise ValueError("translation count does not match narration line count")
+        by_id = {item["line_id"]: item["translated_text"] for item in translations}
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(status_code=502, detail="A6 returned an invalid translation response")
+    expected_ids = {line["line_id"] for line in lines}
+    if set(by_id) != expected_ids or not all(isinstance(value, str) and value.strip() for value in by_id.values()):
+        raise HTTPException(status_code=502, detail="A6 translation did not return every narration line")
+    return {
+        "expected_digest": expected,
+        "target_language": target.strip(),
+        "model": result.data.get("model"),
+        "lines": [{"line_id": item["line_id"], "translated_text": by_id[item["line_id"]]} for item in request_lines],
+    }
+
+
+@router.post("/{project_id}/narration/voice-batch")
+async def narration_voice_batch(project_id: str, request: Request) -> dict:
+    """Generate a consented synthetic audition batch, stored as labeled takes."""
+    _guard(request)
+    payload = await _json_body(request, 32 * 1024)
+    if not isinstance(payload, dict) or payload.get("confirmed") is not True:
+        raise HTTPException(status_code=422, detail="explicit batch confirmation is required")
+    voice = payload.get("voice")
+    line_ids = payload.get("line_ids")
+    if not isinstance(voice, str) or not voice.strip() or len(voice) > 120:
+        raise HTTPException(status_code=422, detail="voice name is required")
+    if not isinstance(line_ids, list) or not line_ids or len(line_ids) > 20:
+        raise HTTPException(status_code=422, detail="select 1–20 narration lines")
+    project_dir = _project_dir(project_id)
+    current = await _run(studio.get_narration, project_dir)
+    if not current.get("editable") or payload.get("expected_digest") != current.get("artifact_digest"):
+        raise HTTPException(status_code=409, detail="narration revision changed; reload before generating audio")
+    selected = {line["line_id"]: line for line in current.get("lines", []) if line["line_id"] in line_ids}
+    if len(line_ids) != len(set(line_ids)) or len(selected) != len(line_ids):
+        raise HTTPException(status_code=422, detail="selected lines include an unknown or duplicate line id")
+    try:
+        decision_id = await _run(studio.record_voice_batch_consent, project_dir, {
+            "confirmed": True, "voice_name": voice.strip(), "line_ids": line_ids,
+            "narration_digest": current["artifact_digest"],
+        })
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+    from tools.audio.tts_selector import TTSSelector
+    generated = []
+    for line_id in line_ids:
+        latest_before_call = await _run(studio.get_narration, project_dir)
+        if latest_before_call.get("artifact_digest") != current["artifact_digest"]:
+            return {"expected_digest": current["artifact_digest"], "voice": voice.strip(),
+                    "decision_id": decision_id, "generated": generated,
+                    "failure": {"line_id": line_id, "detail": "narration changed before this paid request"},
+                    "stopped_after_failure": True}
+        line = selected[line_id]
+        text = line.get("translated_text") or line.get("source_text")
+        voice_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", voice.strip()).strip("-_")[:48] or "voice"
+        with tempfile.TemporaryDirectory(prefix="backlot-voice-") as temp_dir:
+            requested_path = Path(temp_dir) / f"audition_{voice_slug}.mp3"
+            result = await asyncio.to_thread(TTSSelector().execute, {
+                "text": text, "voice": voice.strip(), "preferred_tool": "ai33_tts",
+                "output_path": str(requested_path), "task_context": {"intent": "synthetic narration audition"},
+            })
+            output_value = (result.data or {}).get("output") if result.success else None
+            output_path = Path(output_value) if output_value else requested_path
+            if not result.success or not output_path.is_file():
+                return {
+                    "expected_digest": current["artifact_digest"], "voice": voice.strip(),
+                    "decision_id": decision_id,
+                    "generated": generated,
+                    "failure": {"line_id": line_id, "detail": result.error or "AI33 voice generation failed"},
+                    "stopped_after_failure": True,
+                }
+            audio_bytes = output_path.read_bytes()
+            mime = "audio/wav" if output_path.suffix.lower() == ".wav" else "audio/mpeg"
+        if len(audio_bytes) > studio.MAX_AUDIO_BYTES:
+            return {"expected_digest": current["artifact_digest"], "voice": voice.strip(),
+                    "decision_id": decision_id, "generated": generated, "failure": {"line_id": line_id, "detail": "generated voice file exceeds Backlot's audio limit"},
+                    "stopped_after_failure": True}
+        # Re-check the approved text revision after every paid call. If it
+        # changed concurrently, keep the generated file out of the take ledger.
+        latest = await _run(studio.get_narration, project_dir)
+        if latest.get("artifact_digest") != current["artifact_digest"]:
+            return {"expected_digest": current["artifact_digest"], "voice": voice.strip(),
+                    "decision_id": decision_id, "generated": generated, "failure": {"line_id": line_id, "detail": "narration changed during paid generation"},
+                    "stopped_after_failure": True}
+        saved = await _run(studio.save_take, project_dir, line_id, audio_bytes, mime,
+                           None, f"synthetic voice audition · {voice.strip()}",
+                           line.get("target_language") or line.get("source_language") or "", "synthetic", {
+                               "source_tool": "tts_selector", "provider": "ai33",
+                               "voice_name": (result.data or {}).get("voice_name") or voice.strip(),
+                               "voice_id": (result.data or {}).get("voice_id") or "",
+                               "task_id": (result.data or {}).get("task_id") or "",
+                               "request_id": (result.data or {}).get("request_id") or "",
+                               "decision_id": decision_id, "narration_digest": current["artifact_digest"],
+                           })
+        generated.append({"line_id": line_id, "take": saved["take"], "voice": voice.strip()})
+    return {"expected_digest": current["artifact_digest"], "voice": voice.strip(), "decision_id": decision_id, "generated": generated}
+
+
 @router.get("/{project_id}/narration/{line_id}/takes")
 async def narration_takes(project_id: str, line_id: str, request: Request) -> dict:
     _guard(request)
@@ -558,6 +725,7 @@ async def narration_take_upload(project_id: str, line_id: str, request: Request)
     except ValueError:
         duration = None
     label = request.headers.get("x-take-label") or ""
+    language = request.headers.get("x-take-language") or ""
     try:
         return await _run(
             studio.save_take,
@@ -567,6 +735,7 @@ async def narration_take_upload(project_id: str, line_id: str, request: Request)
             request.headers.get("content-type") or "",
             duration,
             label,
+            language,
         )
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
@@ -578,6 +747,56 @@ async def narration_take_select(project_id: str, line_id: str, take_id: str, req
     project_dir = _project_dir(project_id)
     try:
         return await _run(studio.select_take, project_dir, line_id, take_id)
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+
+
+@router.post("/{project_id}/narration/{line_id}/takes/{take_id}/transcribe")
+async def narration_take_transcribe(project_id: str, line_id: str, take_id: str, request: Request) -> dict:
+    """Run local faster-whisper against one stored take and attach timing evidence."""
+    _guard(request)
+    payload = await _json_body(request, 16 * 1024)
+    project_dir = _project_dir(project_id)
+    line_id = studio._require_line_id(line_id)
+    take_id = studio._require_id(take_id, "take id")
+    with studio._LOCK:
+        index = studio._load_line_index(project_dir, line_id)
+        take = next((item for item in index["takes"] if item.get("take_id") == take_id), None)
+        if take is None:
+            raise HTTPException(status_code=404, detail="unknown take")
+        take_path = (studio._takes_root(project_dir) / studio.line_storage_id(line_id) / str(take.get("file") or "")).resolve()
+        try:
+            take_path.relative_to(studio._takes_root(project_dir).resolve())
+        except ValueError:
+            raise HTTPException(status_code=409, detail="take path is invalid")
+        digest = take.get("sha256")
+    if not take_path.is_file() or await _run(studio._file_sha256, take_path) != digest:
+        raise HTTPException(status_code=409, detail="take missing or changed; transcription cancelled")
+    language = _asr_language(payload.get("language")) if isinstance(payload, dict) else None
+    from tools.analysis.transcriber import Transcriber
+    with tempfile.TemporaryDirectory(prefix="backlot-transcript-") as temp_dir:
+        outcome = await asyncio.to_thread(Transcriber().execute, {
+            "input_path": str(take_path), "language": language or None,
+            "model_size": "base", "diarize": False,
+            "output_dir": temp_dir,
+        })
+    if not outcome.success:
+        raise HTTPException(status_code=503, detail=outcome.error or "Local transcription failed")
+    data = outcome.data or {}
+    transcript = {
+        "language": data.get("language", ""),
+        "segments": data.get("segments", []),
+        "duration_seconds": data.get("duration_seconds"),
+    }
+    # Re-check source digest after inference; deleted or replaced takes cannot
+    # acquire a transcript from a stale worker result.
+    if await _run(studio._file_sha256, take_path) != digest:
+        raise HTTPException(status_code=409, detail="take changed during transcription")
+    try:
+        await _run(studio.save_take_transcript, project_dir, line_id, take_id, transcript)
+        aggregate = await _run(studio.get_narration, project_dir)
+        aggregate["transcript_take"] = {"line_id": line_id, "take_id": take_id, "transcript": transcript}
+        return aggregate
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
 

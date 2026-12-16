@@ -70,14 +70,20 @@ is a defect to report.
   live in `narration_lines`.
 - **Paid narration is consented per batch.** Exact script revision, exact clone
   voice, exact line count, and spend stated before the first paid call.
+- **Backlot narration may start early.** The approved-script preparation action
+  creates a candidate line artifact before the narration stage; the agent
+  reconciles it against the approved scene plan and script, then writes the
+  canonical `narration_lines` artifact through the normal gate. Local recordings
+  and their ASR evidence remain in Backlot's take ledger until the assets stage
+  materializes the selected audio.
 - **Delivery is local.** The workflow ends at a verified local export; external
   publishing is out of scope.
 
 ## Common Pitfalls
 
 - Planning the scene plan before the script gate, so a revision invalidates it.
-- Generating narration audio before `narration_lines` is approved, then
-  re-recording everything after a line edit.
+- Generating paid narration from a draft that is not bound to the current
+  `narration_lines` digest and batch consent.
 - Treating a Backlot document version as the gate. The checkpoint is the gate.
 - Letting the assets gate pass on paths that do not resolve on disk.
 - Re-rendering at publish instead of exporting the reviewed render.
