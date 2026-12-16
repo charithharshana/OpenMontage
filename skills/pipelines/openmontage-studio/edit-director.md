@@ -17,8 +17,8 @@ through unchanged — the final export is gated at publish.
 |-------|----------|---------|
 | Schema | `schemas/artifacts/edit_decisions.schema.json` | Artifact validation |
 | Prior artifact | `asset_manifest` | Available assets, paths, and the narration handoff ledger |
-| Prior artifact | `scene_plan` | Scene order, timings, transitions |
 | Prior artifact | `narration_lines` | Line ids and timings |
+| Prior artifact | `scene_plan` | Scene order, timings, transitions |
 | Prior artifact | `proposal_packet` | Locked `render_runtime`, playbook |
 | Meta | `skills/meta/reviewer.md` | Self-review before checkpoint |
 
@@ -83,5 +83,5 @@ and the artifact. Edit does not gate, so no `awaiting_human` here.
 | Runtime unavailable at edit | Structured blocker; no silent swap |
 | Asset missing or unreadable | Send back to assets; do not paper over |
 | Narration line has no manifest entry | Send back to assets; re-run the handoff, not the take |
-| Narration take mismatched to line | Fix selection in Backlot, then re-run the assets handoff for that line |
+| AI33 take mismatched to line | Fix selection in Backlot, then re-run the assets handoff for that line |
 | Duration overruns | Trim by plan, note the cuts, keep the promise |

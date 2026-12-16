@@ -25,7 +25,7 @@ SCAN_EXCLUDE = {"node_modules", ".git", "__pycache__", "history", ".cache"}
 
 # Stages every pipeline shares (fallback rail when the manifest is unknown).
 FALLBACK_STAGES = [
-    "research", "proposal", "idea", "script", "scene_plan",
+    "research", "proposal", "idea", "script", "narration_lines", "scene_plan",
     "assets", "edit", "compose", "publish",
 ]
 

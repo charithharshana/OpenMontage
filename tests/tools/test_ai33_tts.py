@@ -157,6 +157,19 @@ class _OtherTTS:
 
 
 class TestDiscoveryAndSelection:
+    def test_list_voices_paginates_and_returns_only_safe_clone_entries(self, transport):
+        transport.queue.extend([
+            _catalog({"voice_id": "clone_1", "name": "Narrator"}, has_more=True),
+            _catalog({"voice_id": "invalid", "name": "Skip"}, {"voice_id": "clone_2", "name": "Other"}),
+        ])
+        result = AI33TTS().execute({"operation": "list_voices"})
+        assert result.success, result.error
+        assert result.data["voices"] == [
+            {"id": "clone_1", "name": "Narrator"}, {"id": "clone_2", "name": "Other"},
+        ]
+        assert len(transport.gets()) == 2
+        assert not transport.posts()
+
     def test_registry_registers_ai33_tts(self) -> None:
         registry = ToolRegistry()
         assert registry.register_module(ai33_tts) == ["ai33_tts"]

@@ -36,6 +36,19 @@ def test_catalog_is_not_empty() -> None:
     assert PIPELINE_NAMES, "no pipeline manifests found"
 
 
+def test_openmontage_studio_prepares_approved_narration_before_scene_planning() -> None:
+    manifest = load_pipeline("openmontage-studio")
+    names = [stage["name"] for stage in manifest["stages"]]
+    assert names.index("narration_lines") == names.index("script") + 1
+    assert names.index("scene_plan") == names.index("narration_lines") + 1
+    narration = next(stage for stage in manifest["stages"] if stage["name"] == "narration_lines")
+    scene_plan = next(stage for stage in manifest["stages"] if stage["name"] == "scene_plan")
+    assert narration["required_artifacts_in"] == ["script"]
+    assert narration["human_approval_default"] is True
+    assert {"tts_selector", "transcriber"}.issubset(set(narration["tools_available"]))
+    assert "narration_lines" in scene_plan["required_artifacts_in"]
+
+
 @pytest.mark.parametrize("name", PIPELINE_NAMES)
 def test_shipped_manifest_validates(name: str) -> None:
     """Regression: screen-demo.yaml carried a `production_modes` block the

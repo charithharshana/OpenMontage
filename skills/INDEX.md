@@ -297,7 +297,7 @@ Retrieval-first montage of real footage from free stock and open archives (beta)
 
 ### OpenMontage Studio Pipeline (`pipelines/openmontage-studio/`)
 
-Channel-led film production (beta). Plans one film from a channel profile and competitor research, then gates proposal, script, scene plan, narration lines, assets, and the final local export while the user reviews each gate in Backlot. `narration_lines` is a first-class stage between `scene_plan` and `assets`, so a revised spoken line is recorded or voiced again on its own instead of redoing the whole track. The pipeline is additive — no existing manifest or canonical artifact schema changes — and it ends at local delivery with no external publishing.
+Channel-led film production (beta). Plans one film from a channel profile and competitor research, then gates proposal, script, narration lines, scene plan, assets, and the final local export while the user reviews each gate in Backlot. `narration_lines` is a first-class stage between `script` and `scene_plan`, completed before scene planning: English/Sinhala editable translation, AI33 clone-voice IDs only (no microphone recording), per-line generation, automatic local ASR word timings, and full-track playback with synchronized script and Sinhala word highlight. Setup ends after `narration_lines`; production starts at `scene_plan`. The pipeline is additive — no existing manifest or canonical artifact schema changes — and it ends at local delivery with no external publishing.
 
 | Skill | File | Stage | Key Capabilities |
 |-------|------|-------|-----------------|
@@ -305,9 +305,9 @@ Channel-led film production (beta). Plans one film from a channel profile and co
 | Research Director | `pipelines/openmontage-studio/research-director.md` | `research` | Channel profile and competitor context before searching, sourced data points, audience questions, grounded angles |
 | Proposal Director | `pipelines/openmontage-studio/proposal-director.md` | `proposal` | Distinct concept options, itemized production plan and cost, runtime selection, approval gate |
 | Script Director | `pipelines/openmontage-studio/script-director.md` | `script` | Monolingual script matched to the duration target, sourced claims, delivery cues for voicing |
-| Scene Director | `pipelines/openmontage-studio/scene-director.md` | `scene_plan` | Full-duration scene coverage, treatment variety, feasibility against the locked runtime |
-| Narration Director | `pipelines/openmontage-studio/narration-director.md` | `narration_lines` | Stable line ids per delivered language, translation and adaptation, per-line voice and caption direction, paid-voice consent per batch |
-| Asset Director | `pipelines/openmontage-studio/asset-director.md` | `assets` | Per-scene and per-line assets, recorded takes and consented synthesis, provenance and rights, budget truth |
+| Narration Director | `pipelines/openmontage-studio/narration-director.md` | `narration_lines` | Stable line ids per delivered language, English/Sinhala editable translation, AI33 clone-voice IDs only, per-line generation, automatic local ASR word timings, full-track playback and synchronized word highlight, per-batch paid-voice consent |
+| Scene Director | `pipelines/openmontage-studio/scene-director.md` | `scene_plan` | Full-duration scene coverage from approved narration lines, treatment variety, feasibility against the locked runtime |
+| Asset Director | `pipelines/openmontage-studio/asset-director.md` | `assets` | Per-scene and per-line assets, selected AI33 takes and consented synthesis, provenance and rights, budget truth |
 | Edit Director | `pipelines/openmontage-studio/edit-director.md` | `edit` | Timeline assembly, narration placement, subtitle and ducking configuration, runtime carried unchanged |
 | Compose Director | `pipelines/openmontage-studio/compose-director.md` | `compose` | Locked-runtime render, output probe and frame/audio inspection, `render_report` and `final_review` |
 | Publish Director | `pipelines/openmontage-studio/publish-director.md` | `publish` | Local export package of the reviewed render, exact-file verification, export gate |

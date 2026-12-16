@@ -18,13 +18,13 @@ from schemas.artifacts import ARTIFACT_NAMES, validate_artifact
 
 # All known stages across all pipelines (used only for artifact name lookup).
 ALL_KNOWN_STAGES = frozenset([
-    "research", "proposal", "idea", "script", "scene_plan",
+    "research", "proposal", "idea", "script", "narration_lines", "scene_plan",
     "assets", "edit", "compose", "publish",
 ])
 
 # Backward-compatible alias — existing code / tests that import STAGES still work.
 # New code should use get_pipeline_stages(pipeline_type) instead.
-STAGES = ["research", "proposal", "idea", "script", "scene_plan",
+STAGES = ["research", "proposal", "idea", "script", "narration_lines", "scene_plan",
           "assets", "edit", "compose", "publish"]
 
 CANONICAL_STAGE_ARTIFACTS = {
@@ -32,6 +32,7 @@ CANONICAL_STAGE_ARTIFACTS = {
     "proposal": "proposal_packet",
     "idea": "brief",
     "script": "script",
+    "narration_lines": "narration_lines",
     "scene_plan": "scene_plan",
     "assets": "asset_manifest",
     "edit": "edit_decisions",

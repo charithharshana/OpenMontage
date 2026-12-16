@@ -132,12 +132,43 @@ stages:
       - Total duration matches the selected concept target within 10%
       - Readable script document versioned in Backlot with a change note
 
+  # ── Narration preparation ────────────────────────────────────────
+
+  - name: narration_lines
+    skill: pipelines/openmontage-studio/narration-director
+    required_artifacts_in:
+      - script
+    optional_artifacts_in:
+      - proposal_packet
+    produces:
+      - narration_lines
+    tools_available:
+      - llm_selector
+      - tts_selector
+      - transcriber
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - One stable entry per spoken line and delivered language
+      - English source and Sinhala translation match the approved script revision
+      - Every delivered line has a selected AI33 clone-voice take
+      - AI33 voice IDs resolve from the live clone catalog
+      - Every selected take has local word-timed transcription evidence
+      - Backlot full-track playback highlights the spoken words and translation
+      - Paid voice batches have exact revision, voice ID, line IDs, and consent
+    success_criteria:
+      - Schema-valid narration_lines artifact with source_language and target_language
+      - No duplicate line_id across lines or languages
+      - Every line has a selected AI33 take and timed transcript
+      - Narration lines document is versioned in Backlot
+
   # ── Production ──────────────────────────────────────────────────
 
   - name: scene_plan
     skill: pipelines/openmontage-studio/scene-director
     required_artifacts_in:
       - script
+      - narration_lines
     optional_artifacts_in:
       - proposal_packet
     produces:
@@ -156,32 +187,6 @@ stages:
       - At least 3 different scene types used
       - Readable scene plan document versioned in Backlot
 
-  - name: narration_lines
-    skill: pipelines/openmontage-studio/narration-director
-    required_artifacts_in:
-      - script
-      - scene_plan
-    optional_artifacts_in:
-      - proposal_packet
-    produces:
-      - narration_lines
-    tools_available:
-      - llm_selector
-    checkpoint_required: true
-    human_approval_default: true
-    review_focus:
-      - One entry per spoken line per delivered language
-      - Every line has a stable line_id and a scene_id from the scene plan
-      - Source and translated text match the approved script revision
-      - Voice direction and caption direction are present where they matter
-      - Backlot Narration tab renders the same line count and languages
-      - A paid voice batch has its own exact revision and voice consent
-    success_criteria:
-      - Schema-valid narration_lines artifact with source_language and target_language
-      - No duplicate line_id across lines or languages
-      - Every line's source_text matches its script section text
-      - narration lines document versioned in Backlot
-
   - name: assets
     skill: pipelines/openmontage-studio/asset-director
     required_artifacts_in:
@@ -195,14 +200,12 @@ stages:
     optional_tools:
       - image_selector
       - video_selector
-      - tts_selector
       - music_gen
       - frame_sampler
       - transcriber
     tools_available:
       - image_selector
       - video_selector
-      - tts_selector
       - music_gen
       - frame_sampler
       - transcriber
@@ -211,7 +214,7 @@ stages:
     review_focus:
       - All asset files exist on disk and resolve from the manifest
       - Narration audio covers every approved narration line
-      - Recorded takes are selected per line; synthetic audio matches its consent
+      - Selected AI33 takes are present for every approved narration line and match their exact batch consent
       - Image and clip style is consistent across scenes
       - Total spend stays inside the approved budget
       - Rights and provenance are recorded per asset

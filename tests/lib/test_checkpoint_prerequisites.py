@@ -6,6 +6,7 @@ from tests.contracts.test_phase0_contracts import sample_artifact
 from lib.checkpoint import (
     CheckpointValidationError,
     init_project,
+    validate_checkpoint,
     write_checkpoint,
 )
 
@@ -150,3 +151,21 @@ def test_marker_derived_unknown_playbook_blocks_later_writes(tmp_path) -> None:
 
     with pytest.raises(CheckpointValidationError, match="style_playbook"):
         write_checkpoint(tmp_path, "run", "research", "in_progress", {})
+
+
+def test_scene_plan_waits_for_approved_narration_checkpoint(tmp_path) -> None:
+    init_project("run", title="Run", pipeline_type="openmontage-studio", pipeline_dir=tmp_path)
+    with pytest.raises(CheckpointValidationError, match="PREREQUISITE VIOLATION"):
+        write_checkpoint(
+            tmp_path, "run", "scene_plan", "completed", {"scene_plan": sample_artifact("scene_plan")},
+            pipeline_type="openmontage-studio",
+            human_approved=True,
+        )
+
+
+def test_narration_checkpoint_requires_its_canonical_artifact(tmp_path) -> None:
+    with pytest.raises(CheckpointValidationError, match="canonical artifact 'narration_lines'"):
+        validate_checkpoint({
+            "stage": "narration_lines", "status": "awaiting_human",
+            "pipeline_type": "openmontage-studio", "artifacts": {},
+        })

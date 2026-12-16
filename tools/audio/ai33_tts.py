@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -284,9 +285,31 @@ class AI33TTS(BaseTool):
         search = str(inputs.get("voice_name") or "").strip()
         if search == DEFAULT_VOICE_NAME:
             search = ""
-        voices: list[dict[str, Any]] = []
-        payload = self._catalog_page(token, search)
-        voices.extend(self._catalog_entries(payload))
+        voices: list[dict[str, str]] = []
+        seen: set[str] = set()
+        page = 1
+        while page <= MAX_PAGES:
+            payload = self._catalog_page(token, search, page=page)
+            items = self._catalog_entries(payload)
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                voice_id = str(item.get("voice_id") or item.get("id") or "").strip()
+                name = str(item.get("name") or item.get("voice_name") or "").strip()
+                if (not re.fullmatch(r"clone_[A-Za-z0-9_-]{1,100}", voice_id)
+                        or not name or len(name) > 300 or "\x00" in name or voice_id in seen):
+                    continue
+                seen.add(voice_id)
+                voices.append({"id": voice_id, "name": name})
+            total = payload.get("total")
+            has_more = bool(payload.get("has_more"))
+            if isinstance(total, int) and total > page * PAGE_SIZE:
+                has_more = True
+            if not items or not has_more:
+                break
+            page += 1
+        if page > MAX_PAGES and has_more:
+            raise ValueError("AI33 voice catalog exceeded the page limit")
         data = {
             "provider": self.provider,
             "operation": "list_voices",

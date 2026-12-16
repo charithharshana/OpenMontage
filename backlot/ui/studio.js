@@ -41,7 +41,6 @@ let narrationDraft = null;    // {digest, targetLanguage, texts: {lineId: string
 let narrationDirty = false;
 let narrationError = "";
 let narrationSaving = false;
-let recorder = null;          // {lineId, mediaRecorder, chunks, startedAt, stream}
 let busy = false;
 let refreshing = false;
 let deleteDialogOpen = false;
@@ -145,7 +144,6 @@ function renderTabs() {
 
 function switchTab(next, { push = true } = {}) {
   if (next === tab) return;
-  if (recorder) { flash("Stop the recording before leaving", "warn"); return; }
   if (!guardUnsaved(next)) return;
   docDirty = false;
   channelDirty = false;
@@ -175,7 +173,6 @@ function switchTab(next, { push = true } = {}) {
 // with the header token, so no token ever lands in a URL.
 async function openStudioDoc(docId, version) {
   if (!guardUnsaved(docId)) return;
-  if (recorder) { flash("Stop the recording before leaving", "warn"); return; }
   try {
     await loadDoc(docId, version);
     tab = "documents";
@@ -261,7 +258,6 @@ function showActivityNotice() {
       type: "button",
       class: "studio-btn",
       onclick: () => {
-        if (recorder) { flash("Stop the recording, then refresh", "warn"); return; }
         if (!guardUnsaved("refresh")) return;
         // The user chose to discard: reset drafts to the last saved state so
         // the forced refresh has nothing left to protect.
@@ -309,7 +305,7 @@ async function refreshAggregate({ force = false } = {}) {
       const host = view.querySelector("[data-studio-doclist]");
       if (host && isSafeToReplace(host)) plan = { kind: "docside", host };
     }
-    if (!plan && force && !recorder && !isDirty()) plan = { kind: "render" };
+      if (!plan && force && !isDirty()) plan = { kind: "render" };
     if (plan) {
       applyAggregate(fresh);
       clearActivityNotice();
@@ -324,7 +320,7 @@ async function refreshAggregate({ force = false } = {}) {
       // refresh. The notice is prepended, so it never steals focus.
       newActivity = true;
       showActivityNotice();
-    } else if (recorder || isDirty()) {
+    } else if (isDirty()) {
       // An editor on another tab holds unsaved work; do not swap the data
       // underneath it either. Offer the same manual refresh.
       newActivity = true;
@@ -346,7 +342,7 @@ function startBackgroundRefresh() {
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = setInterval(() => {
     if (document.visibilityState !== "visible") return;
-    if (recorder || busy || narrationSaving || refreshing || deleteDialogOpen) return;
+    if (busy || narrationSaving || refreshing || deleteDialogOpen) return;
     refreshAggregate();
   }, REFRESH_INTERVAL_MS);
   window.addEventListener("focus", () => {
@@ -366,13 +362,16 @@ function applyNarration(next) {
 function resetNarrationDraft() {
   const lines = (narration && narration.lines) || [];
   const texts = {};
-  for (const line of lines) texts[line.line_id] = line.translated_text || "";
+  const sources = {};
+  for (const line of lines) { texts[line.line_id] = line.translated_text || ""; sources[line.line_id] = line.source_text || ""; }
   narrationDraft = {
     digest: (narration && narration.artifact_digest) || "",
     targetLanguage: (narration && narration.target_language) || "",
     baseTargetLanguage: (narration && narration.target_language) || "",
     base: { ...texts },
     texts,
+    baseSources: { ...sources },
+    sources,
   };
   narrationDirty = false;
   narrationError = "";
@@ -510,7 +509,7 @@ async function saveChannelToLibrary(profile) {
 // Overview: step tracker + approval
 // ---------------------------------------------------------------------------
 
-const SETUP_STAGE_NAMES = new Set(["research", "proposal", "script"]);
+const SETUP_STAGE_NAMES = new Set(["research", "proposal", "script", "narration_lines"]);
 
 const STEP_ICONS = {
   completed: "✓",
@@ -1483,31 +1482,8 @@ function renderCompetitors() {
 }
 
 // ---------------------------------------------------------------------------
-// Narration: bilingual line table + local mic takes
+// Narration: bilingual line table + AI33 clone-voice takes
 // ---------------------------------------------------------------------------
-
-const PREFERRED_MIME = [
-  "audio/webm;codecs=opus",
-  "audio/webm",
-  "audio/ogg;codecs=opus",
-  "audio/mp4",
-  "audio/wav",
-];
-
-function pickMime() {
-  if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return "";
-  for (const mime of PREFERRED_MIME) {
-    if (MediaRecorder.isTypeSupported(mime)) return mime;
-  }
-  return "";
-}
-
-function narrationLanguage(line) {
-  const hasTranslation = narrationDraft && String(narrationDraft.texts[line.line_id] || "").trim();
-  return hasTranslation
-    ? (line.target_language || narrationDraft.targetLanguage || line.source_language || narration.source_language || "")
-    : (line.source_language || narration.source_language || "");
-}
 
 function takeMediaPath(lineId, take) {
   const filename = String(take.media_path || "").split("/").pop();
@@ -1520,6 +1496,12 @@ let activeNarrationLine = null;
 let narrationStudioOpen = false;
 let translationBusy = false;
 let voiceBatchSelection = null;
+let narrationVoices = null;
+let selectedNarrationVoiceId = "";
+let narrationTrackLineIds = [];
+let narrationTrackDurations = [];
+let narrationTrackIndex = -1;
+let narrationVoiceSample = null;
 async function playTake(lineId, take) {
   try {
     // The token must not appear in a URL, so fetch the take with the header
@@ -1545,86 +1527,6 @@ async function playTake(lineId, take) {
   }
 }
 
-async function startRecording(line) {
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
-    flash("Microphone capture is unavailable in this browser", "warn");
-    return;
-  }
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const mime = pickMime();
-    const mediaRecorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
-    const chunks = [];
-    const language = narrationLanguage(line);
-    recorder = { lineId: line.line_id, language, mediaRecorder, chunks, startedAt: performance.now(), stream };
-    mediaRecorder.ondataavailable = (event) => { if (event.data && event.data.size) chunks.push(event.data); };
-    mediaRecorder.onstop = () => finishRecording(line.line_id, language);
-    mediaRecorder.start();
-    flash(`Recording ${line.line_id}`, "warn");
-    if (narrationStudioOpen) openNarrationStudio();
-    else render();
-  } catch (err) {
-    flash(`Microphone blocked: ${err.message || err}`, "err");
-  }
-}
-
-async function finishRecording(lineId, language = "") {
-  const current = recorder;
-  recorder = null;
-  if (!current) return;
-  try {
-    current.stream.getTracks().forEach((track) => track.stop());
-  } catch { /* already stopped */ }
-  const duration = Math.max(0, (performance.now() - current.startedAt) / 1000);
-  const mime = current.mediaRecorder.mimeType || "audio/webm";
-  const blob = new Blob(current.chunks, { type: mime.split(";")[0] });
-  if (!blob.size) { flash("No audio captured", "warn"); if (narrationStudioOpen) openNarrationStudio(); else render(); return; }
-  try {
-    await api(`/api/studio/${pid}/narration/${encodeURIComponent(lineId)}/takes`, {
-      method: "POST",
-      headers: {
-        "Content-Type": mime,
-        "X-Take-Duration-Seconds": duration.toFixed(3),
-        "X-Take-Label": `retake ${new Date().toLocaleTimeString()}`,
-        "X-Take-Language": language,
-      },
-      body: blob,
-    });
-    narration = await api(`/api/studio/${pid}/narration`);
-    applyNarration(narration);
-    flash(`Take saved for ${lineId}`, "ok");
-  } catch (err) {
-    flash(`Upload failed: ${err.message || err}`, "err");
-  }
-  if (narrationStudioOpen) openNarrationStudio();
-  else render();
-}
-
-async function uploadNarrationAudio(line, file) {
-  if (!file || file.size > 32 * 1024 * 1024) { flash("Choose an audio file under 32 MB", "warn"); return; }
-  try {
-    await api(`/api/studio/${pid}/narration/${encodeURIComponent(line.line_id)}/takes`, {
-      method: "POST",
-      headers: {
-        "Content-Type": file.type || "audio/mpeg",
-        "X-Take-Label": `local audio import · ${file.name}`,
-        "X-Take-Language": narrationLanguage(line),
-      },
-      body: file,
-    });
-    narration = await api(`/api/studio/${pid}/narration`);
-    applyNarration(narration);
-    flash(`Audio added to ${line.line_id}`, "ok");
-  } catch (err) { flash(`Audio import failed: ${err.message || err}`, "err"); }
-  if (narrationStudioOpen) openNarrationStudio();
-  else render();
-}
-
-function stopRecording() {
-  if (!recorder) return;
-  try { recorder.mediaRecorder.stop(); } catch { recorder = null; render(); }
-}
-
 function takeChips(line) {
   const takes = line.takes || [];
   if (!takes.length) return el("span", { class: "studio-muted" }, "no takes");
@@ -1639,7 +1541,8 @@ function takeChips(line) {
         type: "button", class: "st-play", title: "Play take",
         onclick: () => playTake(line.line_id, take),
       }, "▶"),
-      el("button", { type: "button", class: "st-pick", title: "Transcribe this take locally", onclick: () => transcribeTake(line, take) }, take.transcript ? "ASR ✓" : "ASR"),
+      take.transcript ? el("span", { class: "studio-muted", title: "Automatically transcribed locally after generation" }, "ASR ✓")
+        : el("button", { type: "button", class: "st-pick", title: take.transcript_error || "Retry local transcription", onclick: () => transcribeTake(line, take) }, "Retry ASR"),
       el("button", {
         type: "button", class: "st-pick", title: "Use this take",
         onclick: async () => {
@@ -1687,7 +1590,8 @@ function narrationTargetCell(line) {
       if (!narrationDraft) return;
       narrationDraft.texts[line.line_id] = e.target.value;
       if (e.target.value !== (narrationDraft.base[line.line_id] || "")) markNarrationDirty();
-      else if (!Object.keys(narrationDraft.texts).some((id) => narrationDraft.texts[id] !== (narrationDraft.base[id] || ""))) {
+      else if (!Object.keys(narrationDraft.texts).some((id) => narrationDraft.texts[id] !== (narrationDraft.base[id] || ""))
+        && !Object.keys(narrationDraft.sources).some((id) => narrationDraft.sources[id] !== (narrationDraft.baseSources[id] || ""))) {
         narrationDirty = false;
         setBadge("READY");
       }
@@ -1700,20 +1604,12 @@ function narrationTargetCell(line) {
 }
 
 function narrationRow(line) {
-  const recording = recorder && recorder.lineId === line.line_id;
-  const recButton = el("button", {
-    type: "button",
-    class: `studio-btn${recording ? " danger" : ""}`,
-    onclick: () => (recording ? stopRecording() : startRecording(line)),
-  }, recording ? "■ Stop" : "● Record");
-
-  return el("tr", { class: recording ? "recording" : "" },
+  return el("tr", {},
     el("td", { class: "mono" }, line.line_id),
     el("td", { class: "st-source" }, line.source_text || "—"),
     el("td", { class: "st-target" }, narrationTargetCell(line)),
     el("td", { class: "st-direction" },
       [line.speaker, line.direction].filter(Boolean).join(" · ") || "—"),
-    el("td", {}, recButton),
     el("td", {}, takeChips(line)),
   );
 }
@@ -1721,9 +1617,10 @@ function narrationRow(line) {
 function narrationChanges() {
   if (!narrationDraft) return [];
   return (narration.lines || [])
-    .filter((line) => (narrationDraft.texts[line.line_id] || "") !== (line.translated_text || ""))
+    .filter((line) => (narrationDraft.texts[line.line_id] || "") !== (line.translated_text || "") || (narrationDraft.sources[line.line_id] || "") !== (line.source_text || ""))
     .map((line) => ({
       line_id: line.line_id,
+      source_text: narrationDraft.sources[line.line_id] || "",
       translated_text: narrationDraft.texts[line.line_id] || "",
     }));
 }
@@ -1755,7 +1652,7 @@ async function saveNarration() {
     // the aggregate so the Progress tab shows the revision now on disk.
     try { await loadStudio(); } catch { /* keep the saved narration on screen */ }
     const parts = [];
-    if (changes.length) parts.push(`${changes.length} translation${changes.length === 1 ? "" : "s"}`);
+    if (changes.length) parts.push(`${changes.length} narration line${changes.length === 1 ? "" : "s"}`);
     if (languageChanged) parts.push(`target language ${targetLanguage || "cleared"}`);
     flash(`Saved ${parts.join(" · ")}`, "ok");
   } catch (err) {
@@ -1790,10 +1687,10 @@ function renderNarration() {
       el("p", {}, "No narration_lines artifact yet."),
       el("p", { class: "studio-muted" },
         "Backlot reads projects/<id>/artifacts/narration_lines.json (or the narration_lines checkpoint artifact) when the pipeline produces it. " +
-        "Recorded takes are stored now and attach to each line id automatically."),
+        "AI33 generated takes are stored beside each stable line id after the approved script is prepared."),
       scriptStage && scriptStage.status === "completed"
         ? el("button", { type: "button", class: "studio-btn primary", onclick: prepareNarration }, "Prepare narration lines from approved script")
-        : el("p", { class: "studio-muted" }, "Approve the script stage before preparing narration lines. The narration stage will bind sections to approved scene ids later."));
+        : el("p", { class: "studio-muted" }, "Approve the script stage before preparing narration lines. Complete translation, AI33 voice generation, and transcript review before scene planning."));
   }
   if (!narrationDraft) resetNarrationDraft();
   const editable = narration.editable === true;
@@ -1809,8 +1706,8 @@ function renderNarration() {
   });
   languageInput.value = narrationDraft.targetLanguage;
   const header = el("tr", {},
-    el("th", {}, "Line"), el("th", {}, "Source"), el("th", {}, "Translation"),
-    el("th", {}, "Direction"), el("th", {}, "Capture"), el("th", {}, "Takes"));
+    el("th", {}, "Line"), el("th", {}, "English"), el("th", {}, "Sinhala translation"),
+    el("th", {}, "Direction"), el("th", {}, "AI33 takes"));
   const rows = (narration.lines || []).map(narrationRow);
   return el("div", { class: "studio-stack" },
     el("div", { class: "studio-row" },
@@ -1819,10 +1716,9 @@ function renderNarration() {
       narration.source_language ? el("span", { class: "chip" }, narration.source_language) : null,
       el("label", { class: "studio-field st-language-field" }, el("span", {}, "Target language"), languageInput),
       el("div", { style: "flex:1" }),
-      recorder ? el("span", { class: "studio-live" }, el("span", { class: "dot" }), "RECORDING") : null),
     el("div", { class: "studio-row narration-launch-row" },
       el("button", { type: "button", class: "studio-btn primary", onclick: openNarrationStudio }, "Open full-screen narration studio"),
-      el("span", { class: "studio-muted" }, "Translate · record · preview · transcribe · follow along")),
+      el("span", { class: "studio-muted" }, "Translate · AI33 voice ID · generate · transcribe · follow along")),
     editable ? null : el("p", { class: "studio-muted" },
       `Translation editing is unavailable: ${narration.edit_blocked_reason || "the canonical narration_lines artifact is not editable"}.`),
     narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null,
@@ -1842,7 +1738,7 @@ function renderNarration() {
       narrationDirty ? el("span", { class: "studio-inline-status" }, "Unsaved translation edits") : null),
     el("p", { class: "studio-muted" },
       "Translations save to projects/<id>/artifacts/narration_lines.json (the artifact's single target language), bound to the revision shown here. " +
-      "Recording happens locally in your browser and uploads only to this loopback server; takes are saved per line id under projects/<id>/narration_takes/."),
+      "AI33 clone voice generation is the narration path. Each line take is saved under its stable line ID and transcribed locally after generation."),
     el("div", { class: "studio-tablewrap" },
       el("table", { class: "studio-table" }, el("thead", {}, header), el("tbody", {}, rows))),
   );
@@ -1877,11 +1773,89 @@ function updateNarrationPlayer() {
   const seek = document.querySelector("[data-narration-seek]");
   const time = document.querySelector("[data-narration-time]");
   if (!play || !seek || !time) return;
-  const duration = playerAudio && Number.isFinite(playerAudio.duration) ? playerAudio.duration : 0;
+  const mediaDuration = playerAudio && Number.isFinite(playerAudio.duration) ? playerAudio.duration : 0;
   const current = playerAudio && Number.isFinite(playerAudio.currentTime) ? playerAudio.currentTime : 0;
+  const duration = buildNarrationTrack() || mediaDuration;
+  let absolute = current;
+  for (let index = 0; index < narrationTrackIndex; index += 1) absolute += narrationTrackDurations[index] || 0;
   play.textContent = playerAudio && !playerAudio.paused ? "❚❚ Pause" : "▶ Play";
-  seek.value = duration ? String(Math.round(current / duration * 1000)) : "0";
-  time.textContent = `${fmtDuration(current)} / ${fmtDuration(duration)}`;
+  seek.value = duration ? String(Math.round(absolute / duration * 1000)) : "0";
+  time.textContent = `${fmtDuration(absolute)} / ${fmtDuration(duration)}`;
+}
+
+function stopNarrationTrack() {
+  if (!playerAudio) return;
+  playerAudio.pause();
+  playerAudio.onended = null;
+  activeNarrationLine = null;
+  narrationTrackIndex = -1;
+  updateNarrationPlayer();
+}
+
+async function loadNarrationVoices() {
+  if (narrationVoices) return narrationVoices;
+  const result = await api(`/api/studio/${pid}/narration/voices`);
+  narrationVoices = result.voices || [];
+  if (!selectedNarrationVoiceId) selectedNarrationVoiceId = result.default_voice_id || "";
+  return narrationVoices;
+}
+
+function buildNarrationTrack() {
+  narrationTrackLineIds = [];
+  narrationTrackDurations = [];
+  for (const line of (narration && narration.lines) || []) {
+    const take = (line.takes || []).find((item) => item.take_id === line.selected_take_id);
+    if (!take) continue;
+    narrationTrackLineIds.push(line.line_id);
+    narrationTrackDurations.push(Number(take.duration_seconds || line.duration_seconds || (take.transcript && take.transcript.duration_seconds)) || 0);
+  }
+  return narrationTrackDurations.reduce((sum, duration) => sum + duration, 0);
+}
+
+async function playNarrationLine(index, at = 0) {
+  if (index < 0 || index >= narrationTrackLineIds.length) return;
+  narrationTrackIndex = index;
+  const lineId = narrationTrackLineIds[index];
+  const line = narration.lines.find((item) => item.line_id === lineId);
+  const take = (line && line.takes || []).find((item) => item.take_id === line.selected_take_id);
+  if (!take) return;
+  try {
+    const res = await fetch(takeMediaPath(lineId, take), { headers: authHeaders() });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    const blob = await res.blob();
+    if (!playerAudio) playerAudio = new Audio();
+    if (playerURL) URL.revokeObjectURL(playerURL);
+    playerURL = URL.createObjectURL(blob);
+    playerAudio.pause(); playerAudio.src = playerURL;
+    activeNarrationLine = lineId;
+    playerAudio.ontimeupdate = () => { syncNarrationPlayback(lineId, take); updateNarrationPlayer(); };
+    playerAudio.onloadedmetadata = () => { if (at) playerAudio.currentTime = at; updateNarrationPlayer(); };
+    playerAudio.onplay = updateNarrationPlayer;
+    playerAudio.onpause = updateNarrationPlayer;
+    playerAudio.onended = () => {
+      syncNarrationPlayback(lineId, take);
+      if (narrationTrackIndex + 1 < narrationTrackLineIds.length) playNarrationLine(narrationTrackIndex + 1);
+      else { activeNarrationLine = null; updateNarrationPlayer(); }
+    };
+    await playerAudio.play();
+    syncNarrationPlayback(lineId, take);
+  } catch (err) { flash(`Playback failed: ${err.message}`, "err"); }
+}
+
+function seekNarrationTrack(event) {
+  const total = buildNarrationTrack();
+  let remaining = Number(event.target.value) / 1000 * total;
+  let index = 0;
+  while (index < narrationTrackDurations.length - 1 && remaining >= narrationTrackDurations[index]) {
+    remaining -= narrationTrackDurations[index]; index += 1;
+  }
+  if (narrationTrackLineIds.length) playNarrationLine(index, remaining);
+}
+
+function stepNarrationTrack(direction) {
+  const next = narrationTrackIndex < 0 ? (direction > 0 ? 0 : narrationTrackLineIds.length - 1) : narrationTrackIndex + direction;
+  if (next < 0 || next >= narrationTrackLineIds.length) return;
+  playNarrationLine(Math.max(0, Math.min(narrationTrackLineIds.length - 1, next)));
 }
 
 function closeNarrationStudio() {
@@ -1892,49 +1866,63 @@ function closeNarrationStudio() {
   render();
 }
 
-function openNarrationStudio() {
+async function openNarrationStudio() {
   if (!narration || !narration.found || !narrationDraft) return;
+  try { await loadNarrationVoices(); } catch (err) { narrationError = `AI33 voice catalog unavailable: ${err.message}`; }
   narrationStudioOpen = true;
   const close = el("button", { type: "button", class: "studio-btn", onclick: closeNarrationStudio, "aria-label": "Close narration studio" }, "Close ×");
   const target = el("input", {
     class: "studio-input st-language-input", "aria-label": "Translation target language",
-    placeholder: "Language, e.g. Sinhala (si)",
+    placeholder: "Sinhala (si)", readonly: "readonly",
     oninput: (event) => {
       narrationDraft.targetLanguage = event.target.value;
       if (event.target.value.trim() !== narrationDraft.baseTargetLanguage) markNarrationDirty();
     },
   });
-  target.value = narrationDraft.targetLanguage || "si";
+  target.value = narrationDraft.targetLanguage || "Sinhala (si)";
+  const voicePicker = el("select", { class: "studio-input narration-voice-select", "aria-label": "AI33 clone voice ID", onchange: (event) => { selectedNarrationVoiceId = event.target.value; } });
+  voicePicker.append(el("option", { value: "" }, narrationVoices && narrationVoices.length ? "Choose AI33 clone voice" : "AI33 catalog unavailable"));
+  for (const voice of narrationVoices || []) voicePicker.append(el("option", { value: voice.id }, `${voice.name} (${voice.id})`));
+  if (selectedNarrationVoiceId) voicePicker.value = selectedNarrationVoiceId;
+  const totalDuration = buildNarrationTrack();
   const toolbar = el("div", { class: "studio-row narration-modal-toolbar" },
     el("label", { class: "studio-field st-language-field" }, el("span", {}, "Translate into"), target),
-    el("button", { type: "button", class: "studio-btn primary", disabled: translationBusy || !narration.editable ? "disabled" : null, onclick: () => translateNarration(target.value) }, translationBusy ? "Translating with A6…" : "Translate with A6"),
-    el("button", { type: "button", class: "studio-btn", disabled: translationBusy || !narration.editable ? "disabled" : null, onclick: generateVoiceBatch }, "Generate AI33 voice batch…"),
-      el("button", { type: "button", class: "studio-btn", disabled: narrationSaving ? "disabled" : null, onclick: saveNarration }, "Save reviewed translation"),
+    el("button", { type: "button", class: "studio-btn primary", disabled: translationBusy || !narration.editable ? "disabled" : null, onclick: () => translateNarration("Sinhala (si)") }, translationBusy ? "Translating with A6…" : "Translate to Sinhala"),
+    el("label", { class: "studio-field narration-voice-field" }, el("span", {}, "AI33 voice ID"), voicePicker),
+    el("button", { type: "button", class: "studio-btn", disabled: translationBusy || !narration.editable ? "disabled" : null, onclick: generateVoiceBatch }, "Generate AI33 selected lines…"),
+    el("button", { type: "button", class: "studio-btn", disabled: narrationSaving ? "disabled" : null, onclick: saveNarration }, "Save reviewed lines"),
     el("button", { type: "button", class: "studio-btn", onclick: () => {
       const line = (narration.lines || []).find((item) => item.selected_take_id && (item.takes || []).some((take) => take.take_id === item.selected_take_id));
       if (line) playTake(line.line_id, line.takes.find((take) => take.take_id === line.selected_take_id));
       else flash("Select a take to preview", "warn");
-    } }, "▶ Preview selected take"), close);
+     } }, "▶ Preview selected take"), close);
   const playback = el("div", { class: "narration-playback" },
-    el("button", { type: "button", class: "studio-btn", "data-narration-play": "1", onclick: toggleNarrationPlayback }, "▶ Play"),
-    el("input", { type: "range", min: "0", max: "1000", value: "0", "aria-label": "Seek narration audio", "data-narration-seek": "1", oninput: seekNarrationPlayback }),
-    el("span", { class: "studio-muted", "data-narration-time": "1" }, "0:00 / 0:00"));
+     el("button", { type: "button", class: "studio-btn", "data-narration-play": "1", onclick: () => {
+       if (playerAudio && !playerAudio.paused) playerAudio.pause();
+       else if (activeNarrationLine && playerAudio) playerAudio.play().catch((err) => flash(`Playback failed: ${err.message}`, "err"));
+       else playNarrationLine(narrationTrackIndex < 0 ? 0 : narrationTrackIndex);
+     } }, "▶ Play"),
+    el("button", { type: "button", class: "studio-btn", "aria-label": "Previous narration line", onclick: () => stepNarrationTrack(-1) }, "Previous line"),
+    el("button", { type: "button", class: "studio-btn", "aria-label": "Next narration line", onclick: () => stepNarrationTrack(1) }, "Next line"),
+    el("button", { type: "button", class: "studio-btn", "aria-label": "Stop narration track", onclick: stopNarrationTrack }, "Stop"),
+    el("input", { type: "range", min: "0", max: "1000", value: "0", "aria-label": "Seek full narration track", "data-narration-seek": "1", oninput: seekNarrationTrack }),
+    el("span", { class: "studio-muted", "data-narration-time": "1" }, `0:00 / ${fmtDuration(totalDuration)}`));
   const list = el("div", { class: "narration-script-list", "data-narration-script": "1" });
-  if (voiceBatchSelection === null) voiceBatchSelection = new Set((narration.lines || []).slice(0, 20).map((line) => line.line_id));
+  if (voiceBatchSelection === null) voiceBatchSelection = new Set((narration.lines || []).slice(0, 200).map((line) => line.line_id));
   for (const line of narration.lines || []) {
     const selected = (line.takes || []).find((take) => take.take_id === line.selected_take_id);
     const transcript = line.followTranscript || (selected && selected.transcript);
+    const sourceText = el("textarea", { class: "studio-input narration-source-input", rows: "2", "aria-label": `English narration for ${line.line_id}`, oninput: (event) => {
+      narrationDraft.sources[line.line_id] = event.target.value;
+      if (event.target.value !== (narrationDraft.baseSources[line.line_id] || "")) markNarrationDirty();
+      else if (!Object.keys(narrationDraft.sources).some((id) => narrationDraft.sources[id] !== (narrationDraft.baseSources[id] || ""))
+        && !Object.keys(narrationDraft.texts).some((id) => narrationDraft.texts[id] !== (narrationDraft.base[id] || ""))) {
+        narrationDirty = false; setBadge("READY");
+      }
+    } });
+    sourceText.value = narrationDraft.sources[line.line_id] || line.source_text || "";
     const translated = narrationTargetCell(line);
-    const recording = recorder && recorder.lineId === line.line_id;
-    const upload = el("input", {
-      type: "file", accept: "audio/*", class: "narration-file-input",
-      "aria-label": `Import audio for ${line.line_id}`,
-      onchange: (event) => uploadNarrationAudio(line, event.target.files && event.target.files[0]),
-    });
-    const actions = el("div", { class: "studio-row narration-line-actions" },
-      el("button", { type: "button", class: `studio-btn${recording ? " danger" : ""}`, onclick: () => recording ? stopRecording() : startRecording(line) }, recording ? "■ Stop" : "● Record take"),
-      el("label", { class: "studio-btn narration-file-label" }, "Import audio", upload),
-      takeChips(line));
+    const actions = el("div", { class: "studio-row narration-line-actions" }, takeChips(line));
     const follow = el("div", { class: "narration-follow" });
     if (transcript && transcript.segments && transcript.segments.length) transcript.segments.forEach((segment, segmentIndex) => {
       const sentence = el("span", { class: "narration-segment", "data-line-id": line.line_id, "data-start": String(segment.start), "data-end": String(segment.end) });
@@ -1950,25 +1938,31 @@ function openNarrationStudio() {
       type: "checkbox", checked: voiceBatchSelection.has(line.line_id) ? "checked" : null,
       "aria-label": `Include ${line.line_id} in paid voice batch`,
       onchange: (event) => {
-        if (event.target.checked && voiceBatchSelection.size >= 20) { event.target.checked = false; flash("AI33 batches are capped at 20 lines", "warn"); return; }
+        if (event.target.checked && voiceBatchSelection.size >= 200) { event.target.checked = false; flash("AI33 batches are capped at 200 lines", "warn"); return; }
         if (event.target.checked) voiceBatchSelection.add(line.line_id); else voiceBatchSelection.delete(line.line_id);
       },
     });
-    list.append(el("article", { class: "narration-line-card", "data-line-id": line.line_id },
+    list.append(el("article", {
+      class: "narration-line-card", "data-line-id": line.line_id,
+      "data-source-text": narrationDraft.sources[line.line_id] || line.source_text || "",
+      "data-target-text": narrationDraft.texts[line.line_id] || line.translated_text || "",
+    },
       el("div", { class: "narration-line-head" }, batchSelect, el("span", { class: "studio-muted" }, "Paid batch"), el("strong", {}, line.line_id), el("span", { class: "chip" }, selected ? "TAKE SELECTED" : "NO TAKE"), line.direction ? el("span", { class: "studio-muted" }, line.direction) : null),
       el("div", { class: "narration-columns" },
-        el("div", {}, el("span", { class: "studio-subtitle" }, `Original · ${line.source_language || narration.source_language || "source"}`), el("p", { class: "narration-source" }, line.source_text || "—")),
-        el("label", {}, el("span", { class: "studio-subtitle" }, `Translation · ${line.target_language || narrationDraft.targetLanguage || "target"}`), translated)),
+         el("label", {}, el("span", { class: "studio-subtitle" }, `English · ${line.source_language || narration.source_language || "en"}`), sourceText,
+           el("p", { class: "narration-follow-text", "data-narration-display": "source" }, narrationWordNodes(narrationDraft.sources[line.line_id] || line.source_text || "", "source"))),
+         el("label", {}, el("span", { class: "studio-subtitle" }, `Translation · ${line.target_language || narrationDraft.targetLanguage || "si"}`), translated,
+           el("p", { class: "narration-follow-text", "data-narration-display": "target" }, narrationWordNodes(narrationDraft.texts[line.line_id] || line.translated_text || "", "target")))),
       actions,
-      el("div", { class: "narration-transcript" }, el("span", { class: "studio-subtitle" }, "Transcript follow-along"), follow,
+    el("div", { class: "narration-transcript" }, el("span", { class: "studio-subtitle" }, "AI33 speech · local ASR word follow-along"), follow,
         transcript ? el("p", { class: "studio-muted" }, `Local ASR · ${transcript.language || "language unknown"} · ${transcript.segments.length} segments · review against source audio`) : null)));
   }
   const panel = el("section", { class: "modal-page narration-studio-dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "narrationStudioTitle" },
     el("div", { class: "narration-studio-heading" },
-      el("div", {}, el("span", { class: "studio-eyebrow" }, "BACKLOT · LOCAL VOICE WORKBENCH"), el("h2", { id: "narrationStudioTitle" }, narration.title || "Narration studio"), el("p", { class: "studio-muted" }, `${narration.line_count} lines · translate, record, preview, transcribe`)), close),
+     el("div", {}, el("span", { class: "studio-eyebrow" }, "BACKLOT · AI33 NARRATION WORKBENCH"), el("h2", { id: "narrationStudioTitle" }, narration.title || "Narration studio"), el("p", { class: "studio-muted" }, `${narration.line_count} lines · translate, generate, preview, transcribe`)), close),
     narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null,
     toolbar, playback,
-    el("p", { class: "studio-muted" }, "Recording stays in your browser and uploads only to this local Backlot server. Transcription uses local faster-whisper when installed. Transcript and word timings are review evidence and never replace narration text."),
+     el("p", { class: "studio-muted" }, "AI33 clone voice generation is paid and requires per-batch approval. Each completed take is transcribed locally with faster-whisper. Transcript timings are review evidence and never replace narration text."),
     list);
   modalHost.replaceChildren(panel);
   modalHost.classList.add("open");
@@ -2026,8 +2020,50 @@ function syncNarrationPlayback(lineId, take) {
     node.classList.toggle("is-word-active", active && node.hasAttribute("data-word-index"));
   });
   root.querySelectorAll(".narration-line-card[data-line-id]").forEach((node) => {
-    node.classList.toggle("is-speaking", node.dataset.lineId === lineId && activeNarrationLine === lineId);
+    const activeLine = node.dataset.lineId === lineId && activeNarrationLine === lineId;
+    node.classList.toggle("is-speaking", activeLine);
+      if (activeLine && playerAudio && !playerAudio.paused && typeof node.scrollIntoView === "function") node.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    const segments = take && take.transcript && take.transcript.segments || [];
+    const words = segments.flatMap((segment) => segment.words || []);
+    const currentWord = words.find((word) => currentTime >= Number(word.start) && currentTime <= Number(word.end) + 0.04);
+    const currentIndex = currentWord ? words.indexOf(currentWord) : -1;
+    for (const language of ["source", "target"]) {
+      const text = language === "source" ? node.dataset.sourceText || "" : node.dataset.targetText || "";
+      const display = node.querySelector(`[data-narration-display="${language}"]`);
+      if (!display) continue;
+      let cursor = 0;
+      const heard = words.map((word) => normalizeNarrationWord(word.word));
+      const displayedWords = display.querySelectorAll("[data-word-index]");
+      const proportionalIndex = displayedWords.length && words.length
+        ? Math.min(displayedWords.length - 1, Math.floor(Math.max(0, currentIndex) / words.length * displayedWords.length))
+        : -1;
+      display.querySelectorAll("[data-word-index]").forEach((wordNode) => {
+        const token = normalizeNarrationWord(wordNode.textContent);
+        let matched = -1;
+        for (let index = cursor; index < heard.length; index += 1) {
+          if (heard[index] === token) { matched = index; cursor = index + 1; break; }
+        }
+        const alignedIndex = matched >= 0 ? matched : proportionalIndex;
+        wordNode.classList.toggle("is-word-active", activeLine && alignedIndex === Number(wordNode.dataset.wordIndex) && currentIndex >= 0);
+      });
+      if (!text) display.replaceChildren();
+    }
   });
+}
+
+function normalizeNarrationWord(value) {
+  return String(value || "").toLocaleLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "");
+}
+
+function narrationWordNodes(text, language) {
+  const fragment = document.createDocumentFragment();
+  const tokens = String(text || "").split(/(\s+)/u);
+  let index = 0;
+  for (const token of tokens) {
+    if (/^\s+$/u.test(token)) fragment.append(document.createTextNode(token));
+    else if (token) fragment.append(el("span", { "data-word-index": String(index++), "data-word-language": language }, token));
+  }
+  return fragment;
 }
 
 async function translateNarration(selectedTarget = null) {
@@ -2082,24 +2118,38 @@ async function transcribeTake(line, take) {
 async function generateVoiceBatch() {
   if (!narration || !narrationDraft || narrationSaving || translationBusy) return;
   if (narrationDirty) { flash("Save the reviewed translation before generating paid audio", "warn"); return; }
-  const voice = window.prompt("Exact AI33 clone voice name for this paid audition batch:", "Aaron Ralby");
-  if (!voice || !voice.trim()) return;
-  const lineIds = (narration.lines || []).map((line) => line.line_id).filter((lineId) => voiceBatchSelection.has(lineId));
-  if (!lineIds.length) { flash("Select at least one line for the paid voice batch", "warn"); return; }
-  if (lineIds.length > 20) { flash("AI voice batches are capped at 20 lines; select a subset first", "warn"); return; }
+  const voice = selectedVoice();
+  if (!voice) { flash("Choose a voice from the live AI33 clone catalog", "warn"); return; }
+  const chosenIds = (narration.lines || []).map((line) => line.line_id).filter((lineId) => voiceBatchSelection.has(lineId));
+  if (!chosenIds.length) { flash("Select at least one line for the paid voice batch", "warn"); return; }
+  if (chosenIds.length > 200) { flash("AI33 batches are capped at 200 lines; select a subset first", "warn"); return; }
+  const sampleMatches = narrationVoiceSample && narrationVoiceSample.voiceId === voice.id
+    && narrationVoiceSample.digest === narrationDraft.digest;
+  const sampleReviewed = Boolean(sampleMatches && window.confirm(
+    `Review the AI33 sample for ${narrationVoiceSample.lineId} in the player first.\n\nHave you listened to it and approved this voice performance for the remaining selected lines?`
+  ));
+  const lineIds = sampleReviewed ? chosenIds.filter((lineId) => lineId !== narrationVoiceSample.lineId) : [chosenIds[0]];
+  if (sampleReviewed && !lineIds.length) { flash("All selected lines are covered by the reviewed sample", "ok"); return; }
   const approved = window.confirm(
-    `Paid voice generation approval\n\nProvider: AI33 via OpenMontage tts_selector\nVoice: ${voice.trim()}\nNarration revision: ${narrationDraft.digest}\nExact line IDs (${lineIds.length} requests): ${lineIds.join(", ")}\nSpend: unquoted by provider; account pricing applies.\n\nGenerate an audition for each listed line? Generated audio will be labeled synthetic and saved separately from microphone recordings.`
+    `Paid AI33 voice generation approval\n\nProvider: AI33 via OpenMontage tts_selector\nVoice: ${voice.name} (${voice.id})\nNarration revision: ${narrationDraft.digest}\n${sampleReviewed ? "Batch line IDs" : "Performance sample line ID"} (${lineIds.length} requests): ${lineIds.join(", ")}\nSpend: unquoted by provider; account pricing applies.\n\n${sampleReviewed ? "Generate these remaining lines?" : "Generate this one sample first. Review its audio before authorizing the remaining lines."} Each completed take will be transcribed locally.`
   );
   if (!approved) return;
   translationBusy = true;
   openNarrationStudio();
   try {
     const result = await sendJSON(`/api/studio/${pid}/narration/voice-batch`, "POST", {
-      confirmed: true, voice: voice.trim(), line_ids: lineIds, expected_digest: narrationDraft.digest,
+      confirmed: true, voice_id: voice.id, voice_name: voice.name, line_ids: lineIds, expected_digest: narrationDraft.digest,
     });
     const updated = await api(`/api/studio/${pid}/narration`);
     applyNarration(updated);
-    flash(`Generated ${result.generated.length} AI33 audition${result.generated.length === 1 ? "" : "s"}${result.failure ? ` · stopped at ${result.failure.line_id}` : ""}`, result.failure ? "warn" : "ok");
+    if (!sampleReviewed && result.generated && result.generated.length) {
+      narrationVoiceSample = { voiceId: voice.id, digest: narrationDraft.digest, lineId: lineIds[0] };
+      flash(`AI33 sample ready for ${lineIds[0]}. Review its audio, then press Generate AI33 selected lines again to authorize the remaining lines.`, "ok");
+    } else if (sampleReviewed) {
+      narrationVoiceSample = null;
+    }
+    const asrFailures = (result.generated || []).filter((item) => item.take && item.take.transcript_error).length;
+    flash(`Generated ${result.generated.length} AI33 line${result.generated.length === 1 ? "" : "s"}${asrFailures ? ` · ${asrFailures} transcription failure(s)` : ""}${result.failure ? ` · stopped at ${result.failure.line_id}` : ""}`, result.failure || asrFailures ? "warn" : "ok");
   } catch (err) { narrationError = String(err.message || err); }
   translationBusy = false;
   openNarrationStudio();
@@ -2205,7 +2255,7 @@ window.addEventListener("hashchange", () => {
 
 window.addEventListener("beforeunload", (event) => {
   if (deleteSucceeded) return;
-  if (isDirty() || recorder) {
+  if (isDirty()) {
     event.preventDefault();
     event.returnValue = "";
   }

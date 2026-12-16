@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "openmontage/artifacts/narration_lines",
   "title": "Narration Lines",
-  "description": "Line-level narration contract for a bilingual or dubbed film. One entry per spoken line per delivered language, with a stable line_id so a recorded take, a paid voice call, and a caption all point at the same unit. The script artifact stays monolingual; translation and per-line performance direction live here.",
+  "description": "Line-level narration contract for a bilingual or dubbed film. One entry per spoken line per delivered language, with a stable line_id so an AI33 generated take, transcript evidence, and caption all point at the same unit. The script artifact stays monolingual; translation and per-line performance direction live here.",
   "type": "object",
   "required": ["version", "source_language", "lines"],
   "properties": {
@@ -34,7 +34,7 @@
           "scene_id": {
             "type": "string",
             "minLength": 1,
-            "description": "Scene this line plays in; must match a scene_plan scene id."
+            "description": "Scene this line plays in. Before scene planning this may be a stable script-section join; the approved scene plan adopts or maps this id without changing the line id or spoken text."
           },
           "script_section_id": {
             "type": "string",

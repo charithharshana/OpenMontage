@@ -130,6 +130,11 @@
 .narration-follow .narration-segment.is-speaking { background: var(--amber-dim); }
 .narration-follow .is-speaking { background: var(--amber-dim); }
 .narration-follow .is-word-active { color: var(--text); background: var(--amber); }
+.narration-follow-text { margin: 8px 0 0; line-height: 1.8; overflow-wrap: anywhere; }
+.narration-follow-text [data-word-index] { border-radius: 3px; padding: 0 1px; }
+.narration-follow-text .is-word-active { background: var(--amber); color: var(--text); }
+.narration-voice-select { min-width: min(100%, 260px); }
+.narration-line-actions { overflow-wrap: anywhere; }
 .narration-line-card:has(.is-speaking) { border-color: rgba(240, 168, 60, .65); }
 .narration-line-card.is-speaking { background: var(--amber-dim); }
 @media (min-width: 760px) {

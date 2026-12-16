@@ -184,6 +184,8 @@ The agent itself orchestrates the production state machine:
 
 `research -> proposal -> script -> scene_plan -> assets -> edit -> compose`
 
+The `openmontage-studio` pipeline inserts `narration_lines` between `script` and `scene_plan` and adds `publish`: `research -> proposal -> script -> narration_lines -> scene_plan -> assets -> edit -> compose -> publish`. Narration is completed and gated before scene planning.
+
 The agent:
 
 1. Reads the pipeline manifest (`pipeline_defs/*.yaml`) to know the process
@@ -206,7 +208,7 @@ Every production run creates a project workspace under `projects/`. This directo
 
 ```
 projects/<project-name>/
-├── artifacts/          # JSON artifacts from each stage (research_brief, script, scene_plan, etc.)
+├── artifacts/          # JSON artifacts from each stage (research_brief, script, narration_lines, scene_plan, etc.)
 ├── assets/
 │   ├── images/         # Generated images (PNG)
 │   ├── video/          # Generated video clips (MP4)
@@ -257,6 +259,7 @@ If the folder has tracks, the proposal and asset stages should present them as o
 | `hybrid` | Source footage plus support visuals | production |
 | `avatar-spokesperson` | Presenter-led avatar or lip-sync videos | production |
 | `localization-dub` | Subtitle, dub, and translated variants | beta |
+| `openmontage-studio` | Channel-led film production with Backlot gates, AI33 narration, and local export | beta |
 | `documentary-montage` | Real-footage thematic montage via corpus retrieval | beta |
 | `framework-smoke` | Test: minimal 2-stage smoke test | test |
 
@@ -571,10 +574,13 @@ Each stage produces one canonical artifact that becomes the contract for the nex
 |------|---------------|------------------|------------------|
 | `idea` | `*-director.md` | `brief` | Clear hook, target platform, duration, tone, and user intent |
 | `script` | `*-director.md` | `script` | Structured sections, valid timing, coherent narration |
+| `narration_lines` | `*-director.md` | `narration_lines` | Stable line ids per delivered language, AI33 clone-voice takes with local ASR word timings, paid consent |
 | `scene_plan` | `*-director.md` | `scene_plan` | Ordered scenes, timings, asset requirements |
 | `assets` | `*-director.md` | `asset_manifest` | Provenance, paths, model/tool metadata, scene linkage |
 | `edit` | `*-director.md` | `edit_decisions` | Concrete cuts, overlays, subtitle/music decisions |
 | `compose` | `*-director.md` | `render_report` | Output paths, encoding profile, verification notes |
+
+`openmontage-studio` completes `narration_lines` before `scene_plan`: AI33 clone voice IDs only (no microphone recording), English/Sinhala editable translation, per-line generation, automatic local ASR word timings, full-track playback with synchronized word highlight, and per-batch paid consent. See `skills/pipelines/openmontage-studio/narration-director.md` and the parent-repository `openmontage-provider-routes` skill.
 
 Stage contract rules:
 
@@ -599,7 +605,7 @@ The reviewer is a meta skill (`skills/meta/reviewer.md`) — advisory, never dir
 The checkpoint protocol meta skill (`skills/meta/checkpoint-protocol.md`) teaches the agent when to pause:
 
 - Read `human_approval_default` from the pipeline manifest per stage. **The manifest value is binding** — never re-judge it. `lib/checkpoint.py` enforces this: a gated stage cannot be written `completed` without `human_approved=True`.
-- Typical gated stages: `idea`/`proposal`, `script`, `scene_plan`, **`assets`** (review the generated assets scene-by-scene — the Backlot board's filmstrip — before compose locks them in), and `publish` where the pipeline has one. Most pipelines auto-proceed on `edit` and `compose`, but not all (documentary-montage gates `edit`) — the manifest you loaded is the only authority.
+- Typical gated stages: `idea`/`proposal`, `script`, `narration_lines` (OpenMontage Studio), `scene_plan`, **`assets`** (review the generated assets scene-by-scene — the Backlot board's filmstrip — before compose locks them in), and `publish` where the pipeline has one. Most pipelines auto-proceed on `edit` and `compose`, but not all (documentary-montage gates `edit`) — the manifest you loaded is the only authority.
 - When approval is required: write the checkpoint as `awaiting_human`, present artifact summary, review findings, and cost snapshot — then **END YOUR TURN**. Doing further pipeline work in the same response is a gate violation.
 - **Approval is per-gate.** An early "go ahead" never covers later gates; explicit full-run pre-authorization must be recorded as a `decision_log` entry (`category: "approval_policy"`) to count.
 - Wait for human to approve, request revision, or abort.

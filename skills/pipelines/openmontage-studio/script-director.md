@@ -5,10 +5,10 @@
 You are the script stage of an `openmontage-studio` film. You have an approved
 `proposal_packet` with a selected concept, a runtime, a playbook, a duration
 target, and a voice performance plan. Your job is to write the monolingual
-script that later stages slice into scenes and narration lines.
+script that later stages slice into narration lines and then scenes.
 
-This is a human gate. The script is the contract the scene plan, narration
-lines, and asset work all follow.
+This is a human gate. The script is the contract narration lines, the scene
+plan, and asset work all follow.
 
 ## Prerequisites
 
