@@ -4,7 +4,7 @@
 // This page never subscribes to the board SSE feed, so a background refresh
 // cannot destroy a textarea caret or an in-flight microphone recording.
 
-import { el, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";
+import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";
 
 const rawId = location.pathname.split("/studio/")[1] || "";
 const projectId = decodeURIComponent(rawId);
@@ -18,6 +18,8 @@ const crumbsHost = document.getElementById("crumbs");
 const projectTabsHost = document.getElementById("projectTabs");
 const titleEl = document.getElementById("studioTitle");
 const projectIdLabel = document.getElementById("projectIdLabel");
+const headerChips = document.getElementById("studioHeaderChips");
+const headerStatus = document.getElementById("studioHeaderStatus");
 const savedBadge = document.getElementById("savedBadge");
 const savedText = document.getElementById("savedText");
 
@@ -1806,8 +1808,64 @@ function renderProjectShell() {
   projectTabsHost.append(projectViewTabs(projectId, "studio", { series }));
 }
 
+function renderProjectHeader() {
+  if (!boardState) return;
+  const board = boardState.storyboard;
+  headerChips.replaceChildren(...[
+    el("span", { class: "chip" }, `${boardState.pipeline.pipeline_type} pipeline`),
+    board && board.total_duration_seconds
+      ? el("span", { class: "chip" }, `${board.scenes.length} scenes · ${fmtDuration(board.total_duration_seconds)}`)
+      : null,
+    boardState.style_playbook ? el("span", { class: "chip" }, boardState.style_playbook) : null,
+  ].filter(Boolean));
+
+  const stages = Array.isArray(boardState.stages) ? boardState.stages : [];
+  const awaiting = stages.find((stage) => stage.status === "awaiting_human");
+  const inProgress = stages.find((stage) => stage.status === "in_progress");
+  const stalled = stages.find((stage) => stage.stalled);
+  let status;
+  if (awaiting) {
+    status = el("span", { class: "live" }, el("span", { class: "dot" }), "◈ AWAITING YOU");
+  } else if (stalled) {
+    status = el("span", { class: "live", style: "color:var(--red)" },
+      el("span", { class: "dot", style: "background:var(--red);animation:none" }), "⚠ STALLED?");
+  } else if (boardState.live || inProgress) {
+    status = el("span", { class: "live" }, el("span", { class: "dot" }), "LIVE");
+  } else {
+    status = el("span", { class: "live idle" }, el("span", { class: "dot" }),
+      `IDLE${boardState.last_activity ? ` · ${fmtAgo(boardState.last_activity).toUpperCase()}` : ""}`);
+  }
+  const cost = boardState.cost ? el("div", { class: "cost" }) : null;
+  if (cost) {
+    const spent = boardState.cost.total_spent_usd ?? 0;
+    const budget = spent + (boardState.cost.budget_remaining_usd ?? 0);
+    const hasBudget = boardState.cost.budget_remaining_usd != null;
+    const pct = hasBudget && budget > 0 ? Math.min(100, (spent / budget) * 100) : 0;
+    cost.append(el("div", { class: "nums" }, el("b", {}, fmtMoney(spent)),
+      hasBudget ? el("span", {}, ` / ${fmtMoney(budget)}`) : ""));
+    if (hasBudget) cost.append(el("div", { class: "bar" }, el("i", { style: `width:${pct}%` })));
+    cost.append(el("div", { class: "label" }, "generation spend"));
+  }
+  const theme = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  const nextTheme = theme === "light" ? "dark" : "light";
+  const themeToggle = el("button", {
+    class: "theme-toggle",
+    type: "button",
+    title: `Switch to ${nextTheme} theme`,
+    "aria-label": `Switch to ${nextTheme} theme`,
+    "aria-pressed": theme === "light" ? "true" : "false",
+    onclick: () => {
+      document.documentElement.dataset.theme = nextTheme;
+      localStorage.setItem(THEME_KEY, nextTheme);
+      renderProjectHeader();
+    },
+  }, el("span", { class: "theme-toggle-icon", "aria-hidden": "true" }, theme === "light" ? "☾" : "☀"));
+  headerStatus.replaceChildren(...[themeToggle, status, cost].filter(Boolean));
+}
+
 function render() {
   renderProjectShell();
+  renderProjectHeader();
   renderTabs();
   const nodes = [];
   if (tab === "overview") {

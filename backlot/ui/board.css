@@ -280,7 +280,8 @@ aside .panel:nth-of-type(1) { animation-delay: .32s } aside .panel:nth-of-type(2
 .project-tabs { display: flex; align-items: flex-end; gap: 4px; flex-wrap: wrap; }
 .project-tab {
   display: flex; flex-direction: column; gap: 2px;
-  min-width: 160px; max-width: 280px;
+  min-width: 160px; max-width: 280px; min-height: 78px; box-sizing: border-box;
+  justify-content: center;
   padding: 9px 14px 10px; margin-bottom: -1px;
   border: 1px solid transparent; border-bottom: 2px solid transparent;
   border-radius: 7px 7px 0 0;

@@ -1,10 +1,9 @@
 ﻿/* Backlot Studio — workflow surface layered on the board design system. */
 
-.studio-wrap { max-width: 1560px; }
-
 /* The slate mirrors the board slate; project tabs live in the shared
    .project-shell below it, and Studio's own sections sit in a labelled bar. */
 .studio-slate { gap: 14px; flex-wrap: wrap; }
+.studio-header-chips, .studio-header-status { display: contents; }
 
 .studio-sectionbar {
   display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
@@ -19,6 +18,7 @@
 }
 
 .studio-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+.studio-save-badge { margin-left: auto; }
 
 .studio-tab {
   font-family: var(--mono);
