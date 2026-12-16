@@ -15,3 +15,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # Overridable for staging/screenshots/tests. Everything — checkpoint writes,
 # event attribution, the Backlot board — follows the same root.
 PROJECTS_DIR = Path(os.environ.get("OPENMONTAGE_PROJECTS_DIR") or (REPO_ROOT / "projects"))
+
+# Top-level export bundles live under EXPORTS_DIR, one folder per project.
+EXPORTS_DIR = Path(os.environ.get("OPENMONTAGE_EXPORTS_DIR") or (REPO_ROOT / "exports"))

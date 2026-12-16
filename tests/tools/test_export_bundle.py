@@ -148,6 +148,20 @@ def test_default_export_dir_inside_project_workspace(tmp_path):
     assert Path(result.data["export_path"]) == (tmp_path / "projects" / "demo" / "exports").resolve()
 
 
+def test_default_export_dir_uses_exports_root(tmp_path, monkeypatch):
+    import tools.publishers.export_bundle as export_bundle_mod
+
+    exports_root = tmp_path / "exports"
+    monkeypatch.setattr(export_bundle_mod, "EXPORTS_DIR", exports_root)
+    video = tmp_path / "video.mp4"
+    _make_video(video)
+    result = ExportBundle().execute(
+        {"video_path": str(video), "title": "T", "project_name": "demo"}
+    )
+    assert result.success is True
+    assert Path(result.data["export_path"]).resolve() == (exports_root / "demo").resolve()
+
+
 def test_registry_discovers_export_bundle():
     reg = ToolRegistry()
     reg.discover()

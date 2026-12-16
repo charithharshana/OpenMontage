@@ -179,12 +179,14 @@ function renderNav(current, bySeries, view) {
 // A permanent delete completes on the Studio page, which navigates back here
 // with one project id in sessionStorage. Report it once, then drop the key so
 // a refresh does not repeat a notice for a project that is already gone.
-function showDeletedNotice(projectId) {
+function showDeletedNotice(projectId, exportsDeleted) {
   const host = document.getElementById("grid");
   if (!host || !projectId) return;
   const notice = el("p", { class: "notice", role: "status" },
     el("b", {}, "PROJECT DELETED  "),
-    `${projectId} was permanently deleted from the projects root.`);
+    exportsDeleted
+      ? `${projectId} and its export folder were permanently deleted.`
+      : `${projectId} was permanently deleted from the projects root.`);
   host.before(notice);
   setTimeout(() => notice.remove(), 10000);
 }
@@ -198,8 +200,10 @@ async function render() {
 
   const deleted = sessionStorage.getItem("backlot.deletedProject");
   if (deleted) {
+    const exportsDeleted = sessionStorage.getItem("backlot.deletedProjectExports") === "1";
     sessionStorage.removeItem("backlot.deletedProject");
-    showDeletedNotice(deleted);
+    sessionStorage.removeItem("backlot.deletedProjectExports");
+    showDeletedNotice(deleted, exportsDeleted);
   }
 
   document.getElementById("title").textContent = current ? current.toUpperCase() : (view === "series" ? "Series" : "Library");

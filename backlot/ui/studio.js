@@ -850,7 +850,8 @@ function projectDangerCard() {
     el("h3", { id: "studioDangerTitle" }, "Danger zone"),
     el("p", { class: "studio-muted" },
       "Deleting this project permanently removes its folder from the projects root, including renders, " +
-      "generated assets, documents, gate history, and recorded narration takes. This cannot be undone."),
+      "generated assets, documents, gate history, and recorded narration takes. You can also remove its " +
+      "export folder in the confirmation dialog. This cannot be undone."),
     el("div", { class: "studio-row" },
       el("button", {
         type: "button",
@@ -874,7 +875,7 @@ function closeDeleteDialog() {
   deleteTrigger = null;
 }
 
-async function deleteProjectForever(statusEl, button, typed, acknowledged) {
+async function deleteProjectForever(statusEl, button, typed, acknowledged, deleteExports) {
   if (busy || deleteInFlight) return;
   if (typed !== projectId) {
     statusEl.textContent = `Type the project id exactly: ${projectId}`;
@@ -887,15 +888,19 @@ async function deleteProjectForever(statusEl, button, typed, acknowledged) {
   busy = true;
   deleteInFlight = true;
   button.disabled = true;
-  statusEl.textContent = "Deleting project permanently…";
+  statusEl.textContent = deleteExports
+    ? "Deleting project and export folder…"
+    : "Deleting project permanently…";
   try {
-    await sendJSON(`/api/studio/${pid}`, "DELETE", {
+    const result = await sendJSON(`/api/studio/${pid}`, "DELETE", {
       confirm_project_id: projectId,
       acknowledge_permanent_delete: true,
+      delete_exports: deleteExports,
     });
     deleteSucceeded = true;
     try {
       sessionStorage.setItem("backlot.deletedProject", projectId);
+      sessionStorage.setItem("backlot.deletedProjectExports", result && result.deleted_exports ? "1" : "0");
     } catch { /* notice is optional */ }
     location.assign("/");
   } catch (err) {
@@ -925,12 +930,17 @@ function openDeleteDialog() {
     type: "checkbox",
     id: "deleteAcknowledge",
   });
+  const deleteExportsBox = el("input", {
+    type: "checkbox",
+    id: "deleteExports",
+  });
   const status = el("p", { class: "studio-error", role: "alert", "aria-live": "assertive" });
   const confirmBtn = el("button", {
     type: "button",
     class: "studio-btn danger",
     disabled: true,
-    onclick: () => deleteProjectForever(status, confirmBtn, typedInput.value.trim(), acknowledgeBox.checked),
+    onclick: () => deleteProjectForever(
+      status, confirmBtn, typedInput.value.trim(), acknowledgeBox.checked, deleteExportsBox.checked),
   }, "Delete permanently");
   const syncConfirm = () => {
     confirmBtn.disabled = typedInput.value.trim() !== projectId || !acknowledgeBox.checked;
@@ -956,16 +966,20 @@ function openDeleteDialog() {
     el("p", { id: "deleteDialogEffects", class: "studio-muted" },
       "This removes the entire project folder from the projects root. " +
       "Renders, generated assets, documents, gate decisions and history, and recorded narration takes " +
-      "are destroyed. Files outside this project, the Backlot cache, and the exports folder are not touched. " +
+      "are destroyed. Files outside this project and the Backlot cache are not touched unless you " +
+      `check the box below to also delete the project's export folder (exports/${projectId} by default). ` +
       "This action cannot be undone or recovered from Backlot."),
     el("label", { class: "studio-field", for: "deleteConfirmInput" },
       el("span", {}, `Type the project id “${projectId}” to confirm`),
       typedInput),
     el("p", { class: "studio-muted", id: "deleteConfirmHelp" },
-      "The Delete button stays available only after the id matches exactly and the box below is checked."),
+      "The Delete button stays available only after the id matches exactly and the acknowledgement box is checked."),
     el("label", { class: "studio-delete-ack", for: "deleteAcknowledge" },
       acknowledgeBox,
       el("span", {}, "I understand this permanently deletes the project and cannot be undone.")),
+    el("label", { class: "studio-delete-ack", for: "deleteExports" },
+      deleteExportsBox,
+      el("span", {}, `Also delete the export folder (exports/${projectId})`)),
     status,
     el("div", { class: "studio-row" }, cancelBtn, confirmBtn));
   modalHost.replaceChildren(

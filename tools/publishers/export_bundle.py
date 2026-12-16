@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from lib.paths import EXPORTS_DIR
 from tools.base_tool import (
     BaseTool,
     Determinism,
@@ -296,7 +297,7 @@ class ExportBundle(BaseTool):
         resolved = video_path.resolve()
         if resolved.parent.name == "renders":
             return resolved.parent.parent / "exports"
-        return Path("exports") / project_name
+        return EXPORTS_DIR / project_name
 
     @staticmethod
     def _infer_project_name(video_path: Path) -> str:

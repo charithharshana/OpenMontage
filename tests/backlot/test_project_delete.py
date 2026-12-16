@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 from backlot import local_guard
 from backlot import server as server_mod
 from backlot import state as state_mod
+from backlot import studio_api
 
 
 def _token_headers(**extra) -> dict:
@@ -27,7 +28,14 @@ def _token_headers(**extra) -> dict:
 
 
 @pytest.fixture
-def projects_root(tmp_path, monkeypatch):
+def exports_root(tmp_path, monkeypatch):
+    root = tmp_path / "exports"
+    monkeypatch.setattr(studio_api, "EXPORTS_DIR", root)
+    return root
+
+
+@pytest.fixture
+def projects_root(tmp_path, monkeypatch, exports_root):
     root = tmp_path / "projects"
     root.mkdir()
     monkeypatch.setattr(state_mod, "PROJECTS_DIR", root)
@@ -71,11 +79,27 @@ def _make_project(root: Path, project_id: str) -> Path:
     return project
 
 
-def _delete_body(confirm_id: str, acknowledge: bool = True) -> dict:
-    return {
+def _make_export(exports_root: Path, project_id: str) -> Path:
+    export = exports_root / project_id
+    (export / "video").mkdir(parents=True)
+    (export / "metadata").mkdir(parents=True)
+    (export / "video" / "output.mp4").write_bytes(b"export-video")
+    (export / "metadata" / "metadata.json").write_text("{}", encoding="utf-8")
+    return export
+
+
+def _delete_body(
+    confirm_id: str,
+    acknowledge: bool = True,
+    delete_exports: object = None,
+) -> dict:
+    body = {
         "confirm_project_id": confirm_id,
         "acknowledge_permanent_delete": acknowledge,
     }
+    if delete_exports is not None:
+        body["delete_exports"] = delete_exports
+    return body
 
 
 def _link_directory(link: Path, target: Path) -> bool:
@@ -124,12 +148,129 @@ class TestProjectDelete:
         )
 
         assert response.status_code == 200
-        assert response.json() == {"deleted": "film"}
+        assert response.json() == {"deleted": "film", "deleted_exports": False}
         assert not doomed.exists()
         assert sibling.is_dir()
         assert (sibling / "renders" / "final.mp4").is_file()
         assert projects_root.is_dir()
         assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+    def test_delete_exports_true_removes_project_and_export_folder(
+        self, client, projects_root, exports_root
+    ):
+        doomed = _make_project(projects_root, "film")
+        export = _make_export(exports_root, "film")
+        sibling_export = _make_export(exports_root, "sibling")
+
+        response = client.request(
+            "DELETE",
+            "/api/studio/film",
+            json=_delete_body("film", delete_exports=True),
+            headers=_token_headers(),
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {"deleted": "film", "deleted_exports": True}
+        assert not doomed.exists()
+        assert not export.exists()
+        assert (sibling_export / "video" / "output.mp4").is_file()
+
+    @pytest.mark.parametrize("delete_exports", [None, False])
+    def test_delete_without_export_option_leaves_export_folder(
+        self, client, projects_root, exports_root, delete_exports
+    ):
+        doomed = _make_project(projects_root, "film")
+        export = _make_export(exports_root, "film")
+
+        response = client.request(
+            "DELETE",
+            "/api/studio/film",
+            json=_delete_body("film", delete_exports=delete_exports),
+            headers=_token_headers(),
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {"deleted": "film", "deleted_exports": False}
+        assert not doomed.exists()
+        assert (export / "video" / "output.mp4").is_file()
+
+    @pytest.mark.parametrize("create_exports_root", [False, True])
+    def test_delete_exports_missing_folder_is_ok(
+        self, client, projects_root, exports_root, create_exports_root
+    ):
+        doomed = _make_project(projects_root, "film")
+        if create_exports_root:
+            exports_root.mkdir()
+
+        response = client.request(
+            "DELETE",
+            "/api/studio/film",
+            json=_delete_body("film", delete_exports=True),
+            headers=_token_headers(),
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {"deleted": "film", "deleted_exports": False}
+        assert not doomed.exists()
+
+    def test_delete_exports_non_boolean_is_422(self, client, projects_root):
+        project = _make_project(projects_root, "film")
+        response = client.request(
+            "DELETE",
+            "/api/studio/film",
+            json=_delete_body("film", delete_exports="yes"),
+            headers=_token_headers(),
+        )
+        assert response.status_code == 422
+        assert project.is_dir()
+
+    def test_symlinked_export_folder_is_refused(self, client, projects_root, exports_root):
+        project = _make_project(projects_root, "film")
+        exports_root.mkdir()
+        outside = projects_root.parent / "outside-export"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep", encoding="utf-8")
+        link = exports_root / "film"
+        if not _link_directory(link, outside):
+            pytest.skip("symlinks/junctions unavailable on this host")
+        try:
+            response = client.request(
+                "DELETE",
+                "/api/studio/film",
+                json=_delete_body("film", delete_exports=True),
+                headers=_token_headers(),
+            )
+            assert response.status_code == 409
+            assert project.is_dir()
+            assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+            assert link.exists()
+        finally:
+            _unlink_directory_link(link)
+
+    def test_nested_link_inside_export_folder_is_refused(
+        self, client, projects_root, exports_root
+    ):
+        project = _make_project(projects_root, "film")
+        export = _make_export(exports_root, "film")
+        outside = projects_root.parent / "outside-export-target"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep", encoding="utf-8")
+        nested_link = export / "linked-out"
+        if not _link_directory(nested_link, outside):
+            pytest.skip("symlinks/junctions unavailable on this host")
+        try:
+            response = client.request(
+                "DELETE",
+                "/api/studio/film",
+                json=_delete_body("film", delete_exports=True),
+                headers=_token_headers(),
+            )
+            assert response.status_code == 409
+            assert project.is_dir()
+            assert (export / "video" / "output.mp4").is_file()
+            assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+        finally:
+            _unlink_directory_link(nested_link)
 
     def test_second_delete_is_404(self, client, projects_root):
         _make_project(projects_root, "film")

@@ -28,6 +28,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from backlot import local_guard, studio
+from lib.paths import EXPORTS_DIR
 
 router = APIRouter(prefix="/api/studio", tags=["studio"])
 library_router = APIRouter(prefix="/api/studio-library", tags=["studio-library"])
@@ -143,13 +144,63 @@ def _validate_no_nested_links(project_dir: Path) -> None:
             raise HTTPException(status_code=409, detail="project could not be inspected") from exc
 
 
-def _delete_project_sync(project_id: str) -> dict:
+def _resolve_export_dir(project_id: str, project_resolved: Path) -> Optional[Path]:
+    """Return the matching export folder to remove, or None when absent.
+
+    A missing exports root or export folder is not an error. Unsafe shapes
+    (links, files, wrong parent) raise 409 before anything is deleted.
+    """
+    try:
+        exports_root = Path(EXPORTS_DIR)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="exports root is not usable") from exc
+    root_is_link = _is_reparse_point(exports_root)
+    if not exports_root.exists() and not root_is_link:
+        return None
+    if root_is_link:
+        raise HTTPException(status_code=409, detail="exports root is a link or reparse point")
+    try:
+        exports_root_resolved = exports_root.resolve(strict=True)
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail="exports root is not usable") from exc
+    if not exports_root.is_dir():
+        raise HTTPException(status_code=409, detail="exports root is not a directory")
+    if _MODULE_ROOT.is_relative_to(exports_root_resolved):
+        raise HTTPException(status_code=409, detail="exports root covers protected source")
+
+    export_dir = exports_root / project_id
+    export_is_link = _is_reparse_point(export_dir)
+    if not export_dir.exists() and not export_is_link:
+        return None
+    if export_is_link:
+        raise HTTPException(status_code=409, detail="export folder is a link or reparse point")
+    if not export_dir.is_dir():
+        raise HTTPException(status_code=409, detail="export folder is not a directory")
+    try:
+        candidate = export_dir.resolve(strict=True)
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail="export folder is not usable") from exc
+    if os.path.normcase(str(candidate.parent)) != os.path.normcase(str(exports_root_resolved)):
+        raise HTTPException(status_code=409, detail="export folder is not a direct child of the exports root")
+    if os.path.normcase(str(candidate)) != os.path.normcase(str(exports_root_resolved / project_id)):
+        raise HTTPException(status_code=409, detail="export folder path does not match its id")
+    if _protected_by_module_layout(candidate):
+        raise HTTPException(status_code=409, detail="refusing to delete a protected directory")
+    if os.path.normcase(str(candidate)) == os.path.normcase(str(project_resolved)):
+        return None
+    _validate_no_nested_links(export_dir)
+    return export_dir
+
+
+def _delete_project_sync(project_id: str, delete_exports: bool = False) -> dict:
     """Validate and permanently remove exactly one project directory.
 
     Refuses anything that is not a direct, real directory child of the resolved
     PROJECTS_DIR. The caller must have verified the request token and the exact
     confirmation payload; this function still re-checks the disk before
-    ``shutil.rmtree`` so a retargeted link cannot be followed.
+    ``shutil.rmtree`` so a retargeted link cannot be followed. When
+    ``delete_exports`` is true, the matching direct child of EXPORTS_DIR is
+    removed too when it exists.
     """
     from backlot import server as server_mod
 
@@ -201,22 +252,37 @@ def _delete_project_sync(project_id: str) -> dict:
             raise HTTPException(status_code=409, detail="project path does not match its id")
         _validate_no_nested_links(project_dir)
 
+        export_dir = _resolve_export_dir(project_id, candidate) if delete_exports else None
+        export_deleted = False
+        if export_dir is not None:
+            try:
+                shutil.rmtree(export_dir)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail="export folder could not be deleted; files may be in use",
+                ) from exc
+            else:
+                export_deleted = True
+
         try:
             shutil.rmtree(project_dir)
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail=f"unknown project: {project_id}") from None
         except OSError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail="project could not be deleted; files may be in use",
-            ) from exc
+            detail = "project could not be deleted; files may be in use"
+            if export_deleted:
+                detail += " (export folder was already deleted)"
+            raise HTTPException(status_code=409, detail=detail) from exc
 
     server_mod._invalidate_summary(project_id)
     try:
         server_mod.hub.publish(project_id)
     except Exception:
         pass
-    return {"deleted": project_id}
+    return {"deleted": project_id, "deleted_exports": export_deleted}
 
 
 def _project_dir(project_id: str) -> Path:
@@ -893,4 +959,10 @@ async def project_delete(project_id: str, request: Request) -> dict:
             status_code=422,
             detail="acknowledge_permanent_delete must be true",
         )
-    return await _run(_delete_project_sync, project_id)
+    delete_exports = payload.get("delete_exports", False)
+    if not isinstance(delete_exports, bool):
+        raise HTTPException(
+            status_code=422,
+            detail="delete_exports must be a boolean",
+        )
+    return await _run(_delete_project_sync, project_id, delete_exports)
