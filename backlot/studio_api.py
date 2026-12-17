@@ -951,6 +951,29 @@ async def narration_take_transcribe(project_id: str, line_id: str, take_id: str,
                                   payload.get("language") if isinstance(payload, dict) else None)
 
 
+@router.post("/{project_id}/narration/{line_id}/takes/{take_id}/review")
+async def narration_take_review(project_id: str, line_id: str, take_id: str, request: Request) -> dict:
+    """Explicitly mark a take's transcript evidence as reviewed by a human.
+
+    Automatic ASR attaches word timings with reviewed=False; narration gate
+    readiness requires this explicit review route.
+    """
+    _guard(request)
+    payload = await _json_body(request, 4096)
+    project_dir = _project_dir(project_id)
+    reviewed = payload.get("reviewed") if isinstance(payload, dict) else None
+    if not isinstance(reviewed, bool):
+        raise HTTPException(status_code=422, detail="reviewed must be a boolean")
+    actor = payload.get("actor") if isinstance(payload, dict) else ""
+    try:
+        return await _run(
+            studio.review_take_transcript, project_dir, line_id, take_id,
+            reviewed=reviewed, actor=actor if isinstance(actor, str) else "",
+        )
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+
+
 @router.delete("/{project_id}/narration/{line_id}/takes/{take_id}")
 async def narration_take_delete(project_id: str, line_id: str, take_id: str, request: Request) -> dict:
     _guard(request)

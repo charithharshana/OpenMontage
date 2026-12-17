@@ -23,6 +23,11 @@
           "start_seconds": { "type": "number", "minimum": 0 },
           "end_seconds": { "type": "number", "minimum": 0 },
           "script_section_id": { "type": "string" },
+          "narration_line_ids": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Stable narration line IDs this scene owns in stage order. Scene planning references these IDs; it does not silently rename lines or change their timing. A visual-only remapping invalidates the scene plan and downstream work."
+          },
           "framing": { "type": "string" },
           "movement": { "type": "string" },
           "transition_in": { "type": "string" },

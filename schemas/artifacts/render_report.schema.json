@@ -21,7 +21,26 @@
           "fps": { "type": "number" },
           "duration_seconds": { "type": "number", "minimum": 0 },
           "file_size_bytes": { "type": "integer" },
-          "platform_target": { "type": "string" }
+          "platform_target": { "type": "string" },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "SHA-256 digest of the rendered output file at compose time"
+          },
+          "probe_evidence": {
+            "type": "object",
+            "description": "Media probe evidence captured at render time",
+            "properties": {
+              "valid_container": { "type": "boolean" },
+              "duration_seconds": { "type": "number" },
+              "resolution": { "type": "string" },
+              "fps": { "type": "number" },
+              "has_audio": { "type": "boolean" },
+              "video_codec": { "type": "string" },
+              "audio_codec": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
         },
         "additionalProperties": false
       },

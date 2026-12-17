@@ -815,10 +815,12 @@ def apply_document_artifact(project_dir: Path, doc_id: str, payload: dict) -> di
             previous = ((checkpoint or {}).get("artifacts") or {}).get("proposal_packet") or saved_candidate or {}
             previous_plan = previous.get("production_plan") if isinstance(previous, dict) else {}
             current_plan = artifact.get("production_plan") if isinstance(artifact.get("production_plan"), dict) else {}
-            if previous_plan.get("render_runtime") != current_plan.get("render_runtime"):
-                current_plan = dict(current_plan)
-                current_plan.pop("render_runtime", None)
-                artifact = dict(artifact, production_plan=current_plan)
+            previous_runtime = previous_plan.get("render_runtime")
+            submitted_runtime = current_plan.get("render_runtime")
+            if previous_runtime and submitted_runtime and previous_runtime != submitted_runtime:
+                raise StudioError(409, "render_runtime is locked at proposal approval; changing it requires a new proposal revision and explicit re-approval")
+            if not previous_runtime and not submitted_runtime:
+                raise StudioError(422, "render_runtime is required in production_plan before the proposal can be approved")
             approval = artifact.get("approval") if isinstance(artifact.get("approval"), dict) else {}
             approval = dict(approval)
             approval["status"] = "pending"
@@ -2143,6 +2145,9 @@ def prepare_narration_from_script(project_dir: Path) -> dict:
         checkpoint = _load_json(project_dir / "checkpoint_script.json")
         if not isinstance(checkpoint, dict) or checkpoint.get("status") != "completed" or checkpoint.get("human_approved") is not True:
             raise StudioError(409, "the script must pass its approval gate before narration preparation")
+        if checkpoint.get("pipeline_type") == "openmontage-studio":
+            if not approval_is_current(project_dir, "script", checkpoint):
+                raise StudioError(409, "the source Script must have a current Studio approval receipt before narration preparation")
         artifacts = checkpoint.get("artifacts") or {}
         script = artifacts.get("script") if isinstance(artifacts, dict) else None
         if not isinstance(script, dict):
@@ -2248,6 +2253,7 @@ def select_narration_branch(project_dir: Path, branch: str, *, actor: str = "") 
                 human_approved=False,
                 metadata={
                     "optional_branch": "not_selected",
+                    "optional_branch_selection_via": "backlot-studio",
                     "selection_actor": actor,
                     "selected_at": _now_iso(),
                     "selection_reason": "source-only film; narration, translation, AI33, and ASR explicitly not selected",
@@ -2408,9 +2414,75 @@ def save_narration_translations(project_dir: Path, payload: dict) -> dict:
                 )
             except (CheckpointValidationError, OSError, ValueError) as exc:
                 raise StudioError(409, f"translation saved but its review checkpoint could not be synchronized: {exc}") from exc
+            # Invalidate downstream checkpoints: a translation revision changes
+            # the narration content that scene planning, assets, and compose
+            # depend on.
+            _invalidate_downstream_checkpoints(
+                Path(project_dir), NARRATION_STAGE, "openmontage-studio",
+                {
+                    "stage": NARRATION_STAGE,
+                    "reason": "reviewed translation saved",
+                    "artifact_digest": _sha256(encoded),
+                    "recorded_at": _now_iso(),
+                },
+            )
+            # Re-derive or invalidate the readable narration projection so it
+            # cannot remain silently stale against the updated canonical file.
+            _refresh_narration_projection(Path(project_dir), artifact)
         result = get_narration(project_dir)
     result["saved_line_ids"] = sorted(changes)
     return result
+
+
+def _refresh_narration_projection(project_dir: Path, artifact: dict) -> None:
+    """Re-derive the readable narration projection after a translation save.
+
+    If a bound narration document exists, save a new system-derived version so
+    the projection reflects the current canonical artifact. The save marks the
+    projection as draft (not synchronized) because the human has not reviewed
+    the new revision yet.
+    """
+    project_dir = Path(project_dir)
+    docs_root = _documents_root(project_dir)
+    if not docs_root.is_dir():
+        return
+    tokens = _stage_document_tokens(NARRATION_STAGE)
+    for entry_dir in sorted(docs_root.iterdir()):
+        if not entry_dir.is_dir() or entry_dir.name.startswith((".", "_")):
+            continue
+        manifest = _load_json(entry_dir / "manifest.json")
+        if not isinstance(manifest, dict):
+            continue
+        doc_id = entry_dir.name
+        if _normalized_token(doc_id) not in tokens and _normalized_token(manifest.get("kind")) not in tokens:
+            continue
+        projection = _artifact_markdown("narration_lines", artifact)
+        if not projection:
+            continue
+        versions = [v for v in (manifest.get("versions") or []) if isinstance(v, dict)]
+        latest_version = max([int(v.get("version") or 0) for v in versions] or [0])
+        latest = next((v for v in versions if v.get("version") == latest_version), None)
+        try:
+            save_document(project_dir, doc_id, {
+                "content": projection,
+                "title": manifest.get("title"),
+                "kind": manifest.get("kind"),
+                "note": "projection re-derived after reviewed translation save; review required",
+                "artifact": artifact,
+                "expected_version": latest_version,
+                "expected_sha256": (latest or {}).get("sha256"),
+            }, _system_rederivation=True)
+        except StudioError:
+            # If the document changed concurrently, append an invalidation
+            # marker instead so the UI surfaces the stale projection.
+            _append_projection_invalidation(project_dir, {
+                "kind": "projection_draft_saved",
+                "project_id": project_dir.name,
+                "stage": NARRATION_STAGE,
+                "doc_id": doc_id,
+                "reason": "translation save could not re-derive projection; reload required",
+                "recorded_at": _now_iso(),
+            })
 
 
 # ---------------------------------------------------------------------------
@@ -2474,18 +2546,167 @@ def _validate_narration_readiness(project_dir: Path, checkpoint: dict) -> None:
             missing.append(f"{line_id}: reviewed {generation_language} text")
             continue
         if generation_language == "translation":
-            line_language = str(raw.get("language") or artifact.get("target_language") or selected.get("language") or "").lower()
-            if line_language and line_language not in {"si", "sinhala", "sinhala (si)"}:
-                missing.append(f"{line_id}: reviewed target narration language")
+            line_language = str(raw.get("language") or artifact.get("target_language") or selected.get("language") or "").strip()
+            artifact_target = str(artifact.get("target_language") or "").strip()
+            if not line_language or (artifact_target and line_language.lower() != artifact_target.lower()):
+                missing.append(f"{line_id}: reviewed target narration language must match the selected target_language")
                 continue
         if not has_words:
             missing.append(f"{line_id}: word-timed transcript")
+        elif not isinstance(transcript, dict) or transcript.get("reviewed") is not True:
+            missing.append(f"{line_id}: reviewed transcript evidence")
         elif selected.get("provenance", {}).get("provider") != "ai33":
             missing.append(f"{line_id}: AI33 provenance")
         elif selected.get("provenance", {}).get("narration_digest") != digest:
             missing.append(f"{line_id}: take matches the current narration revision")
     if missing:
         raise StudioError(409, "narration is not ready: " + "; ".join(missing[:8]))
+
+
+def review_take_transcript(project_dir: Path, line_id: str, take_id: str, *, reviewed: bool = True, actor: str = "") -> dict:
+    """Explicitly mark a take's transcript evidence as reviewed.
+
+    Automatic ASR transcription attaches word timings but leaves
+    ``reviewed=False``. Narration readiness requires this explicit human
+    review route before the gate can approve.
+    """
+    line_id = _require_line_id(line_id)
+    take_id = _require_id(take_id, "take id")
+    with _LOCK:
+        index = _load_line_index(Path(project_dir), line_id)
+        take = next((item for item in index["takes"] if item.get("take_id") == take_id), None)
+        if take is None:
+            raise StudioError(404, f"unknown take: {take_id}")
+        transcript = take.get("transcript")
+        if not isinstance(transcript, dict):
+            raise StudioError(409, "take has no transcript to review; transcribe it first")
+        has_words = any(
+            isinstance(segment, dict) and isinstance(segment.get("words"), list) and segment["words"]
+            for segment in transcript.get("segments", [])
+        )
+        if reviewed and not has_words:
+            raise StudioError(409, "transcript has no word timings to review")
+        transcript["reviewed"] = bool(reviewed)
+        transcript["reviewed_at"] = _now_iso()
+        transcript["reviewed_by"] = _clean_text(actor, "actor", 120) or "local-user"
+        index["updated_at"] = _now_iso()
+        _atomic_write_json(_line_index_path(project_dir, line_id), index)
+    return list_line_takes(Path(project_dir), line_id)
+
+
+def validate_narration_asset_handoff(project_dir: Path, handoff: dict) -> dict:
+    """Validate a narration asset handoff against current Studio state.
+
+    Production must reject missing or stale handoff evidence: the take must
+    exist, match its recorded digest, belong to the current narration
+    revision, carry reviewed transcript evidence, and reference a real
+    consent decision.
+    """
+    project_dir = Path(project_dir)
+    if not isinstance(handoff, dict):
+        raise StudioError(422, "narration_handoff must be an object")
+    line_id = _require_line_id(handoff.get("line_id"))
+    take_id = _require_id(handoff.get("take_id"), "take id")
+    voice_id = _clean_text(handoff.get("voice_id"), "voice_id", 120, required=True)
+    consent_id = _clean_text(handoff.get("consent_decision_id"), "consent_decision_id", 200, required=True)
+    source_path = _clean_text(handoff.get("source_path"), "source_path", 500, required=True)
+    expected_sha = _clean_text(handoff.get("sha256"), "sha256", 64, required=True)
+    if not _DIGEST_RE.match(expected_sha):
+        raise StudioError(422, "narration_handoff.sha256 must be a file digest")
+
+    index = _load_line_index(project_dir, line_id)
+    take = next((t for t in index.get("takes", []) if t.get("take_id") == take_id), None)
+    if not isinstance(take, dict):
+        raise StudioError(409, f"handoff references unknown take {take_id} for line {line_id}")
+    if take.get("kind") != "synthetic":
+        raise StudioError(409, f"handoff take {take_id} is not an AI33 synthetic take")
+    provenance = take.get("provenance") if isinstance(take.get("provenance"), dict) else {}
+    if provenance.get("provider") != "ai33":
+        raise StudioError(409, f"handoff take {take_id} lacks AI33 provenance")
+    if provenance.get("voice_id") != voice_id:
+        raise StudioError(409, f"handoff voice_id does not match take {take_id} provenance")
+    if take.get("sha256") != expected_sha:
+        raise StudioError(409, f"handoff sha256 does not match take {take_id} on disk")
+
+    # Verify the file still exists and matches its digest.
+    take_file = _takes_root(project_dir) / line_storage_id(line_id) / str(take.get("file") or "")
+    if not take_file.is_file():
+        raise StudioError(409, f"handoff take file is missing: {take_file.name}")
+    if _file_sha256(take_file) != expected_sha:
+        raise StudioError(409, f"handoff take file changed on disk: {take_file.name}")
+
+    # Verify the take belongs to the current narration revision.
+    narration_state = _narration_artifact_state(project_dir)
+    current_digest = narration_state.get("digest") or ""
+    if provenance.get("narration_digest") != current_digest:
+        raise StudioError(409, f"handoff take {take_id} was generated from a stale narration revision")
+
+    # Verify transcript evidence was explicitly reviewed.
+    transcript = take.get("transcript")
+    if not isinstance(transcript, dict) or transcript.get("reviewed") is not True:
+        raise StudioError(409, f"handoff take {take_id} transcript evidence is not reviewed")
+
+    # Verify the consent decision exists.
+    consent_path = studio_root(project_dir) / "narration_voice_consents.jsonl"
+    consent_found = False
+    try:
+        with open(consent_path, encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                try:
+                    entry = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict) and entry.get("decision_id") == consent_id:
+                    consent_found = True
+                    if entry.get("narration_digest") != current_digest:
+                        raise StudioError(409, f"handoff consent {consent_id} was recorded for a stale narration revision")
+                    if line_id not in (entry.get("line_ids") or []):
+                        raise StudioError(409, f"handoff consent {consent_id} does not cover line {line_id}")
+                    break
+    except OSError:
+        pass
+    if not consent_found:
+        raise StudioError(409, f"handoff consent decision {consent_id} not found")
+
+    return {
+        "valid": True,
+        "line_id": line_id,
+        "take_id": take_id,
+        "voice_id": voice_id,
+        "consent_decision_id": consent_id,
+        "sha256": expected_sha,
+        "narration_digest": current_digest,
+    }
+
+
+def verify_reviewed_export_digest(project_dir: Path, export_path: str, expected_sha256: str) -> dict:
+    """Verify a file matches the reviewed digest before local export.
+
+    Rejects changed or replaced reviewed files. Returns probe evidence on
+    success.
+    """
+    project_dir = Path(project_dir)
+    if not _DIGEST_RE.match(expected_sha256 or ""):
+        raise StudioError(422, "expected_sha256 must be a file digest")
+    candidate = Path(export_path)
+    if not candidate.is_absolute():
+        candidate = project_dir / export_path
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(project_dir.resolve())
+    except (ValueError, OSError):
+        raise StudioError(403, "export path escapes the project directory")
+    if not resolved.is_file():
+        raise StudioError(409, "reviewed export file is missing")
+    actual = _file_sha256(resolved)
+    if actual != expected_sha256:
+        raise StudioError(409, "reviewed file changed since approval; re-review before export")
+    return {
+        "path": str(resolved.relative_to(project_dir.resolve())),
+        "sha256": actual,
+        "bytes": resolved.stat().st_size,
+        "verified_at": _now_iso(),
+    }
 
 
 def _normalized_token(value: Any) -> str:
@@ -2813,8 +3034,26 @@ def record_gate_decision(
                 raise StudioError(409, "a versioned Studio document must be loaded and reviewed before approval")
             manifest = _read_doc_manifest(project_dir, str(bound_document["doc_id"]))
             latest = next((item for item in (manifest or {}).get("versions", []) if item.get("version") == bound_document.get("latest_version")), None)
-            if not latest or latest.get("projection_status") != "synchronized":
-                raise StudioError(409, "the reviewed document projection must be synchronized with canonical JSON before approval")
+            if not latest:
+                raise StudioError(409, "the reviewed document version is unavailable; reload before approval")
+            # Re-derive the projection from the current canonical artifact and
+            # compare against the reviewed document bytes. Never trust the
+            # cached projection_status — it may be stale after a translation
+            # save or canonical apply that did not re-derive the projection.
+            doc_stage = _document_stage(str(bound_document["doc_id"]), manifest or {})
+            artifact_name = next(iter(STAGE_ARTIFACTS.get(doc_stage or stage, [])), None)
+            canonical_now = _canonical_document_artifact(project_dir, str(bound_document["doc_id"]), manifest or {})
+            if canonical_now and artifact_name:
+                derived = _artifact_markdown(artifact_name, canonical_now["artifact"])
+                version_file = _doc_dir(project_dir, str(bound_document["doc_id"])) / str(latest.get("file") or "")
+                try:
+                    reviewed_source = version_file.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    raise StudioError(409, "the reviewed document file is unreadable; reload before approval")
+                if derived and reviewed_source.strip() != derived.strip():
+                    raise StudioError(409, "the readable projection no longer matches the current canonical artifact; re-derive and review again before approval")
+                if latest.get("projection_status") != "synchronized":
+                    raise StudioError(409, "the reviewed document projection must be synchronized with canonical JSON before approval")
             for name, value in (checkpoint.get("artifacts") or {}).items():
                 if not isinstance(value, dict):
                     continue
@@ -3117,7 +3356,28 @@ def _artifact_markdown(name: str, artifact: dict) -> str:
     title = artifact.get("title")
     if isinstance(title, str) and title.strip():
         lines.extend([f"# {title.strip()}", ""])
-    if name == "script":
+    if name == "research_brief":
+        summary = artifact.get("research_summary")
+        if isinstance(summary, str) and summary.strip():
+            lines.extend([summary.strip(), ""])
+        sources = artifact.get("sources")
+        if isinstance(sources, list) and sources:
+            lines.extend(["## Sources", ""])
+            for src in sources[:20]:
+                if isinstance(src, dict):
+                    label = src.get("title") or src.get("url") or src.get("name") or "Source"
+                    lines.extend([f"- {label}", ""])
+                elif isinstance(src, str):
+                    lines.extend([f"- {src}", ""])
+        angles = artifact.get("angles_discovered")
+        if isinstance(angles, list) and angles:
+            lines.extend(["## Angles discovered", ""])
+            for angle in angles[:20]:
+                if isinstance(angle, str):
+                    lines.extend([f"- {angle}", ""])
+                elif isinstance(angle, dict):
+                    lines.extend([f"- {angle.get('title') or angle.get('angle') or json.dumps(angle)}", ""])
+    elif name == "script":
         total = artifact.get("total_duration_seconds")
         if isinstance(total, (int, float)) and not isinstance(total, bool):
             lines.extend([f"**Duration:** {total} seconds", ""])
@@ -3149,6 +3409,106 @@ def _artifact_markdown(name: str, artifact: dict) -> str:
             translated_text = line.get("translated_text")
             if isinstance(translated_text, str) and translated_text.strip():
                 lines.extend([f"**Reviewed translation:** {translated_text.strip()}", ""])
+    elif name == "scene_plan":
+        scenes = artifact.get("scenes")
+        if isinstance(scenes, list):
+            lines.extend([f"**Scenes:** {len(scenes)}", ""])
+            for scene in scenes:
+                if not isinstance(scene, dict):
+                    continue
+                scene_id = scene.get("id") or "scene"
+                scene_type = scene.get("type") or ""
+                lines.extend([f"## {scene_id} ({scene_type})", ""])
+                desc = scene.get("description")
+                if isinstance(desc, str) and desc.strip():
+                    lines.extend([desc.strip(), ""])
+                start = scene.get("start_seconds")
+                end = scene.get("end_seconds")
+                if isinstance(start, (int, float)) and isinstance(end, (int, float)):
+                    lines.extend([f"**Timing:** {start}s – {end}s", ""])
+                line_ids = scene.get("narration_line_ids")
+                if isinstance(line_ids, list) and line_ids:
+                    lines.extend([f"**Narration lines:** {', '.join(f'`{lid}`' for lid in line_ids)}", ""])
+    elif name == "asset_manifest":
+        assets = artifact.get("assets")
+        if isinstance(assets, list):
+            lines.extend([f"**Assets:** {len(assets)}", ""])
+            for asset in assets[:50]:
+                if not isinstance(asset, dict):
+                    continue
+                asset_id = asset.get("id") or "asset"
+                asset_type = asset.get("type") or ""
+                scene_id = asset.get("scene_id") or ""
+                lines.extend([f"- `{asset_id}` ({asset_type})" + (f" → scene `{scene_id}`" if scene_id else ""), ""])
+        total_cost = artifact.get("total_cost_usd")
+        if isinstance(total_cost, (int, float)):
+            lines.extend([f"**Total cost:** ${total_cost:.2f}", ""])
+    elif name == "edit_decisions":
+        cuts = artifact.get("cuts")
+        if isinstance(cuts, list):
+            lines.extend([f"**Cuts:** {len(cuts)}", ""])
+            for cut in cuts[:50]:
+                if isinstance(cut, dict):
+                    desc = cut.get("description") or cut.get("id") or "cut"
+                    lines.extend([f"- {desc}", ""])
+        runtime = artifact.get("render_runtime")
+        if isinstance(runtime, str) and runtime:
+            lines.extend([f"**Render runtime:** {runtime}", ""])
+    elif name == "render_report":
+        outputs = artifact.get("outputs")
+        if isinstance(outputs, list):
+            for output in outputs:
+                if not isinstance(output, dict):
+                    continue
+                path = output.get("path") or "output"
+                lines.extend([f"## {path}", ""])
+                fmt = output.get("format")
+                resolution = output.get("resolution")
+                duration = output.get("duration_seconds")
+                sha = output.get("sha256")
+                if fmt:
+                    lines.extend([f"**Format:** {fmt}", ""])
+                if resolution:
+                    lines.extend([f"**Resolution:** {resolution}", ""])
+                if isinstance(duration, (int, float)):
+                    lines.extend([f"**Duration:** {duration}s", ""])
+                if isinstance(sha, str):
+                    lines.extend([f"**SHA-256:** `{sha}`", ""])
+        warnings = artifact.get("warnings")
+        if isinstance(warnings, list) and warnings:
+            lines.extend(["## Warnings", ""])
+            for warning in warnings:
+                lines.extend([f"- {warning}", ""])
+    elif name == "final_review":
+        status = artifact.get("status")
+        if isinstance(status, str):
+            lines.extend([f"**Status:** {status}", ""])
+        output_path = artifact.get("output_path")
+        if isinstance(output_path, str):
+            lines.extend([f"**Output:** `{output_path}`", ""])
+        output_sha = artifact.get("output_sha256")
+        if isinstance(output_sha, str):
+            lines.extend([f"**SHA-256:** `{output_sha}`", ""])
+        issues = artifact.get("issues_found")
+        if isinstance(issues, list) and issues:
+            lines.extend(["## Issues found", ""])
+            for issue in issues:
+                lines.extend([f"- {issue}", ""])
+    elif name == "publish_log":
+        entries = artifact.get("entries")
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                platform = entry.get("platform") or "unknown"
+                status = entry.get("status") or ""
+                lines.extend([f"## {platform} — {status}", ""])
+                export_path = entry.get("export_path")
+                if isinstance(export_path, str):
+                    lines.extend([f"**Export:** `{export_path}`", ""])
+                source_sha = entry.get("source_sha256")
+                if isinstance(source_sha, str):
+                    lines.extend([f"**Source SHA-256:** `{source_sha}`", ""])
     elif name == "proposal_packet":
         selected = artifact.get("selected_concept")
         selected_id = selected.get("concept_id") if isinstance(selected, dict) else None
@@ -3161,6 +3521,11 @@ def _artifact_markdown(name: str, artifact: dict) -> str:
                 value = concept.get(key)
                 if isinstance(value, str) and value.strip():
                     lines.extend([f"**{label}:** {value.strip()}", ""])
+        plan = artifact.get("production_plan")
+        if isinstance(plan, dict):
+            runtime = plan.get("render_runtime")
+            if isinstance(runtime, str) and runtime:
+                lines.extend([f"**Render runtime:** {runtime}", ""])
         approval = artifact.get("approval")
         if isinstance(approval, dict) and approval.get("status"):
             lines.extend([f"**Approval:** {approval['status']}", ""])
@@ -3501,6 +3866,13 @@ def _receipt_is_current(
 
 
 def approval_is_current(project_dir: Path, stage: str, checkpoint: Optional[dict] = None) -> bool:
+    """Authorization check: a completed Studio gate authorizes downstream work
+    only when a current immutable receipt binds the exact reviewed revision.
+
+    Receiptless legacy checkpoints (``human_approved=True`` with no Studio
+    receipt) remain visible in the UI as ``legacy`` display state but must not
+    authorize downstream advancement — they fail closed here.
+    """
     project_dir = Path(project_dir)
     checkpoint = checkpoint or _load_checkpoint_file(project_dir, stage)
     if not isinstance(checkpoint, dict) or checkpoint.get("status") != "completed" or checkpoint.get("human_approved") is not True:
@@ -3508,6 +3880,16 @@ def approval_is_current(project_dir: Path, stage: str, checkpoint: Optional[dict
     metadata = checkpoint.get("metadata") if isinstance(checkpoint.get("metadata"), dict) else {}
     if metadata.get("stale") is True or _active_projection_invalidation(project_dir, stage, checkpoint):
         return False
+    if checkpoint.get("pipeline_type") == "openmontage-studio":
+        receipt = _latest_approval_receipt(project_dir, stage)
+        if not receipt:
+            return False
+        standalone: dict[str, Any] = {}
+        for name in STAGE_ARTIFACTS.get(stage, []):
+            artifact = _load_json_limited(project_dir / "artifacts" / f"{name}.json", MAX_ARTIFACT_PREVIEW_BYTES)
+            if isinstance(artifact, dict):
+                standalone[name] = artifact
+        return _receipt_is_current(project_dir, stage, checkpoint, receipt, standalone)
     receipt = _latest_approval_receipt(project_dir, stage)
     if not receipt:
         return True
@@ -3562,6 +3944,8 @@ def get_progress(project_dir: Path) -> dict:
             and not receipt
             and not checkpoint_stale
         )
+        # Authorization: only a current receipt authorizes downstream work.
+        # Legacy receiptless approvals are displayed but do not authorize.
         approved = completed and (
             approval_is_current(project_dir, name, checkpoint)
             if pipeline_type == "openmontage-studio"
@@ -3572,6 +3956,9 @@ def get_progress(project_dir: Path) -> dict:
             approval_status = "not_selected"
         elif approved:
             approval_status = "approved" if receipt_current else "legacy"
+        elif legacy_approval:
+            # Display-only: preserve legacy visibility without authorizing.
+            approval_status = "legacy"
         elif receipt or checkpoint_stale:
             approval_status = "stale"
         else:

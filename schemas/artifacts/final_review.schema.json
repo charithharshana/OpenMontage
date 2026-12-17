@@ -11,6 +11,11 @@
       "type": "string",
       "description": "Path to the rendered output file that was reviewed"
     },
+    "output_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 digest of the exact reviewed output file. Local export must verify this digest before packaging; a changed file reopens review."
+    },
     "status": {
       "type": "string",
       "enum": ["pass", "revise", "fail"],

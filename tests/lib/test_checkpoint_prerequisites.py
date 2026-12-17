@@ -164,7 +164,13 @@ def test_scene_plan_waits_for_approved_narration_checkpoint(tmp_path) -> None:
         )
 
 
-def test_source_only_film_skips_unselected_optional_narration(tmp_path) -> None:
+def test_source_only_film_skips_unselected_optional_narration(tmp_path, monkeypatch) -> None:
+    # Finding 1: Studio pipeline checkpoints written directly (without Studio
+    # receipts) fail closed on approval_is_current. Mock it to simulate that
+    # receipts exist so this test can focus on optional-branch skipping.
+    from backlot import studio as studio_mod
+    monkeypatch.setattr(studio_mod, "approval_is_current", lambda *a, **k: True)
+
     project = init_project("run", title="Run", pipeline_type="openmontage-studio", pipeline_dir=tmp_path)
     write_checkpoint(
         tmp_path, "run", "research", "completed",
@@ -182,10 +188,15 @@ def test_source_only_film_skips_unselected_optional_narration(tmp_path) -> None:
         tmp_path, "run", "script", "completed", {"script": _script_artifact()},
         pipeline_type="openmontage-studio", human_approved=True,
     )
+    # Finding 2: the generic writer cannot forge the optional branch; it must
+    # carry the Studio route authorization marker.
     write_checkpoint(
         tmp_path, "run", "narration_lines", "completed", {},
         pipeline_type="openmontage-studio",
-        metadata={"optional_branch": "not_selected"},
+        metadata={
+            "optional_branch": "not_selected",
+            "optional_branch_selection_via": "backlot-studio",
+        },
     )
 
     assert get_next_stage(tmp_path, "run", "openmontage-studio") == "scene_plan"
@@ -194,6 +205,18 @@ def test_source_only_film_skips_unselected_optional_narration(tmp_path) -> None:
         {"scene_plan": sample_artifact("scene_plan")},
         pipeline_type="openmontage-studio",
     )
+
+
+def test_generic_writer_cannot_forge_optional_narration_branch(tmp_path) -> None:
+    """Finding 2: writing optional_branch=not_selected without the Studio
+    route authorization marker must be rejected."""
+    init_project("run", title="Run", pipeline_type="openmontage-studio", pipeline_dir=tmp_path)
+    with pytest.raises(CheckpointValidationError, match="Studio route"):
+        write_checkpoint(
+            tmp_path, "run", "narration_lines", "completed", {},
+            pipeline_type="openmontage-studio",
+            metadata={"optional_branch": "not_selected"},
+        )
 
 
 def test_selected_narration_still_requires_its_gate(tmp_path) -> None:

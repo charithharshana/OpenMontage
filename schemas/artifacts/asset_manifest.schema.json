@@ -50,6 +50,24 @@
               "review_notes": { "type": "string" }
             },
             "additionalProperties": false
+          },
+          "narration_handoff": {
+            "type": "object",
+            "description": "Validated narration asset handoff binding a narration asset to its scene, line, take, voice/consent evidence, source path, and file digest. Required for type='narration' assets in openmontage-studio when narration is selected.",
+            "required": ["line_id", "take_id", "voice_id", "consent_decision_id", "source_path", "sha256"],
+            "properties": {
+              "scene_id": { "type": "string", "description": "Scene ID from the approved scene_plan" },
+              "line_id": { "type": "string", "description": "Stable narration line ID from narration_lines" },
+              "take_id": { "type": "string", "description": "Selected AI33 take ID" },
+              "voice_id": { "type": "string", "description": "AI33 clone voice ID" },
+              "voice_name": { "type": "string", "description": "AI33 clone voice display name" },
+              "consent_decision_id": { "type": "string", "description": "Studio voice-batch consent decision ID" },
+              "source_path": { "type": "string", "description": "Project-relative path to the take audio file" },
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 digest of the take audio file" },
+              "narration_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Digest of the narration_lines artifact revision the take was generated from" },
+              "transcript_reviewed": { "type": "boolean", "description": "True when the take transcript evidence was explicitly reviewed" }
+            },
+            "additionalProperties": false
           }
         },
         "additionalProperties": false

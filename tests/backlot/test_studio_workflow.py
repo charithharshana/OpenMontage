@@ -54,19 +54,22 @@ def _openmontage_script_gate(project: Path) -> dict:
         "pipeline_type": "openmontage-studio",
         "title": "Film",
     })
+    # research is not a gated stage (human_approval_default: false)
     write_checkpoint(
         project.parent, project.name, "research", "completed",
         {"research_brief": sample_artifact("research_brief")},
         pipeline_type="openmontage-studio",
     )
+
     proposal = sample_artifact("proposal_packet")
-    proposal["approval"] = {"status": "approved"}
+    proposal["approval"] = {"status": "pending"}
     proposal["production_plan"]["render_runtime"] = "hyperframes"
     write_checkpoint(
-        project.parent, project.name, "proposal", "completed",
+        project.parent, project.name, "proposal", "awaiting_human",
         {"proposal_packet": proposal}, pipeline_type="openmontage-studio",
-        human_approved=True,
     )
+    _approve_stage_with_document(project, "proposal", "proposal_packet")
+
     script = _script()
     write_checkpoint(
         project.parent, project.name, "script", "awaiting_human",
@@ -137,7 +140,7 @@ def test_source_language_narration_can_be_approved_without_translation(tmp_path)
             "take_id": "take-source", "file": "take-source.mp3", "kind": "synthetic",
             "sha256": take_digest, "language": "en",
             "provenance": {"provider": "ai33", "voice_id": "clone_123", "narration_digest": studio._narration_artifact_state(project)["digest"]},
-            "transcript": {"segments": [{"words": [{"word": "A", "start": 0, "end": 1}]}]},
+            "transcript": {"segments": [{"words": [{"word": "A", "start": 0, "end": 1}]}], "reviewed": True},
         }],
     })
     studio.save_document(project, "narration_lines", {
@@ -220,15 +223,25 @@ def test_receipt_does_not_validate_a_different_completed_checkpoint(tmp_path):
 
 def test_proposal_apply_preserves_pending_approval_and_render_runtime(tmp_path):
     project = tmp_path / "film"
-    _openmontage_script_gate(project)
-    proposal_checkpoint = studio._load_checkpoint_file(project, "proposal")
-    proposal = json.loads(json.dumps(proposal_checkpoint["artifacts"]["proposal_packet"]))
-    proposal["approval"]["status"] = "pending"
-    proposal["production_plan"].pop("render_runtime", None)
+    _write_json(project / "project.json", {
+        "project_id": project.name,
+        "pipeline_type": "openmontage-studio",
+        "title": "Film",
+    })
+    write_checkpoint(
+        project.parent, project.name, "research", "completed",
+        {"research_brief": sample_artifact("research_brief")},
+        pipeline_type="openmontage-studio",
+    )
+    proposal = sample_artifact("proposal_packet")
+    proposal["approval"] = {"status": "pending"}
+    proposal["production_plan"]["render_runtime"] = "hyperframes"
     write_checkpoint(
         project.parent, project.name, "proposal", "awaiting_human",
         {"proposal_packet": proposal}, pipeline_type="openmontage-studio",
     )
+    # Write the standalone artifact file so the digest check passes.
+    _write_json(project / "artifacts" / "proposal_packet.json", proposal)
     document = studio.save_document(project, "proposal", {
         "content": studio._artifact_markdown("proposal_packet", proposal),
         "title": "Proposal", "kind": "proposal", "artifact": proposal,
@@ -244,8 +257,46 @@ def test_proposal_apply_preserves_pending_approval_and_render_runtime(tmp_path):
 
     applied = result["checkpoint"]["artifacts"]["proposal_packet"]
     assert applied["approval"]["status"] == "pending"
-    assert "render_runtime" not in applied["production_plan"]
+    # Finding 5: render_runtime must be preserved through canonical apply.
+    assert applied["production_plan"]["render_runtime"] == "hyperframes"
     assert result["checkpoint"]["status"] == "awaiting_human"
+
+
+def test_proposal_apply_rejects_render_runtime_change(tmp_path):
+    """Finding 5: changing a locked render_runtime through canonical apply
+    must be rejected."""
+    project = tmp_path / "film"
+    _write_json(project / "project.json", {
+        "project_id": project.name,
+        "pipeline_type": "openmontage-studio",
+        "title": "Film",
+    })
+    write_checkpoint(
+        project.parent, project.name, "research", "completed",
+        {"research_brief": sample_artifact("research_brief")},
+        pipeline_type="openmontage-studio",
+    )
+    proposal = sample_artifact("proposal_packet")
+    proposal["approval"] = {"status": "pending"}
+    proposal["production_plan"]["render_runtime"] = "hyperframes"
+    write_checkpoint(
+        project.parent, project.name, "proposal", "awaiting_human",
+        {"proposal_packet": proposal}, pipeline_type="openmontage-studio",
+    )
+    _write_json(project / "artifacts" / "proposal_packet.json", proposal)
+    document = studio.save_document(project, "proposal", {
+        "content": studio._artifact_markdown("proposal_packet", proposal),
+        "title": "Proposal", "kind": "proposal", "artifact": proposal,
+    })
+    revised = json.loads(json.dumps(proposal))
+    revised["production_plan"]["render_runtime"] = "remotion"  # was hyperframes
+
+    with pytest.raises(studio.StudioError, match="render_runtime is locked"):
+        studio.apply_document_artifact(project, "proposal", {
+            "expected_version": document["version"], "expected_sha256": document["sha256"],
+            "expected_artifact_digest": studio._canonical_json_digest(proposal),
+            "expected_candidate_digest": document["candidate_artifact"]["sha256"], "artifact": revised,
+        })
 
 
 def test_studio_approval_requires_synchronized_document_and_artifact_binding(tmp_path):
@@ -527,11 +578,19 @@ def test_script_approval_receipt_persists_artifact_and_is_visible(tmp_path):
 
 def test_proposal_approval_receipt_matches_approved_artifact_and_projection(tmp_path):
     project = tmp_path / "film"
-    _openmontage_script_gate(project)
-    checkpoint = studio._load_checkpoint_file(project, "proposal")
-    proposal = checkpoint["artifacts"]["proposal_packet"]
-    proposal = json.loads(json.dumps(proposal))
-    proposal["approval"]["status"] = "pending"
+    _write_json(project / "project.json", {
+        "project_id": project.name,
+        "pipeline_type": "openmontage-studio",
+        "title": "Film",
+    })
+    write_checkpoint(
+        project.parent, project.name, "research", "completed",
+        {"research_brief": sample_artifact("research_brief")},
+        pipeline_type="openmontage-studio",
+    )
+    proposal = sample_artifact("proposal_packet")
+    proposal["approval"] = {"status": "pending"}
+    proposal["production_plan"]["render_runtime"] = "hyperframes"
     write_checkpoint(
         project.parent, project.name, "proposal", "awaiting_human",
         {"proposal_packet": proposal}, pipeline_type="openmontage-studio",
@@ -847,12 +906,19 @@ def test_legacy_completed_approval_is_visible_without_fabricating_a_receipt(tmp_
     project = tmp_path / "film"
     _openmontage_script_gate(project)
     proposal_checkpoint = studio._load_checkpoint_file(project, "proposal")
+    # Simulate a legacy receiptless approval: strip the gate log so no receipt
+    # exists, but keep human_approved=True on the checkpoint.
+    gate_log = project / "studio" / "gate_decisions.jsonl"
+    if gate_log.exists():
+        gate_log.unlink()
     proposal_checkpoint["metadata"] = {"legacy_approval": True}
     _write_json(project / "checkpoint_proposal.json", proposal_checkpoint)
 
     stage = next(stage for stage in studio.get_progress(project)["stages"] if stage["name"] == "proposal")
 
-    assert stage["approved"] is True
+    # Finding 1: legacy display is preserved but receiptless approval must not
+    # authorize downstream advancement.
+    assert stage["approved"] is False
     assert stage["approval_status"] == "legacy"
     assert stage["approval_receipt"] is None
 
@@ -955,6 +1021,10 @@ def test_http_live_preview_is_safe_and_does_not_save(tmp_path, monkeypatch):
         return None
 
     monkeypatch.setattr(server_mod, "_watch_projects", no_watch)
+    docs_before = set()
+    docs_dir = project / "studio" / "documents"
+    if docs_dir.exists():
+        docs_before = {p.name for p in docs_dir.iterdir() if p.is_dir()}
     with TestClient(server_mod.create_app(), base_url="http://127.0.0.1:4750") as client:
         response = client.post(
             "/api/studio/film/documents/preview",
@@ -964,4 +1034,8 @@ def test_http_live_preview_is_safe_and_does_not_save(tmp_path, monkeypatch):
         assert response.status_code == 200, response.text
         assert "<h1>Live &lt;script&gt;alert(1)&lt;/script&gt;</h1>" in response.json()["preview_html"]
         assert "<strong>Preview</strong>" in response.json()["preview_html"]
-        assert not (project / "studio" / "documents").exists()
+        # Preview must not create or modify any documents.
+        docs_after = set()
+        if docs_dir.exists():
+            docs_after = {p.name for p in docs_dir.iterdir() if p.is_dir()}
+        assert docs_after == docs_before

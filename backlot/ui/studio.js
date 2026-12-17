@@ -1234,6 +1234,15 @@ function scheduleDocumentPreview(preview, source) {
 
 async function applyActiveDocumentArtifact(status) {
   if (!activeDoc || docSaving || !activeDoc.canonical_stage) return;
+  // Finding 13: warn and preserve a dirty Markdown draft before apply
+  // re-derives the projection from canonical JSON, which would overwrite
+  // unsaved editor content.
+  if (docDirty && docDraft != null && docDraft !== activeDoc.source) {
+    const proceed = window.confirm(
+      "You have unsaved Markdown projection edits. Applying canonical JSON will re-derive the readable projection and discard those unsaved edits.\n\nSave the projection first if you want to keep them. Continue with apply?"
+    );
+    if (!proceed) { status.textContent = "Apply cancelled — unsaved projection edits preserved."; return; }
+  }
   const canonical = activeDoc.canonical_artifact || activeDoc.candidate_artifact || null;
   const editor = document.getElementById("canonicalArtifactEditor");
   let artifact;

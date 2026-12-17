@@ -20,6 +20,27 @@
           "visibility": { "type": "string", "enum": ["public", "private", "unlisted"] },
           "export_path": { "type": "string" },
           "timestamp": { "type": "string", "format": "date-time" },
+          "source_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "SHA-256 of the reviewed source file that was exported. Must match final_review.output_sha256."
+          },
+          "export_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "SHA-256 of the exported package file"
+          },
+          "probe_evidence": {
+            "type": "object",
+            "description": "Media probe evidence for the exported file",
+            "properties": {
+              "valid_container": { "type": "boolean" },
+              "duration_seconds": { "type": "number" },
+              "resolution": { "type": "string" },
+              "has_audio": { "type": "boolean" }
+            },
+            "additionalProperties": false
+          },
           "metadata_used": {
             "type": "object",
             "properties": {

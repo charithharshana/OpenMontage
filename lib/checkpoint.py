@@ -151,6 +151,30 @@ def _optional_stage_not_selected(
     )
 
 
+def _optional_branch_selection_is_authorized(
+    pipeline_type: Optional[str],
+    stage: str,
+    status: str,
+    artifacts: dict[str, Any],
+    metadata: Any,
+) -> bool:
+    """Fail closed: only the Studio route may record an optional-branch
+    ``not_selected`` selection. The generic checkpoint writer must not be
+    able to forge the optional narration branch by passing metadata.
+
+    Authorization requires the metadata to carry a Studio-issued selection
+    marker that ``backlot.studio.select_narration_branch`` writes after
+    verifying the current Script approval receipt.
+    """
+    if not _optional_stage_not_selected(pipeline_type, stage, status, artifacts, metadata):
+        return True  # not an optional-branch selection; nothing to authorize
+    if pipeline_type != "openmontage-studio":
+        return False
+    if not isinstance(metadata, dict):
+        return False
+    return metadata.get("optional_branch_selection_via") == "backlot-studio"
+
+
 def _validate_artifacts_for_stage(
     stage: str,
     status: str,
@@ -233,6 +257,14 @@ def validate_checkpoint(checkpoint: dict[str, Any], *, optional_not_selected: bo
     optional_not_selected = optional_not_selected or _optional_stage_not_selected(
         pipeline_type, stage, status, artifacts, checkpoint.get("metadata")
     )
+    if optional_not_selected and not _optional_branch_selection_is_authorized(
+        pipeline_type, stage, status, artifacts, checkpoint.get("metadata")
+    ):
+        raise CheckpointValidationError(
+            f"Optional branch {stage!r} marked 'not_selected' without Studio route "
+            f"authorization. Use backlot.studio.select_narration_branch instead of "
+            f"writing the checkpoint directly."
+        )
     _validate_artifacts_for_stage(
         stage, status, artifacts, optional_not_selected=optional_not_selected
     )
@@ -350,7 +382,10 @@ def _studio_prerequisite_is_stale(
     try:
         from backlot.studio import approval_is_current
     except ImportError:
-        return False
+        # Fail closed: if the Studio approval module cannot be imported, a
+        # Studio pipeline prerequisite cannot be verified and must not
+        # authorize downstream advancement.
+        return True
     return not approval_is_current(
         pipeline_dir / project_id, predecessor, checkpoint
     )
@@ -412,6 +447,11 @@ def _enforce_stage_prerequisites(
         if _optional_stage_not_selected(
             pipeline_type, predecessor, "completed", predecessor_artifacts, checkpoint.get("metadata")
         ):
+            if not _optional_branch_selection_is_authorized(
+                pipeline_type, predecessor, "completed", predecessor_artifacts, checkpoint.get("metadata")
+            ):
+                unapproved.append(predecessor)
+                continue
             continue
         if _stage_requires_approval(pipeline_type, predecessor) and not checkpoint.get(
             "human_approved"
@@ -603,6 +643,14 @@ def write_checkpoint(
     optional_not_selected = _optional_stage_not_selected(
         pipeline_type, stage, status, artifacts, metadata
     )
+    if optional_not_selected and not _optional_branch_selection_is_authorized(
+        pipeline_type, stage, status, artifacts, metadata
+    ):
+        raise CheckpointValidationError(
+            f"Optional branch {stage!r} marked 'not_selected' without Studio route "
+            f"authorization. Use backlot.studio.select_narration_branch instead of "
+            f"writing the checkpoint directly."
+        )
     if gated:
         human_approval_required = True
         if status == "completed" and not human_approved and not optional_not_selected:
@@ -752,7 +800,10 @@ def get_completed_stages(
             if _optional_stage_not_selected(
                 pipeline_type, stage, "completed", artifacts, metadata
             ):
-                completed.append(stage)
+                if _optional_branch_selection_is_authorized(
+                    pipeline_type, stage, "completed", artifacts, metadata
+                ):
+                    completed.append(stage)
                 continue
             if (
                 cp.get("pipeline_type") == "openmontage-studio"

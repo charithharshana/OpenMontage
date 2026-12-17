@@ -175,4 +175,9 @@ def test_narration_gate_requires_selected_ai33_take_with_word_transcript(tmp_pat
         "segments": [{"start": 0, "end": 1, "text": "හෙලෝ", "words": [{"word": "හෙලෝ", "start": 0, "end": 1}]}],
     })
     studio.select_take(stage_dir, "s1-l001-en", saved["take"]["take_id"])
+    # Finding 7: automatic transcription alone is not enough — the transcript
+    # must be explicitly reviewed before narration readiness passes.
+    with pytest.raises(studio.StudioError, match="reviewed transcript evidence"):
+        studio._validate_narration_readiness(stage_dir, checkpoint)
+    studio.review_take_transcript(stage_dir, "s1-l001-en", saved["take"]["take_id"], reviewed=True)
     studio._validate_narration_readiness(stage_dir, checkpoint)
