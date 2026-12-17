@@ -2,11 +2,10 @@ name: openmontage-studio
 version: "1.0"
 description: >
   OpenMontage Studio film pipeline. Plans one film from a channel profile and
-  competitor research, gates the proposal, script, scene plan, narration lines,
-  and assets, then edits, composes, and exports a local deliverable. Narration
-  is a first-class artifact: each spoken line is recorded or voiced per language
-  in Backlot, so one revised line is re-recorded without discarding the rest.
-  This pipeline is additive; it changes no existing manifest or canonical schema.
+  competitor research, gates the proposal, script, scene plan, narration lines
+  when selected, and assets, then edits, composes, and exports locally. The
+  agent authors the source script without a text provider. Translation and AI33
+  narration are optional branches with stable source-line identities.
 category: custom
 stability: beta
 
@@ -117,8 +116,7 @@ stages:
       - research_brief
     produces:
       - script
-    tools_available:
-      - llm_selector
+    tools_available: []
     checkpoint_required: true
     human_approval_default: true
     review_focus:
@@ -136,6 +134,7 @@ stages:
 
   - name: narration_lines
     skill: pipelines/openmontage-studio/narration-director
+    optional: true
     required_artifacts_in:
       - script
     optional_artifacts_in:
@@ -149,18 +148,19 @@ stages:
     checkpoint_required: true
     human_approval_default: true
     review_focus:
-      - One stable entry per spoken line and delivered language
-      - English source and Sinhala translation match the approved script revision
-      - Every delivered line has a selected AI33 clone-voice take
+      - One stable source-line ID is shared by source text, optional translations, takes, scenes, and exports
+      - Source text matches the approved script revision
+      - Reviewed translations are saved separately and never alter source text
+      - Every selected narrated line has a selected AI33 clone-voice take
       - AI33 voice IDs resolve from the live clone catalog
       - Every selected take has local word-timed transcription evidence
-      - Backlot full-track playback highlights the spoken words and translation
-      - Paid voice batches have exact revision, voice ID, line IDs, and consent
+      - Backlot full-track playback highlights the spoken words and optional translation
+      - Paid voice batches have exact revision, voice ID, line IDs, sample, settings, outputs, and consent
     success_criteria:
-      - Schema-valid narration_lines artifact with source_language and target_language
-      - No duplicate line_id across lines or languages
-      - Every line has a selected AI33 take and timed transcript
-      - Narration lines document is versioned in Backlot
+      - Schema-valid narration_lines artifact with source_language and optional target_language
+      - No duplicate stable line_id
+      - Every selected narrated line has a selected AI33 take and timed transcript
+      - Narration lines document is versioned in Backlot when the branch is selected
 
   # ── Production ──────────────────────────────────────────────────
 
@@ -168,9 +168,9 @@ stages:
     skill: pipelines/openmontage-studio/scene-director
     required_artifacts_in:
       - script
-      - narration_lines
     optional_artifacts_in:
       - proposal_packet
+      - narration_lines
     produces:
       - scene_plan
     tools_available: []
@@ -191,10 +191,10 @@ stages:
     skill: pipelines/openmontage-studio/asset-director
     required_artifacts_in:
       - scene_plan
-      - narration_lines
     optional_artifacts_in:
       - proposal_packet
       - script
+      - narration_lines
     produces:
       - asset_manifest
     optional_tools:

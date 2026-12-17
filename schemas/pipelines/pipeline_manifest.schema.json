@@ -126,6 +126,7 @@
             "description": "What the reviewer checks after this stage"
           },
           "checkpoint_required": { "type": "boolean", "default": true },
+          "optional": { "type": "boolean", "default": false },
           "human_approval_default": { "type": "boolean", "default": false },
           "success_criteria": {
             "type": "array",

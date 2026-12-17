@@ -117,6 +117,7 @@ MAX_CHECKPOINT_BYTES = 4 * 1024 * 1024
 MAX_PROGRESS_DOC_SCAN = 60
 MAX_PARTIAL_FIELDS = 6
 MAX_PARTIAL_VALUE_CHARS = 120
+MAX_ARTIFACT_MARKDOWN_CHARS = 20000
 
 STAGE_LABELS = {
     "research": "Research",
@@ -165,7 +166,7 @@ STAGE_ARTIFACTS_ALL = sorted({
 } | {"decision_log"})
 
 _LOCK = threading.RLock()
-_DOC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_DOC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _STAGE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _ARTIFACT_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -540,13 +541,22 @@ def _read_doc_manifest(project_dir: Path, doc_id: str) -> Optional[dict]:
 
 
 def _public_doc(manifest: dict) -> dict:
+    latest_version = manifest.get("latest_version") or 0
+    latest = next(
+        (v for v in (manifest.get("versions") or [])
+         if isinstance(v, dict) and v.get("version") == latest_version),
+        None,
+    )
     return {
         "doc_id": manifest.get("doc_id"),
         "title": manifest.get("title") or manifest.get("doc_id"),
         "kind": manifest.get("kind") or "doc",
         "created_at": manifest.get("created_at"),
         "updated_at": manifest.get("updated_at"),
-        "latest_version": manifest.get("latest_version") or 0,
+        "latest_version": latest_version,
+        "latest_sha256": (latest or {}).get("sha256"),
+        "projection_status": (latest or {}).get("projection_status") or "draft",
+        "artifact_digest": (latest or {}).get("artifact_digest"),
         "versions": [
             {
                 "version": v.get("version"),
@@ -554,11 +564,57 @@ def _public_doc(manifest: dict) -> dict:
                 "sha256": v.get("sha256"),
                 "bytes": v.get("bytes"),
                 "note": v.get("note") or "",
+                "projection_status": v.get("projection_status") or "draft",
+                "artifact_digest": v.get("artifact_digest"),
+                "candidate_artifact_digest": v.get("candidate_artifact_digest"),
             }
             for v in (manifest.get("versions") or [])
             if isinstance(v, dict)
         ],
     }
+
+
+def _projection_invalidations_path(project_dir: Path) -> Path:
+    return studio_root(Path(project_dir)) / "projection_invalidations.jsonl"
+
+
+def _append_projection_invalidation(project_dir: Path, entry: dict) -> None:
+    path = _projection_invalidations_path(project_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def read_projection_invalidations(project_dir: Path, limit: int = 200) -> list[dict]:
+    path = _projection_invalidations_path(project_dir)
+    entries: list[dict] = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                try:
+                    value = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(value, dict):
+                    entries.append(value)
+    except OSError:
+        return []
+    return entries[-max(1, limit):]
+
+
+def _active_projection_invalidation(project_dir: Path, stage: str, checkpoint: dict) -> Optional[dict]:
+    timestamp = checkpoint.get("timestamp")
+    latest: Optional[dict] = None
+    for entry in read_projection_invalidations(project_dir):
+        if entry.get("stage") != stage:
+            continue
+        if timestamp and str(entry.get("checkpoint_timestamp") or "") != str(timestamp):
+            continue
+        if entry.get("kind") in {"approval_recorded", "canonical_artifact_applied"}:
+            latest = None
+        elif entry.get("kind") == "projection_draft_saved":
+            latest = entry
+    return latest
 
 
 def list_documents(project_dir: Path) -> list[dict]:
@@ -601,10 +657,237 @@ def get_document(project_dir: Path, doc_id: str, version: Optional[int] = None) 
         "created_at": entry.get("created_at"),
         "note": entry.get("note") or "",
     })
+    canonical = _canonical_document_artifact(project_dir, doc_id, manifest)
+    payload["canonical_stage"] = _document_stage(doc_id, manifest)
+    if canonical:
+        payload["canonical_artifact"] = canonical
+    candidate_path = _doc_dir(project_dir, doc_id) / str(
+        entry.get("candidate_file") or f"v{int(entry.get('version') or 0):03d}.json"
+    )
+    candidate = _load_json_limited(candidate_path, MAX_ARTIFACT_PREVIEW_BYTES)
+    if isinstance(candidate, dict):
+        payload["candidate_artifact"] = {
+            "file": candidate_path.name,
+            "artifact": candidate,
+            "sha256": _canonical_json_digest(candidate),
+        }
     return payload
 
 
-def save_document(project_dir: Path, doc_id: str, payload: dict) -> dict:
+def _canonical_json_digest(artifact: dict) -> str:
+    encoded = json.dumps(
+        artifact, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return _sha256(encoded)
+
+
+def _document_artifact_digest(project_dir: Path, doc_id: str, manifest: dict, supplied: Any = None) -> Optional[str]:
+    tokens = _stage_document_tokens(str(manifest.get("kind") or doc_id))
+    tokens.add(_normalized_token(doc_id))
+    for stage, names in STAGE_ARTIFACTS.items():
+        if tokens.intersection({_normalized_token(stage), *(_normalized_token(name) for name in names)}):
+            for name in names:
+                path = Path(project_dir) / "artifacts" / f"{name}.json"
+                if path.is_file():
+                    artifact = _load_json_limited(path, MAX_ARTIFACT_PREVIEW_BYTES)
+                    if isinstance(artifact, dict):
+                        return _canonical_json_digest(artifact)
+                checkpoint = _load_checkpoint_file(Path(project_dir), stage)
+                value = (checkpoint or {}).get("artifacts", {}).get(name)
+                if isinstance(value, dict):
+                    return _canonical_json_digest(value)
+    if isinstance(supplied, dict):
+        return _canonical_json_digest(supplied)
+    return None
+
+
+def _canonical_document_artifact(project_dir: Path, doc_id: str, manifest: dict) -> Optional[dict]:
+    stage = _document_stage(doc_id, manifest)
+    if not stage:
+        return None
+    checkpoint = _load_checkpoint_file(Path(project_dir), stage)
+    for name in STAGE_ARTIFACTS.get(stage, []):
+        path = Path(project_dir) / "artifacts" / f"{name}.json"
+        artifact = _load_json_limited(path, MAX_ARTIFACT_PREVIEW_BYTES)
+        if not isinstance(artifact, dict):
+            artifact = ((checkpoint or {}).get("artifacts") or {}).get(name)
+        if isinstance(artifact, dict):
+            return {
+                "name": name,
+                "artifact": artifact,
+                "sha256": _canonical_json_digest(artifact),
+                "file_sha256": _file_sha256(path) if path.is_file() else None,
+            }
+    return None
+
+
+def _document_stage(doc_id: str, manifest: dict) -> Optional[str]:
+    tokens = {_normalized_token(doc_id), _normalized_token(manifest.get("kind"))}
+    for stage, names in STAGE_ARTIFACTS.items():
+        if tokens.intersection({_normalized_token(stage), *(_normalized_token(name) for name in names)}):
+            return stage
+    return None
+
+
+def _checkpoint_artifact_digest(project_dir: Path, stage: str, checkpoint: Optional[dict]) -> Optional[str]:
+    if not isinstance(checkpoint, dict):
+        return None
+    for name in STAGE_ARTIFACTS.get(stage, []):
+        path = Path(project_dir) / "artifacts" / f"{name}.json"
+        if path.is_file():
+            artifact = _load_json_limited(path, MAX_ARTIFACT_PREVIEW_BYTES)
+            if isinstance(artifact, dict):
+                return _canonical_json_digest(artifact)
+        value = (checkpoint.get("artifacts") or {}).get(name)
+        if isinstance(value, dict):
+            return _canonical_json_digest(value)
+    return None
+
+
+def _invalidate_downstream_checkpoints(project_dir: Path, stage: str, pipeline_type: str, cause: dict) -> list[str]:
+    from lib.checkpoint import CheckpointValidationError, invalidate_checkpoint
+    from lib.pipeline_loader import get_stage_order, load_pipeline_readonly
+
+    order = get_stage_order(load_pipeline_readonly(pipeline_type))
+    invalidated: list[str] = []
+    for downstream in order[order.index(stage) + 1:]:
+        path = Path(project_dir) / f"checkpoint_{downstream}.json"
+        checkpoint = _load_json_limited(path, MAX_CHECKPOINT_BYTES)
+        if not isinstance(checkpoint, dict) or checkpoint.get("status") != "completed":
+            continue
+        try:
+            invalidate_checkpoint(
+                Path(project_dir).parent, Path(project_dir).name, downstream,
+                reason="upstream canonical revision changed", cause=cause,
+            )
+        except (CheckpointValidationError, OSError, ValueError) as exc:
+            raise StudioError(409, f"could not invalidate downstream stage {downstream}: {exc}") from exc
+        invalidated.append(downstream)
+    return invalidated
+
+
+def apply_document_artifact(project_dir: Path, doc_id: str, payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
+    artifact = payload.get("artifact")
+    if not isinstance(artifact, dict):
+        raise StudioError(422, "artifact must be the explicit structured JSON object to apply")
+    project_dir = Path(project_dir)
+    with _LOCK:
+        manifest = _read_doc_manifest(project_dir, doc_id)
+        if manifest is None:
+            raise StudioError(404, f"unknown document: {doc_id}")
+        stage = _document_stage(doc_id, manifest)
+        if not stage:
+            raise StudioError(409, "document is not bound to a canonical pipeline stage")
+        checkpoint = _load_checkpoint_file(project_dir, stage)
+        pipeline_type = (checkpoint or {}).get("pipeline_type") or _project_pipeline_type(project_dir, _load_stage_checkpoints(project_dir))
+        if pipeline_type != "openmontage-studio":
+            raise StudioError(409, "canonical apply is available only for OpenMontage Studio documents")
+        versions = [v for v in (manifest.get("versions") or []) if isinstance(v, dict)]
+        latest_version = max([int(v.get("version") or 0) for v in versions] or [0])
+        latest = next((v for v in versions if v.get("version") == latest_version), None)
+        if payload.get("expected_version") != latest_version or not latest or payload.get("expected_sha256") != latest.get("sha256"):
+            raise StudioError(409, "document changed since it was loaded; reload before canonical apply")
+        candidate_path = _doc_dir(project_dir, doc_id) / str(
+            latest.get("candidate_file") or f"v{latest_version:03d}.json"
+        )
+        saved_candidate = _load_json_limited(candidate_path, MAX_ARTIFACT_PREVIEW_BYTES)
+        if isinstance(saved_candidate, dict):
+            candidate_digest = _canonical_json_digest(saved_candidate)
+            if payload.get("expected_candidate_digest") != candidate_digest:
+                raise StudioError(409, "structured JSON candidate changed since review; reload the saved candidate before apply")
+        elif payload.get("expected_candidate_digest") is not None:
+            raise StudioError(409, "document version has no structured JSON candidate; save one before apply")
+        current_digest = _checkpoint_artifact_digest(project_dir, stage, checkpoint)
+        first_revision = not current_digest and (checkpoint or {}).get("status") in {None, "failed", "pending", "in_progress"}
+        if first_revision:
+            if payload.get("expected_artifact_digest") is not None:
+                raise StudioError(409, "this stage has no canonical artifact; submit expected_artifact_digest null for the first explicit apply")
+        elif not current_digest or payload.get("expected_artifact_digest") != current_digest:
+            raise StudioError(409, "canonical artifact changed since it was loaded; reload before apply")
+        from schemas.artifacts import ARTIFACT_NAMES, validate_artifact
+        names = STAGE_ARTIFACTS.get(stage) or []
+        name = next((item for item in names if item in ARTIFACT_NAMES), None)
+        if not name:
+            raise StudioError(409, f"stage {stage} has no registered canonical artifact")
+        if stage == "proposal":
+            previous = ((checkpoint or {}).get("artifacts") or {}).get("proposal_packet") or saved_candidate or {}
+            previous_plan = previous.get("production_plan") if isinstance(previous, dict) else {}
+            current_plan = artifact.get("production_plan") if isinstance(artifact.get("production_plan"), dict) else {}
+            if previous_plan.get("render_runtime") != current_plan.get("render_runtime"):
+                current_plan = dict(current_plan)
+                current_plan.pop("render_runtime", None)
+                artifact = dict(artifact, production_plan=current_plan)
+            approval = artifact.get("approval") if isinstance(artifact.get("approval"), dict) else {}
+            approval = dict(approval)
+            approval["status"] = "pending"
+            artifact = dict(artifact, approval=approval)
+        try:
+            validate_artifact(name, artifact)
+        except Exception as exc:
+            raise StudioError(422, f"artifact failed schema validation: {exc}") from exc
+        updated_artifacts = dict((checkpoint or {}).get("artifacts") or {})
+        updated_artifacts[name] = artifact
+        metadata = dict((checkpoint or {}).get("metadata") or {})
+        metadata["stale"] = True
+        metadata["stale_reason"] = "canonical revision applied; human re-approval required"
+        metadata.pop("stale_cause", None)
+        metadata["canonical_applied_via"] = "backlot-studio"
+        metadata["studio_documents"] = [doc_id]
+        metadata["canonical_artifact_digest"] = _canonical_json_digest(artifact)
+        cause = {
+            "stage": stage, "doc_id": doc_id,
+            "document_version": latest_version,
+            "artifact_digest": _canonical_json_digest(artifact),
+            "applied_at": _now_iso(),
+        }
+        invalidated = _invalidate_downstream_checkpoints(project_dir, stage, pipeline_type, cause)
+        from lib.checkpoint import CheckpointValidationError, write_checkpoint
+        try:
+            path = write_checkpoint(
+                project_dir.parent, project_dir.name, stage, "awaiting_human",
+                updated_artifacts, pipeline_type=pipeline_type,
+                style_playbook=(checkpoint or {}).get("style_playbook"),
+                checkpoint_policy=(checkpoint or {}).get("checkpoint_policy") or "guided",
+                human_approval_required=True, human_approved=False,
+                review=(checkpoint or {}).get("review"),
+                cost_snapshot=(checkpoint or {}).get("cost_snapshot"),
+                error=None,
+                metadata=metadata,
+            )
+        except (CheckpointValidationError, OSError, ValueError) as exc:
+            raise StudioError(409, str(exc)) from exc
+        _atomic_write_json(project_dir / "artifacts" / f"{name}.json", artifact)
+        projection = _artifact_markdown(name, artifact) or latest.get("file", "")
+        if not projection:
+            projection = f"# {doc_id}\n"
+        saved = save_document(project_dir, doc_id, {
+            "content": projection,
+            "title": manifest.get("title"),
+            "kind": manifest.get("kind"),
+            "note": _clean_text(payload.get("note"), "note", 500) or "explicit canonical apply",
+            "artifact": artifact,
+            "expected_version": latest_version,
+            "expected_sha256": latest.get("sha256"),
+        }, _system_rederivation=True)
+        applied_checkpoint = _load_checkpoint_file(project_dir, stage)
+        _append_projection_invalidation(project_dir, {
+            "kind": "canonical_artifact_applied", "project_id": Path(project_dir).name,
+            "stage": stage, "doc_id": doc_id, "document_version": saved["version"],
+            "checkpoint_timestamp": (applied_checkpoint or {}).get("timestamp"),
+            "artifact_digest": _canonical_json_digest(artifact), "recorded_at": _now_iso(),
+        })
+        return {
+            "document": saved,
+            "artifact": {"name": name, "sha256": _canonical_json_digest(artifact)},
+            "checkpoint": applied_checkpoint,
+            "review_fingerprint": checkpoint_fingerprint(applied_checkpoint, project_dir),
+            "invalidated_stages": invalidated,
+        }
+
+
+def save_document(project_dir: Path, doc_id: str, payload: dict, *, _system_rederivation: bool = False) -> dict:
     if not isinstance(payload, dict):
         raise StudioError(422, "body must be a JSON object")
     content = payload.get("content")
@@ -616,11 +899,16 @@ def save_document(project_dir: Path, doc_id: str, payload: dict) -> dict:
     title = _clean_text(payload.get("title"), "title", 200)
     kind = _clean_text(payload.get("kind"), "kind", 40) or "doc"
     note = _clean_text(payload.get("note"), "note", 500)
+    supplied_artifact = payload.get("artifact")
+    if supplied_artifact is not None and not isinstance(supplied_artifact, dict):
+        raise StudioError(422, "artifact must be a JSON object when supplied")
 
     with _LOCK:
         manifest = _read_doc_manifest(project_dir, doc_id)
         doc_dir = _doc_dir(project_dir, doc_id)
         if manifest is None:
+            if "expected_version" in payload or "expected_sha256" in payload:
+                raise StudioError(409, "document changed or was created elsewhere; reload before saving")
             manifest = {
                 "version": "1.0",
                 "doc_id": doc_id,
@@ -629,11 +917,46 @@ def save_document(project_dir: Path, doc_id: str, payload: dict) -> dict:
                 "created_at": _now_iso(),
                 "versions": [],
             }
-        versions = manifest.get("versions") or []
-        latest = max([int(v.get("version") or 0) for v in versions if isinstance(v, dict)] or [0])
+        versions = [v for v in (manifest.get("versions") or []) if isinstance(v, dict)]
+        latest = max([int(v.get("version") or 0) for v in versions] or [0])
+        latest_entry = next((v for v in versions if v.get("version") == latest), None)
+        if "expected_version" in payload or "expected_sha256" in payload:
+            expected_version = payload.get("expected_version")
+            expected_sha256 = payload.get("expected_sha256")
+            if (
+                not isinstance(expected_version, int)
+                or isinstance(expected_version, bool)
+                or expected_version != latest
+                or not isinstance(expected_sha256, str)
+                or not latest_entry
+                or expected_sha256 != latest_entry.get("sha256")
+            ):
+                raise StudioError(409, "document changed since it was loaded; reload and reapply your edits")
         next_version = latest + 1
         filename = f"v{next_version:03d}.md"
-        _atomic_write_bytes(doc_dir / filename, raw)
+        artifact_digest = _document_artifact_digest(project_dir, doc_id, manifest)
+        supplied_digest = _canonical_json_digest(supplied_artifact) if isinstance(supplied_artifact, dict) else None
+        if not isinstance(supplied_artifact, dict) and latest_entry and latest_entry.get("candidate_file"):
+            previous_candidate = _load_json_limited(
+                doc_dir / str(latest_entry["candidate_file"]), MAX_ARTIFACT_PREVIEW_BYTES
+            )
+            if isinstance(previous_candidate, dict):
+                supplied_artifact = previous_candidate
+                supplied_digest = _canonical_json_digest(previous_candidate)
+        stage = _document_stage(doc_id, manifest)
+        artifact_name = next(iter(STAGE_ARTIFACTS.get(stage, [])), None) if stage else None
+        derived_projection = (
+            _artifact_markdown(artifact_name, supplied_artifact)
+            if artifact_name and isinstance(supplied_artifact, dict) else ""
+        )
+        projection_status = (
+            "synchronized"
+            if supplied_digest
+            and artifact_digest == supplied_digest
+            and derived_projection
+            and content.strip() == derived_projection.strip()
+            else "draft"
+        )
         entry = {
             "version": next_version,
             "file": filename,
@@ -641,7 +964,14 @@ def save_document(project_dir: Path, doc_id: str, payload: dict) -> dict:
             "sha256": _sha256(raw),
             "bytes": len(raw),
             "note": note,
+            "projection_status": projection_status,
+            "artifact_digest": artifact_digest,
+            "candidate_artifact_digest": supplied_digest,
         }
+        if isinstance(supplied_artifact, dict):
+            entry["candidate_file"] = f"v{next_version:03d}.json"
+            _atomic_write_json(doc_dir / entry["candidate_file"], supplied_artifact)
+        _atomic_write_bytes(doc_dir / filename, raw)
         versions.append(entry)
         if title:
             manifest["title"] = title
@@ -650,6 +980,20 @@ def save_document(project_dir: Path, doc_id: str, payload: dict) -> dict:
         manifest["updated_at"] = entry["created_at"]
         manifest["versions"] = versions[-200:]
         _atomic_write_json(doc_dir / "manifest.json", manifest)
+        if stage and projection_status == "draft" and not _system_rederivation:
+            checkpoint = _load_checkpoint_file(project_dir, stage)
+            if isinstance(checkpoint, dict):
+                _append_projection_invalidation(project_dir, {
+                    "kind": "projection_draft_saved",
+                    "project_id": Path(project_dir).name,
+                    "stage": stage,
+                    "doc_id": doc_id,
+                    "document_version": next_version,
+                    "document_sha256": entry["sha256"],
+                    "artifact_digest": artifact_digest,
+                    "checkpoint_timestamp": checkpoint.get("timestamp"),
+                    "recorded_at": entry["created_at"],
+                })
     return get_document(project_dir, doc_id)
 
 
@@ -1293,10 +1637,14 @@ def save_take(
     language = _clean_text(language, "language", MAX_LANGUAGE_CHARS)
     if kind not in {"recorded", "imported", "synthetic"}:
         raise StudioError(422, "take kind must be recorded, imported, or synthetic")
-    provenance = provenance if isinstance(provenance, dict) else {}
-    provenance = {str(key)[:64]: str(value)[:500] for key, value in provenance.items() if key in {
+    raw_provenance = provenance if isinstance(provenance, dict) else {}
+    provenance = {str(key)[:64]: str(value)[:500] for key, value in raw_provenance.items() if key in {
         "source_tool", "provider", "voice_name", "voice_id", "task_id", "request_id", "decision_id", "narration_digest"
     }}
+    if isinstance(raw_provenance.get("settings"), dict):
+        provenance["settings"] = raw_provenance["settings"]
+    if isinstance(raw_provenance.get("generation_language"), str):
+        provenance["generation_language"] = raw_provenance["generation_language"][:40]
 
     with _LOCK:
         index = _load_line_index(project_dir, line_id)
@@ -1425,6 +1773,72 @@ def save_take_transcript(project_dir: Path, line_id: str, take_id: str, transcri
     return list_line_takes(project_dir, line_id)
 
 
+def validate_voice_batch_consent(payload: dict) -> dict:
+    if not isinstance(payload, dict) or payload.get("confirmed") is not True:
+        raise StudioError(422, "explicit AI33 generation consent is required")
+    scope = payload.get("consent_scope")
+    if scope not in {"sample", "batch"}:
+        raise StudioError(422, "consent_scope must be sample or batch")
+    settings = payload.get("settings")
+    if not isinstance(settings, dict) or set(settings) != {"speed"}:
+        raise StudioError(422, "exact AI33 settings are required; this provider supports settings.speed only")
+    speed = settings.get("speed")
+    if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not 0.5 <= speed <= 1.5:
+        raise StudioError(422, "settings.speed must be between 0.5 and 1.5 for AI33")
+    locations = payload.get("output_locations")
+    if not isinstance(locations, dict):
+        raise StudioError(422, "exact output_locations are required")
+    takes_root = locations.get("takes_root")
+    if takes_root != "narration_takes":
+        raise StudioError(422, "output_locations.takes_root must be narration_takes")
+    output_format = locations.get("format")
+    if not isinstance(output_format, str) or not re.fullmatch(r"mp3|wav", output_format):
+        raise StudioError(422, "output_locations.format must be mp3 or wav")
+    language = payload.get("generation_language")
+    if language not in {"source", "translation"}:
+        raise StudioError(422, "generation_language must be source or translation")
+    consent = {
+        "consent_scope": scope,
+        "settings": dict(settings),
+        "output_locations": dict(locations),
+        "generation_language": language,
+    }
+    if scope == "sample":
+        if len(payload.get("line_ids") or []) != 1:
+            raise StudioError(422, "sample consent must select exactly one line")
+        consent["sample_approval"] = None
+    else:
+        sample = payload.get("sample_approval")
+        if not isinstance(sample, dict) or sample.get("reviewed") is not True:
+            raise StudioError(422, "batch consent requires an explicitly reviewed AI33 sample")
+        consent["sample_approval"] = {
+            "line_id": _require_line_id(sample.get("line_id")),
+            "take_id": _require_id(sample.get("take_id"), "sample take id"),
+            "sha256": _clean_text(sample.get("sha256"), "sample sha256", 64, required=True),
+            "reviewed": True,
+        }
+        if not _DIGEST_RE.match(consent["sample_approval"]["sha256"]):
+            raise StudioError(422, "sample_approval.sha256 must be a file digest")
+    return consent
+
+
+def verify_ai33_sample_approval(project_dir: Path, sample: dict, *, voice_id: str, narration_digest: str, settings: dict, generation_language: str) -> dict:
+    line_id = sample["line_id"]
+    index = _load_line_index(Path(project_dir), line_id)
+    take = next((item for item in index.get("takes", []) if item.get("take_id") == sample["take_id"]), None)
+    if not isinstance(take, dict) or take.get("kind") != "synthetic":
+        raise StudioError(422, "sample approval must reference an existing AI33 synthetic take")
+    provenance = take.get("provenance") if isinstance(take.get("provenance"), dict) else {}
+    if take.get("sha256") != sample["sha256"] or provenance.get("voice_id") != voice_id or provenance.get("narration_digest") != narration_digest:
+        raise StudioError(409, "sample take digest, voice, or narration revision does not match this batch")
+    if provenance.get("settings") != settings or provenance.get("generation_language") != generation_language:
+        raise StudioError(409, "sample settings or generation language do not match this batch")
+    return {
+        "line_id": line_id, "take_id": take["take_id"], "sha256": take["sha256"],
+        "reviewed": True, "media_path": f"{TAKES_DIRNAME}/{line_storage_id(line_id)}/{take.get('file')}",
+    }
+
+
 def record_voice_batch_consent(project_dir: Path, payload: dict) -> str:
     """Persist the exact per-batch authorization before any TTS request."""
     if not isinstance(payload, dict) or payload.get("confirmed") is not True:
@@ -1453,7 +1867,13 @@ def record_voice_batch_consent(project_dir: Path, payload: dict) -> str:
         "line_ids": clean_ids,
         "line_count": len(clean_ids),
         "narration_digest": digest,
+        "narration_revision": digest,
         "narration_text_digest": digest,
+        "consent_scope": payload.get("consent_scope"),
+        "generation_language": payload.get("generation_language"),
+        "sample_approval": payload.get("sample_approval"),
+        "settings": payload.get("settings"),
+        "output_locations": payload.get("output_locations"),
         "cost_status": "unquoted",
         "confirmed": True,
     }
@@ -1755,14 +2175,13 @@ def prepare_narration_from_script(project_dir: Path) -> dict:
             section_id = _first_text(section.get("id"), section.get("section_id"), f"s{index:02d}")
             safe_id = re.sub(r"[^a-z0-9-]+", "-", section_id.lower()).strip("-") or f"s{index:02d}"
             mapped_scenes = scenes_by_section.get(section_id, [])
-            language_slug = re.sub(r"[^a-z0-9-]+", "-", source_language.lower()).strip("-")
             # Freeze recordable units before scene planning. Keep punctuation
             # with each utterance and use deterministic section-local IDs.
             utterances = [part.strip() for part in re.split(r"(?<=[.!?])\s+", text.strip()) if part.strip()]
             if not utterances:
                 utterances = [text.strip()]
             for utterance_index, utterance in enumerate(utterances, 1):
-                line_id = f"{safe_id}-l{utterance_index:03d}-{language_slug}"[:80]
+                line_id = f"{safe_id}-l{utterance_index:03d}"[:80]
                 row = {
                     "line_id": line_id,
                     # Until the scene plan exists, the section id is a stable
@@ -1809,6 +2228,41 @@ def prepare_narration_from_script(project_dir: Path) -> dict:
     return get_narration(project_dir)
 
 
+def select_narration_branch(project_dir: Path, branch: str, *, actor: str = "") -> dict:
+    if branch != "not_selected":
+        raise StudioError(422, "branch must be not_selected; use narration preparation to select narration")
+    project_dir = Path(project_dir)
+    with _LOCK:
+        if _narration_artifact_state(project_dir)["present"]:
+            raise StudioError(409, "narration_lines already exists; source-only selection cannot replace it")
+        script_checkpoint = _load_checkpoint_file(project_dir, "script")
+        if not approval_is_current(project_dir, "script", script_checkpoint):
+            raise StudioError(409, "the source Script must have a current Studio approval before selecting source-only")
+        if not _manifest_stage_gated("openmontage-studio", "narration_lines"):
+            raise StudioError(409, "this pipeline does not expose the optional narration branch")
+        from lib.checkpoint import CheckpointValidationError, write_checkpoint
+        try:
+            write_checkpoint(
+                project_dir.parent, project_dir.name, NARRATION_STAGE, "completed", {},
+                pipeline_type="openmontage-studio", human_approval_required=True,
+                human_approved=False,
+                metadata={
+                    "optional_branch": "not_selected",
+                    "selection_actor": actor,
+                    "selected_at": _now_iso(),
+                    "selection_reason": "source-only film; narration, translation, AI33, and ASR explicitly not selected",
+                },
+            )
+        except (CheckpointValidationError, OSError, ValueError) as exc:
+            raise StudioError(409, str(exc)) from exc
+        checkpoint = _load_checkpoint_file(project_dir, NARRATION_STAGE)
+        return {
+            "optional_branch": "not_selected",
+            "checkpoint": checkpoint,
+            "message": "Source-only branch selected. Narration and translation remain optional and were not generated.",
+        }
+
+
 def _line_update_text(value: Any, line_id: str) -> str:
     if value is None:
         return ""
@@ -1822,14 +2276,11 @@ def _line_update_text(value: Any, line_id: str) -> str:
 
 
 def save_narration_translations(project_dir: Path, payload: dict) -> dict:
-    """Save reviewed English/source and Sinhala/target line text.
+    """Save reviewed target-language text without changing source script lines.
 
-    The canonical ``artifacts/narration_lines.json`` is the only write target:
-    the checkpoint-inline fallback read by ``get_narration`` is never edited.
-    ``expected_digest`` binds the edit to the exact artifact revision the UI
-    rendered. Every other artifact and line field is left untouched; the whole
-    updated artifact is validated against the narration_lines schema and
-    swapped atomically.
+    The canonical ``artifacts/narration_lines.json`` is the only write target.
+    ``expected_digest`` binds the edit to the exact artifact revision rendered.
+    Source text and stable line identity are immutable through this route.
     """
     if not isinstance(payload, dict):
         raise StudioError(422, "body must be a JSON object")
@@ -1845,20 +2296,16 @@ def save_narration_translations(project_dir: Path, payload: dict) -> dict:
     if len(updates) > MAX_NARRATION_LINE_UPDATES:
         raise StudioError(413, f"too many line updates (max {MAX_NARRATION_LINE_UPDATES})")
 
-    changes: dict[str, tuple[str | None, str]] = {}
+    changes: dict[str, str] = {}
     for item in updates:
         if not isinstance(item, dict):
             raise StudioError(422, "each line update must be an object")
         line_id = _require_line_id(item.get("line_id"))
         if line_id in changes:
             raise StudioError(422, f"duplicate line update: {line_id}")
-        source_text = item.get("source_text")
-        if source_text is not None and (not isinstance(source_text, str) or not source_text.strip()):
-            raise StudioError(422, f"source_text for {line_id} must be non-empty text")
-        if isinstance(source_text, str) and len(source_text) > MAX_NARRATION_TEXT_CHARS:
-            raise StudioError(413, f"source_text for {line_id} exceeds {MAX_NARRATION_TEXT_CHARS} characters")
-        changes[line_id] = (source_text.strip() if isinstance(source_text, str) else None,
-                            _line_update_text(item.get("translated_text"), line_id))
+        if "source_text" in item:
+            raise StudioError(422, "source_text is immutable; revise the source script through canonical apply")
+        changes[line_id] = _line_update_text(item.get("translated_text"), line_id)
 
     path = _narration_artifact_path(project_dir)
     with _LOCK:
@@ -1909,17 +2356,15 @@ def save_narration_translations(project_dir: Path, payload: dict) -> dict:
             _line_texts(raw, artifact)[1]
             for line_id, raw in known.items()
             if line_id not in changes
-        ) or any(bool(target) for _source, target in changes.values())
+        ) or any(bool(target) for target in changes.values())
         if not target_language and remaining_translation:
             raise StudioError(
                 422,
                 "target_language is required while any line carries a translation",
             )
 
-        for line_id, (source_text, translated_text) in changes.items():
+        for line_id, translated_text in changes.items():
             raw = known[line_id]
-            if source_text is not None:
-                raw["source_text"] = source_text
             if translated_text:
                 raw["translated_text"] = translated_text
             else:
@@ -1938,7 +2383,31 @@ def save_narration_translations(project_dir: Path, payload: dict) -> dict:
         encoded = json.dumps(artifact, indent=2, ensure_ascii=False).encode("utf-8")
         if len(encoded) > MAX_NARRATION_ARTIFACT_BYTES:
             raise StudioError(413, "updated narration artifact is too large")
+        checkpoint_path = Path(project_dir) / "checkpoint_narration_lines.json"
+        checkpoint = _load_json_limited(checkpoint_path, MAX_CHECKPOINT_BYTES)
+        if isinstance(checkpoint, dict) and checkpoint.get("human_approved") is True:
+            raise StudioError(409, "narration is already approved; a translation revision requires explicit canonical apply and a new review")
         _atomic_write_bytes(path, encoded)
+        if isinstance(checkpoint, dict) and checkpoint.get("pipeline_type") == "openmontage-studio":
+            from lib.checkpoint import CheckpointValidationError, write_checkpoint
+            checkpoint_artifacts = dict(checkpoint.get("artifacts") or {})
+            checkpoint_artifacts[NARRATION_STAGE] = artifact
+            metadata = dict(checkpoint.get("metadata") or {})
+            metadata["stale"] = True
+            metadata["stale_reason"] = "reviewed translation saved; narration review fingerprint changed"
+            try:
+                write_checkpoint(
+                    Path(project_dir).parent, Path(project_dir).name, NARRATION_STAGE,
+                    "awaiting_human", checkpoint_artifacts,
+                    pipeline_type="openmontage-studio",
+                    style_playbook=checkpoint.get("style_playbook"),
+                    checkpoint_policy=checkpoint.get("checkpoint_policy") or "guided",
+                    human_approval_required=True, human_approved=False,
+                    review=checkpoint.get("review"), cost_snapshot=checkpoint.get("cost_snapshot"),
+                    metadata=metadata,
+                )
+            except (CheckpointValidationError, OSError, ValueError) as exc:
+                raise StudioError(409, f"translation saved but its review checkpoint could not be synchronized: {exc}") from exc
         result = get_narration(project_dir)
     result["saved_line_ids"] = sorted(changes)
     return result
@@ -1985,13 +2454,6 @@ def _validate_narration_readiness(project_dir: Path, checkpoint: dict) -> None:
         if not isinstance(raw, dict):
             continue
         line_id = str(raw.get("line_id") or "")
-        if not str(raw.get("translated_text") or "").strip():
-            missing.append(f"{line_id}: reviewed Sinhala translation")
-            continue
-        line_language = str(raw.get("language") or artifact.get("target_language") or "").lower()
-        if line_language and line_language not in {"si", "sinhala", "sinhala (si)"}:
-            missing.append(f"{line_id}: Sinhala narration language")
-            continue
         index = _load_line_index(Path(project_dir), line_id)
         take_id = index.get("selected_take_id")
         selected = next((take for take in index.get("takes", []) if take.get("take_id") == take_id), None)
@@ -2002,7 +2464,21 @@ def _validate_narration_readiness(project_dir: Path, checkpoint: dict) -> None:
         )
         if not selected or selected.get("kind") != "synthetic":
             missing.append(f"{line_id}: selected AI33 take")
-        elif not has_words:
+            continue
+        provenance = selected.get("provenance") if isinstance(selected.get("provenance"), dict) else {}
+        generation_language = provenance.get("generation_language") or (
+            "translation" if selected.get("language") and selected.get("language") != (raw.get("source_language") or artifact.get("source_language")) else "source"
+        )
+        selected_text = raw.get("source_text") if generation_language == "source" else raw.get("translated_text")
+        if not str(selected_text or "").strip():
+            missing.append(f"{line_id}: reviewed {generation_language} text")
+            continue
+        if generation_language == "translation":
+            line_language = str(raw.get("language") or artifact.get("target_language") or selected.get("language") or "").lower()
+            if line_language and line_language not in {"si", "sinhala", "sinhala (si)"}:
+                missing.append(f"{line_id}: reviewed target narration language")
+                continue
+        if not has_words:
             missing.append(f"{line_id}: word-timed transcript")
         elif selected.get("provenance", {}).get("provider") != "ai33":
             missing.append(f"{line_id}: AI33 provenance")
@@ -2142,23 +2618,24 @@ def _canonical_stage_artifact_digests(project_dir: Path, stage: str, artifacts: 
     names = set(STAGE_ARTIFACTS.get(stage, []))
     if isinstance(artifacts, dict):
         names.update(artifacts.keys())
-    if stage != NARRATION_STAGE and NARRATION_STAGE not in names:
-        return bound
-    path = _narration_artifact_path(project_dir)
-    record: dict[str, Any] = {
-        "artifact": NARRATION_STAGE,
-        "path": f"artifacts/{NARRATION_ARTIFACT_FILENAME}",
-    }
-    try:
-        if path.is_file() and path.stat().st_size <= MAX_FINGERPRINT_FILE_BYTES:
-            record["sha256"] = _file_sha256(path)
-        elif path.is_file():
-            record["oversize"] = True
-        else:
-            record["missing"] = True
-    except OSError:
-        record["unreadable"] = True
-    bound.append(record)
+    for name in sorted(names):
+        path = Path(project_dir) / "artifacts" / f"{name}.json"
+        record: dict[str, Any] = {
+            "artifact": name,
+            "path": f"artifacts/{name}.json",
+        }
+        try:
+            if path.is_file() and path.stat().st_size <= MAX_FINGERPRINT_FILE_BYTES:
+                record["sha256"] = _file_sha256(path)
+            elif path.is_file():
+                record["oversize"] = True
+            elif name in (artifacts or {}):
+                record["missing"] = True
+            else:
+                continue
+        except OSError:
+            record["unreadable"] = True
+        bound.append(record)
     return bound
 
 
@@ -2248,16 +2725,42 @@ def _gate_log_entry(
     feedback: str,
     actor: str,
     fingerprint: str,
+    *,
+    project_id: str = "",
+    documents: Optional[list[dict]] = None,
+    artifacts: Optional[list[dict]] = None,
 ) -> dict:
-    return {
+    entry = {
         "decided_at": _now_iso(),
+        "project_id": project_id,
         "stage": stage,
         "action": action,
         "checkpoint_status": status,
         "feedback": feedback,
         "actor": actor,
         "review_fingerprint": fingerprint,
+        "documents": documents or [],
+        "artifacts": artifacts or [],
     }
+    if action == "approve":
+        entry["receipt_type"] = "backlot-studio-approval-v1"
+    return entry
+
+
+def _approved_artifact_records(project_dir: Path, stage: str, artifacts: dict) -> list[dict]:
+    records: list[dict] = []
+    for name, value in artifacts.items():
+        if not isinstance(value, dict):
+            continue
+        record = {"name": name, "sha256": _canonical_json_digest(value)}
+        path = Path(project_dir) / "artifacts" / f"{name}.json"
+        if path.is_file():
+            current = _load_json_limited(path, MAX_ARTIFACT_PREVIEW_BYTES)
+            if isinstance(current, dict):
+                record["sha256"] = _canonical_json_digest(current)
+                record["file_sha256"] = _file_sha256(path)
+        records.append(record)
+    return records
 
 
 def record_gate_decision(
@@ -2303,8 +2806,31 @@ def record_gate_decision(
                 "since the page loaded; reload and review again",
             )
 
+        bound_documents = _bound_documents(project_dir, stage, checkpoint)
+        if action == "approve" and pipeline_type == "openmontage-studio":
+            bound_document = next((item for item in bound_documents if item.get("doc_id")), None)
+            if not bound_document:
+                raise StudioError(409, "a versioned Studio document must be loaded and reviewed before approval")
+            manifest = _read_doc_manifest(project_dir, str(bound_document["doc_id"]))
+            latest = next((item for item in (manifest or {}).get("versions", []) if item.get("version") == bound_document.get("latest_version")), None)
+            if not latest or latest.get("projection_status") != "synchronized":
+                raise StudioError(409, "the reviewed document projection must be synchronized with canonical JSON before approval")
+            for name, value in (checkpoint.get("artifacts") or {}).items():
+                if not isinstance(value, dict):
+                    continue
+                path = Path(project_dir) / "artifacts" / f"{name}.json"
+                standalone = _load_json_limited(path, MAX_ARTIFACT_PREVIEW_BYTES)
+                if isinstance(standalone, dict) and standalone != value:
+                    raise StudioError(
+                        409,
+                        f"canonical artifact {name} changed since review; reload the latest revision before approval",
+                    )
         if action == "request_changes":
-            entry = _gate_log_entry(stage, action, "awaiting_human", feedback, actor, fingerprint)
+            entry = _gate_log_entry(
+                stage, action, "awaiting_human", feedback, actor, fingerprint,
+                project_id=Path(project_dir).name, documents=bound_documents,
+                artifacts=_approved_artifact_records(Path(project_dir), stage, checkpoint.get("artifacts") or {}),
+            )
             _append_gate_log(project_dir, entry)
             return {
                 "stage": stage,
@@ -2341,6 +2867,8 @@ def record_gate_decision(
         metadata = checkpoint.get("metadata")
         metadata = dict(metadata) if isinstance(metadata, dict) else {}
         metadata["approval_recorded_via"] = "backlot-studio gate decision"
+        for key in ("stale", "stale_reason", "stale_cause", "stale_document"):
+            metadata.pop(key, None)
         try:
             path = write_checkpoint(
                 Path(project_dir).parent,
@@ -2362,17 +2890,66 @@ def record_gate_decision(
         except (OSError, ValueError) as exc:
             raise StudioError(500, f"checkpoint write failed: {exc}") from exc
 
-        entry = _gate_log_entry(stage, action, "completed", feedback, actor, fingerprint)
+        for name, value in updated.items():
+            if isinstance(value, dict):
+                _atomic_write_json(Path(project_dir) / "artifacts" / f"{name}.json", value)
+        approved_documents = bound_documents
+        if stage == "proposal":
+            proposal_name = next((name for name in STAGE_ARTIFACTS.get(stage, []) if name in updated), "proposal_packet")
+            projection = _artifact_markdown(proposal_name, updated[proposal_name])
+            bound = next((item for item in bound_documents if item.get("doc_id")), None)
+            if bound and projection:
+                saved_proposal = save_document(project_dir, str(bound["doc_id"]), {
+                    "content": projection,
+                    "title": "Proposal",
+                    "kind": "proposal",
+                    "note": "readable projection re-derived after Studio approval",
+                    "artifact": updated[proposal_name],
+                    "expected_version": bound.get("latest_version"),
+                    "expected_sha256": bound.get("sha256"),
+                }, _system_rederivation=True)
+                approved_documents = _bound_documents(project_dir, stage, _load_checkpoint_file(project_dir, stage))
+                bound_document = next((item for item in approved_documents if item.get("doc_id") == bound["doc_id"]), None)
+                if bound_document:
+                    approved_documents = [dict(item, latest_version=saved_proposal["version"], sha256=saved_proposal["sha256"]) if item.get("doc_id") == bound["doc_id"] else item for item in approved_documents]
+        artifact_records = _approved_artifact_records(Path(project_dir), stage, updated)
+        entry = _gate_log_entry(
+            stage, action, "completed", feedback, actor, fingerprint,
+            project_id=Path(project_dir).name, documents=approved_documents,
+            artifacts=artifact_records,
+        )
         entry["checkpoint_file"] = Path(path).name
+        entry["approved_fingerprint"] = checkpoint_fingerprint(_load_checkpoint_file(project_dir, stage), project_dir)
+        bound_document = next((item for item in approved_documents if item.get("doc_id")), None)
+        document = None
+        if bound_document:
+            document = dict(bound_document)
+            document["version"] = bound_document.get("latest_version")
+        artifact = next((item for item in artifact_records if item.get("name")), None)
+        receipt = dict(entry)
+        receipt["document"] = document
+        receipt["artifact"] = artifact
+        material = json.dumps(receipt, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        receipt["receipt_id"] = _sha256(material)
+        entry["receipt_id"] = receipt["receipt_id"]
+        entry["document"] = document
+        entry["artifact"] = artifact
         _append_gate_log(project_dir, entry)
+        _append_projection_invalidation(project_dir, {
+            "kind": "approval_recorded", "project_id": Path(project_dir).name,
+            "stage": stage, "receipt_id": receipt["receipt_id"],
+            "checkpoint_timestamp": (_load_checkpoint_file(project_dir, stage) or {}).get("timestamp"),
+            "recorded_at": entry["decided_at"],
+        })
         return {
             "stage": stage,
             "action": action,
             "status": "completed",
             "human_approved": True,
-            "timestamp": _now_iso(),
+            "timestamp": entry["decided_at"],
             "review_fingerprint": fingerprint,
             "gate_log": entry,
+            "receipt": receipt,
         }
 
 # ---------------------------------------------------------------------------
@@ -2434,11 +3011,20 @@ def _progress_document_ref(doc_id: str, manifest: Optional[dict]) -> dict:
     latest = manifest.get("latest_version") or 0
     version = int(latest) if isinstance(latest, int) and not isinstance(latest, bool) else 0
     updated = manifest.get("updated_at")
+    latest_entry = next(
+        (v for v in (manifest.get("versions") or [])
+         if isinstance(v, dict) and v.get("version") == version),
+        {},
+    )
     return {
         "doc_id": doc_id,
         "title": title,
         "kind": _clip_text(manifest.get("kind") or "doc", MAX_KIND_CHARS),
+        "canonical_stage": _document_stage(doc_id, manifest),
         "latest_version": max(0, version),
+        "latest_sha256": latest_entry.get("sha256"),
+        "projection_status": latest_entry.get("projection_status") or "draft",
+        "artifact_digest": latest_entry.get("artifact_digest"),
         "updated_at": _clip_text(updated, MAX_TIME_CHARS) or None,
         "available": version > 0,
     }
@@ -2526,8 +3112,68 @@ def _resolve_checkpoint_artifact(project_dir: Path, value: Any) -> tuple[Any, bo
     return value, False
 
 
+def _artifact_markdown(name: str, artifact: dict) -> str:
+    lines: list[str] = []
+    title = artifact.get("title")
+    if isinstance(title, str) and title.strip():
+        lines.extend([f"# {title.strip()}", ""])
+    if name == "script":
+        total = artifact.get("total_duration_seconds")
+        if isinstance(total, (int, float)) and not isinstance(total, bool):
+            lines.extend([f"**Duration:** {total} seconds", ""])
+        for section in artifact.get("sections") or []:
+            if not isinstance(section, dict):
+                continue
+            label = section.get("label") or section.get("id") or "Section"
+            lines.extend([f"## {label}", ""])
+            text = section.get("text")
+            if isinstance(text, str) and text.strip():
+                lines.extend([text.strip(), ""])
+            source_ref = section.get("source_ref")
+            if isinstance(source_ref, str) and source_ref.strip():
+                lines.extend([f"**Source:** `{source_ref.strip()}`", ""])
+    elif name == "narration_lines":
+        source_language = artifact.get("source_language")
+        target_language = artifact.get("target_language")
+        lines.extend([f"**Source language:** {source_language or 'en'}", ""])
+        if target_language:
+            lines.extend([f"**Translation language:** {target_language}", ""])
+        for line in artifact.get("lines") or []:
+            if not isinstance(line, dict):
+                continue
+            line_id = line.get("line_id") or "line"
+            lines.extend([f"## `{line_id}`", ""])
+            source_text = line.get("source_text")
+            if isinstance(source_text, str) and source_text.strip():
+                lines.extend([f"**Source (read-only):** {source_text.strip()}", ""])
+            translated_text = line.get("translated_text")
+            if isinstance(translated_text, str) and translated_text.strip():
+                lines.extend([f"**Reviewed translation:** {translated_text.strip()}", ""])
+    elif name == "proposal_packet":
+        selected = artifact.get("selected_concept")
+        selected_id = selected.get("concept_id") if isinstance(selected, dict) else None
+        for concept in artifact.get("concept_options") or []:
+            if not isinstance(concept, dict):
+                continue
+            suffix = " — selected" if concept.get("id") == selected_id else ""
+            lines.extend([f"## {concept.get('title') or concept.get('id')}{suffix}", ""])
+            for key, label in (("hook", "Hook"), ("core_message", "Core message"), ("visual_approach", "Visual approach")):
+                value = concept.get(key)
+                if isinstance(value, str) and value.strip():
+                    lines.extend([f"**{label}:** {value.strip()}", ""])
+        approval = artifact.get("approval")
+        if isinstance(approval, dict) and approval.get("status"):
+            lines.extend([f"**Approval:** {approval['status']}", ""])
+    projection = "\n".join(lines).strip()
+    encoded = projection.encode("utf-8")
+    if len(encoded) > MAX_ARTIFACT_MARKDOWN_CHARS:
+        projection = encoded[:MAX_ARTIFACT_MARKDOWN_CHARS].decode("utf-8", errors="ignore")
+        projection += "\n\n[Projection truncated for display. The complete canonical JSON is preserved in this version's JSON sidecar.]"
+    return projection
+
+
 def _artifact_preview(name: str, artifact: Any) -> dict:
-    """A bounded title/summary/counts view of one artifact (never the full JSON)."""
+    """A bounded title/summary/counts/readable view of one artifact."""
     preview: dict[str, Any] = {"name": name, "label": _artifact_label(name)}
     if isinstance(artifact, str):
         preview["source"] = "path"
@@ -2644,6 +3290,10 @@ def _artifact_preview(name: str, artifact: Any) -> dict:
         add_count("entries", artifact.get("entries"))
     if counts:
         preview["counts"] = counts
+    markdown = _artifact_markdown(name, artifact)
+    if markdown:
+        preview["markdown"] = markdown
+    preview["sha256"] = _canonical_json_digest(artifact)
     return preview
 
 
@@ -2808,6 +3458,67 @@ def _next_action_text(stages: list[dict], awaiting: Optional[dict]) -> str:
     )
 
 
+def _latest_approval_receipt(project_dir: Path, stage: str) -> Optional[dict]:
+    entries = [
+        entry for entry in read_gate_log(project_dir, limit=200)
+        if entry.get("stage") == stage and entry.get("action") == "approve" and entry.get("receipt_id")
+    ]
+    return entries[-1] if entries else None
+
+
+def _receipt_is_current(
+    project_dir: Path,
+    stage: str,
+    checkpoint: Optional[dict],
+    receipt: Optional[dict],
+    standalone: dict[str, Any],
+) -> bool:
+    if not isinstance(receipt, dict) or not isinstance(checkpoint, dict):
+        return False
+    if checkpoint.get("status") != "completed" or checkpoint.get("human_approved") is not True:
+        return False
+    approved_fingerprint = receipt.get("approved_fingerprint")
+    if not approved_fingerprint or checkpoint_fingerprint(checkpoint, project_dir) != approved_fingerprint:
+        return False
+    current_documents = {
+        item.get("doc_id"): item for item in _bound_documents(project_dir, stage, checkpoint)
+    }
+    for bound in receipt.get("documents") or []:
+        if not isinstance(bound, dict):
+            return False
+        current = current_documents.get(bound.get("doc_id"))
+        if not current or current.get("latest_version") != bound.get("latest_version") or current.get("sha256") != bound.get("sha256"):
+            return False
+    artifacts = checkpoint.get("artifacts") if isinstance(checkpoint.get("artifacts"), dict) else {}
+    for bound in receipt.get("artifacts") or []:
+        if not isinstance(bound, dict):
+            return False
+        name = bound.get("name")
+        current = standalone.get(name) or artifacts.get(name)
+        if not isinstance(current, dict) or _canonical_json_digest(current) != bound.get("sha256"):
+            return False
+    return True
+
+
+def approval_is_current(project_dir: Path, stage: str, checkpoint: Optional[dict] = None) -> bool:
+    project_dir = Path(project_dir)
+    checkpoint = checkpoint or _load_checkpoint_file(project_dir, stage)
+    if not isinstance(checkpoint, dict) or checkpoint.get("status") != "completed" or checkpoint.get("human_approved") is not True:
+        return False
+    metadata = checkpoint.get("metadata") if isinstance(checkpoint.get("metadata"), dict) else {}
+    if metadata.get("stale") is True or _active_projection_invalidation(project_dir, stage, checkpoint):
+        return False
+    receipt = _latest_approval_receipt(project_dir, stage)
+    if not receipt:
+        return True
+    standalone: dict[str, Any] = {}
+    for name in STAGE_ARTIFACTS.get(stage, []):
+        artifact = _load_json_limited(project_dir / "artifacts" / f"{name}.json", MAX_ARTIFACT_PREVIEW_BYTES)
+        if isinstance(artifact, dict):
+            standalone[name] = artifact
+    return _receipt_is_current(project_dir, stage, checkpoint, receipt, standalone)
+
+
 def get_progress(project_dir: Path) -> dict:
     """Manifest-derived step tracker with small artifact/document summaries.
 
@@ -2838,49 +3549,66 @@ def get_progress(project_dir: Path) -> dict:
         if not produces and name in STAGE_ARTIFACTS:
             produces = list(STAGE_ARTIFACTS[name])
         completed = status == "completed"
-        approved = completed and bool(
-            isinstance(checkpoint, dict) and checkpoint.get("human_approved")
+        receipt = _latest_approval_receipt(project_dir, name) if pipeline_type == "openmontage-studio" else None
+        receipt_current = _receipt_is_current(project_dir, name, checkpoint, receipt, standalone)
+        checkpoint_metadata = checkpoint.get("metadata") if isinstance(checkpoint, dict) and isinstance(checkpoint.get("metadata"), dict) else {}
+        projection_invalidation = _active_projection_invalidation(project_dir, name, checkpoint) if isinstance(checkpoint, dict) else None
+        checkpoint_stale = checkpoint_metadata.get("stale") is True or bool(projection_invalidation)
+        legacy_approval = (
+            pipeline_type == "openmontage-studio"
+            and completed
+            and isinstance(checkpoint, dict)
+            and checkpoint.get("human_approved") is True
+            and not receipt
+            and not checkpoint_stale
         )
-        awaiting_review = status == "awaiting_human"
+        approved = completed and (
+            approval_is_current(project_dir, name, checkpoint)
+            if pipeline_type == "openmontage-studio"
+            else bool(isinstance(checkpoint, dict) and checkpoint.get("human_approved"))
+        )
+        optional_not_selected = checkpoint_metadata.get("optional_branch") == "not_selected" and completed
+        if optional_not_selected:
+            approval_status = "not_selected"
+        elif approved:
+            approval_status = "approved" if receipt_current else "legacy"
+        elif receipt or checkpoint_stale:
+            approval_status = "stale"
+        else:
+            approval_status = "pending"
+        awaiting_review = not optional_not_selected and (status == "awaiting_human" or (
+            pipeline_type == "openmontage-studio" and completed and not approved
+        ))
         if awaiting_review and awaiting_stage is None:
             awaiting_stage = name
-        if status != "completed" and active_stage is None:
+        if status != "completed" and not optional_not_selected and active_stage is None:
             active_stage = name
 
         artifact_previews: list[dict] = []
         for artifact_name in produces:
             if len(artifact_previews) >= MAX_STAGE_ARTIFACTS:
                 break
-            if artifact_name in artifacts_map:
+            resolved = None
+            if artifact_name in standalone:
+                resolved = standalone[artifact_name]
+            elif artifact_name in artifacts_map:
                 raw = artifacts_map[artifact_name]
                 resolved, _ = _resolve_checkpoint_artifact(project_dir, raw)
-                if isinstance(resolved, dict):
-                    preview = _artifact_preview(artifact_name, resolved)
-                    preview["available"] = True
-                elif isinstance(raw, str):
-                    # A path reference: shown, but its content is not exposed.
-                    preview = {
-                        "name": artifact_name,
-                        "label": _artifact_label(artifact_name),
-                        "source": "path",
-                        "available": False,
-                    }
-                else:
-                    preview = _artifact_preview(artifact_name, resolved)
-                    preview["available"] = False
-                artifact_previews.append(preview)
-            elif artifact_name in standalone:
-                # A standalone artifacts/<name>.json exists even when the
-                # checkpoint embedded only a path (or nothing yet).
-                preview = _artifact_preview(artifact_name, standalone[artifact_name])
+            if isinstance(resolved, dict):
+                preview = _artifact_preview(artifact_name, resolved)
                 preview["available"] = True
-                artifact_previews.append(preview)
-            else:
-                artifact_previews.append({
+                preview["source"] = "standalone" if artifact_name in standalone else "checkpoint"
+            elif artifact_name in artifacts_map and isinstance(artifacts_map[artifact_name], str):
+                preview = {
                     "name": artifact_name,
                     "label": _artifact_label(artifact_name),
+                    "source": "path",
                     "available": False,
-                })
+                }
+            else:
+                preview = _artifact_preview(artifact_name, resolved)
+                preview["available"] = False
+            artifact_previews.append(preview)
 
         stage_view: dict[str, Any] = {
             "name": name,
@@ -2893,6 +3621,8 @@ def get_progress(project_dir: Path) -> dict:
             "status": status,
             "completed": completed,
             "approved": approved,
+            "approval_status": approval_status,
+            "approval_receipt": receipt,
             "awaiting_review": awaiting_review,
             "awaiting_human": status == "awaiting_human",
             "produces": produces,

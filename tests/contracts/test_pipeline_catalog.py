@@ -45,8 +45,13 @@ def test_openmontage_studio_prepares_approved_narration_before_scene_planning() 
     scene_plan = next(stage for stage in manifest["stages"] if stage["name"] == "scene_plan")
     assert narration["required_artifacts_in"] == ["script"]
     assert narration["human_approval_default"] is True
+    assert narration["optional"] is True
     assert {"tts_selector", "transcriber"}.issubset(set(narration["tools_available"]))
-    assert "narration_lines" in scene_plan["required_artifacts_in"]
+    assert "narration_lines" in scene_plan["optional_artifacts_in"]
+    assert "narration_lines" not in scene_plan["required_artifacts_in"]
+    script = next(stage for stage in manifest["stages"] if stage["name"] == "script")
+    assert "llm_selector" not in script["tools_available"]
+    assert "a6_llm" not in script["tools_available"]
 
 
 @pytest.mark.parametrize("name", PIPELINE_NAMES)

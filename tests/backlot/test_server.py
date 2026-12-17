@@ -219,7 +219,7 @@ class TestBacklotServerApi:
                  "line_ids": ["s01-l001-en"], "expected_digest": digest})
         assert response.status_code == 422
 
-    def test_ai33_batch_transcribes_and_selects_generated_take(self, client, projects_root, monkeypatch, tmp_path):
+    def test_ai33_translation_batch_transcribes_and_selects_generated_take(self, client, projects_root, monkeypatch, tmp_path):
         from tools.audio.ai33_tts import AI33TTS
         from tools.audio.tts_selector import TTSSelector
         from tools.analysis.transcriber import Transcriber
@@ -230,32 +230,162 @@ class TestBacklotServerApi:
         artifact = {"version": "1.0", "source_language": "en", "target_language": "si", "lines": [
             {"line_id": "s01-l001-en", "scene_id": "s01", "source_text": "Hello.", "translated_text": "හෙලෝ."},
         ]}
-        path = project / "artifacts" / "narration_lines.json"
-        path.write_text(json.dumps(artifact), encoding="utf-8")
-        digest = client.get("/api/studio/film/narration", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}).json()["artifact_digest"]
+        digest, settings, sample = self._mock_ai33_sample(
+            client, project, monkeypatch, tmp_path, artifact, generation_language="translation"
+        )
         audio_file = tmp_path / "voice.mp3"
         audio_file.write_bytes(b"mock AI33 bytes")
-        monkeypatch.setattr(AI33TTS, "execute", lambda self, payload: ToolResult(success=True, data={
-            "voices": [{"id": "clone_123", "name": "Narrator"}],
-        }))
-        monkeypatch.setattr(TTSSelector, "execute", lambda self, payload: ToolResult(success=True, data={
-            "output": str(audio_file), "voice_id": "clone_123", "voice_name": "Narrator",
-            "task_id": "task-1", "request_id": "request-1",
-        }))
+        calls = []
+        def generate(self, payload):
+            calls.append(payload)
+            return ToolResult(success=True, data={
+                "output": str(audio_file), "voice_id": "clone_123", "voice_name": "Narrator",
+                "task_id": "task-1", "request_id": "request-1",
+            })
+        monkeypatch.setattr(TTSSelector, "execute", generate)
         monkeypatch.setattr(Transcriber, "execute", lambda self, payload: ToolResult(success=True, data={
             "language": "si", "duration_seconds": 1.0,
             "segments": [{"start": 0, "end": 1, "text": "හෙලෝ", "words": [{"word": "හෙලෝ", "start": 0, "end": 1}]}],
         }))
         response = client.post("/api/studio/film/narration/voice-batch", headers={
             "X-Backlot-Token": local_guard.SESSION_TOKEN,
-        }, json={"confirmed": True, "voice_id": "clone_123", "voice_name": "Narrator",
-                 "line_ids": ["s01-l001-en"], "expected_digest": digest})
+        }, json={"confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+                 "line_ids": ["s01-l001-en"], "expected_digest": digest,
+                 "generation_language": "translation", "sample_approval": sample, "settings": settings,
+                 "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})
         assert response.status_code == 200, response.text
+        assert calls[-1]["text"] == "හෙලෝ."
         line = studio.get_narration(project)["lines"][0]
         selected = next(take for take in line["takes"] if take["take_id"] == line["selected_take_id"])
         assert selected["kind"] == "synthetic"
         assert selected["provenance"]["provider"] == "ai33"
         assert selected["transcript"]["segments"][0]["words"][0]["word"] == "හෙලෝ"
+
+    def test_ai33_batch_requires_exact_sample_settings_and_output_consent_before_provider(self, client, projects_root, monkeypatch):
+        from tools.audio.ai33_tts import AI33TTS
+
+        project = _make_project(projects_root, "film")
+        artifact = {"version": "1.0", "source_language": "en", "lines": [
+            {"line_id": "s01-l001", "scene_id": "s01", "source_text": "Hello."},
+        ]}
+        (project / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
+        digest = client.get("/api/studio/film/narration", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}).json()["artifact_digest"]
+        monkeypatch.setattr(AI33TTS, "execute", lambda self, payload: pytest.fail("provider must not run without exact consent"))
+
+        response = client.post("/api/studio/film/narration/voice-batch", headers={
+            "X-Backlot-Token": local_guard.SESSION_TOKEN,
+        }, json={"confirmed": True, "voice_id": "clone_123", "voice_name": "Narrator",
+                 "line_ids": ["s01-l001"], "expected_digest": digest})
+
+        assert response.status_code == 422
+        assert "sample" in response.json()["detail"]
+
+    def _mock_ai33_sample(self, client, project, monkeypatch, tmp_path, artifact, settings=None, generation_language="source"):
+        from tools.audio.ai33_tts import AI33TTS
+        from tools.audio.tts_selector import TTSSelector
+        from tools.analysis.transcriber import Transcriber
+        from tools.base_tool import ToolResult
+
+        (project / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
+        digest = client.get("/api/studio/film/narration", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}).json()["artifact_digest"]
+        audio_file = tmp_path / "sample.mp3"
+        audio_file.write_bytes(b"mock AI33 sample bytes")
+        monkeypatch.setattr(AI33TTS, "execute", lambda self, payload: ToolResult(success=True, data={
+            "voices": [{"id": "clone_123", "name": "Narrator"}],
+        }))
+        monkeypatch.setattr(TTSSelector, "execute", lambda self, payload: ToolResult(success=True, data={
+            "output": str(audio_file), "voice_id": "clone_123", "voice_name": "Narrator",
+            "task_id": "sample-task", "request_id": "sample-request",
+        }))
+        monkeypatch.setattr(Transcriber, "execute", lambda self, payload: ToolResult(success=True, data={
+            "language": "en", "duration_seconds": 1.0,
+            "segments": [{"start": 0, "end": 1, "text": artifact["lines"][0]["source_text" if generation_language == "source" else "translated_text"], "words": []}],
+        }))
+        settings = settings or {"speed": 1.0}
+        response = client.post("/api/studio/film/narration/voice-batch", headers={
+            "X-Backlot-Token": local_guard.SESSION_TOKEN,
+        }, json={"confirmed": True, "consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator",
+                 "line_ids": [artifact["lines"][0]["line_id"]], "expected_digest": digest,
+                 "generation_language": generation_language, "settings": settings,
+                 "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})
+        assert response.status_code == 200, response.text
+        take = response.json()["generated"][0]["take"]
+        return digest, settings, {
+            "line_id": artifact["lines"][0]["line_id"], "take_id": take["take_id"],
+            "sha256": take["sha256"], "reviewed": True,
+        }
+
+    def test_ai33_source_language_batch_uses_source_and_preserves_consented_settings(self, client, projects_root, monkeypatch, tmp_path):
+        from tools.audio.ai33_tts import AI33TTS
+        from tools.audio.tts_selector import TTSSelector
+        from tools.analysis.transcriber import Transcriber
+        from tools.base_tool import ToolResult
+        from backlot import studio
+
+        project = _make_project(projects_root, "film")
+        artifact = {"version": "1.0", "source_language": "en", "lines": [
+            {"line_id": "s01-l001", "scene_id": "s01", "source_text": "Hello source."},
+        ]}
+        settings = {"speed": 1.1}
+        digest, settings, sample = self._mock_ai33_sample(client, project, monkeypatch, tmp_path, artifact, settings)
+        audio_file = tmp_path / "voice.mp3"
+        audio_file.write_bytes(b"mock AI33 bytes")
+        calls = []
+        def generate(self, payload):
+            calls.append(payload)
+            return ToolResult(success=True, data={
+                "output": str(audio_file), "voice_id": "clone_123", "voice_name": "Narrator",
+                "task_id": "task-1", "request_id": "request-1",
+            })
+        monkeypatch.setattr(TTSSelector, "execute", generate)
+        monkeypatch.setattr(Transcriber, "execute", lambda self, payload: ToolResult(success=True, data={
+            "language": "en", "duration_seconds": 1.0,
+            "segments": [{"start": 0, "end": 1, "text": "Hello source.", "words": [{"word": "Hello", "start": 0, "end": 1}]}],
+        }))
+        response = client.post("/api/studio/film/narration/voice-batch", headers={
+            "X-Backlot-Token": local_guard.SESSION_TOKEN,
+        }, json={"confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+                 "line_ids": ["s01-l001"], "expected_digest": digest,
+                 "generation_language": "source", "sample_approval": sample, "settings": settings,
+                 "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})
+
+        assert response.status_code == 200, response.text
+        assert calls[0]["text"] == "Hello source."
+        assert calls[0]["speed"] == 1.1
+        consent = json.loads((project / "studio" / "narration_voice_consents.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        assert consent["generation_language"] == "source"
+        assert consent["sample_approval"]["take_id"] == sample["take_id"]
+        assert consent["settings"] == settings
+        assert consent["output_locations"] == {"takes_root": "narration_takes", "format": "mp3"}
+        assert consent["narration_revision"] == digest
+
+    def test_ai33_failure_stops_without_automatic_retry(self, client, projects_root, monkeypatch, tmp_path):
+        from tools.audio.ai33_tts import AI33TTS
+        from tools.audio.tts_selector import TTSSelector
+        from tools.base_tool import ToolResult
+
+        project = _make_project(projects_root, "film")
+        artifact = {"version": "1.0", "source_language": "en", "lines": [
+            {"line_id": "s01-l001", "scene_id": "s01", "source_text": "One."},
+            {"line_id": "s01-l002", "scene_id": "s01", "source_text": "Two."},
+        ]}
+        digest, settings, sample = self._mock_ai33_sample(client, project, monkeypatch, tmp_path, artifact)
+        calls = []
+        def fail_once(self, payload):
+            calls.append(payload)
+            return ToolResult(success=False, error="timeout; acceptance unknown")
+        monkeypatch.setattr(TTSSelector, "execute", fail_once)
+        response = client.post("/api/studio/film/narration/voice-batch", headers={
+            "X-Backlot-Token": local_guard.SESSION_TOKEN,
+        }, json={"confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+                 "line_ids": ["s01-l001", "s01-l002"], "expected_digest": digest,
+                 "generation_language": "source", "sample_approval": sample, "settings": settings,
+                 "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})
+
+        assert response.status_code == 200, response.text
+        assert len(calls) == 1
+        assert response.json()["stopped_after_failure"] is True
+        assert response.json()["generated"] == []
 
     def test_projects_shape_and_state(self, client, projects_root):
         _make_project(projects_root, "film")

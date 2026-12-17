@@ -7,6 +7,7 @@ checkpoints to resume pipelines and to present state at human checkpoints.
 from __future__ import annotations
 
 import json
+import os
 from functools import lru_cache
 from datetime import datetime, timezone
 from pathlib import Path
@@ -122,10 +123,40 @@ def _load_checkpoint_schema() -> dict[str, Any]:
         return json.load(f)
 
 
+def _optional_stage_not_selected(
+    pipeline_type: Optional[str],
+    stage: str,
+    status: str,
+    artifacts: dict[str, Any],
+    metadata: Any,
+) -> bool:
+    if (
+        status != "completed"
+        or artifacts
+        or not isinstance(metadata, dict)
+        or metadata.get("optional_branch") != "not_selected"
+    ):
+        return False
+    if not pipeline_type or pipeline_type == "unknown":
+        return False
+    from lib.pipeline_loader import load_pipeline_readonly
+    try:
+        manifest = load_pipeline_readonly(pipeline_type)
+    except Exception:
+        return False
+    return any(
+        item.get("name") == stage and item.get("optional") is True
+        for item in manifest.get("stages", [])
+        if isinstance(item, dict)
+    )
+
+
 def _validate_artifacts_for_stage(
     stage: str,
     status: str,
     artifacts: dict[str, Any],
+    *,
+    optional_not_selected: bool = False,
 ) -> None:
     # Valid stages come from the pipeline manifest (get_pipeline_stages), which
     # can declare stages beyond the 9 canonical ones (e.g. character-animation's
@@ -135,6 +166,7 @@ def _validate_artifacts_for_stage(
     required_artifact = CANONICAL_STAGE_ARTIFACTS.get(stage)
     if (
         required_artifact is not None
+        and not optional_not_selected
         and status in {"completed", "awaiting_human"}
         and required_artifact not in artifacts
     ):
@@ -172,7 +204,7 @@ def _validate_artifacts_for_stage(
             ) from exc
 
 
-def validate_checkpoint(checkpoint: dict[str, Any]) -> None:
+def validate_checkpoint(checkpoint: dict[str, Any], *, optional_not_selected: bool = False) -> None:
     """Validate checkpoint structure and canonical artifact payloads.
 
     Uses pipeline_type (if present) to resolve the valid stage list.
@@ -198,7 +230,12 @@ def validate_checkpoint(checkpoint: dict[str, Any]) -> None:
     if not isinstance(artifacts, dict):
         raise CheckpointValidationError("Checkpoint artifacts must be a dictionary")
 
-    _validate_artifacts_for_stage(stage, status, artifacts)
+    optional_not_selected = optional_not_selected or _optional_stage_not_selected(
+        pipeline_type, stage, status, artifacts, checkpoint.get("metadata")
+    )
+    _validate_artifacts_for_stage(
+        stage, status, artifacts, optional_not_selected=optional_not_selected
+    )
 
     try:
         jsonschema.validate(instance=checkpoint, schema=_load_checkpoint_schema())
@@ -302,6 +339,23 @@ def _stage_requires_approval(pipeline_type: Optional[str], stage: str) -> Option
     return get_stage_human_approval_default(manifest, stage)
 
 
+def _studio_prerequisite_is_stale(
+    pipeline_dir: Path,
+    project_id: str,
+    predecessor: str,
+    checkpoint: dict[str, Any],
+) -> bool:
+    if checkpoint.get("pipeline_type") != "openmontage-studio":
+        return False
+    try:
+        from backlot.studio import approval_is_current
+    except ImportError:
+        return False
+    return not approval_is_current(
+        pipeline_dir / project_id, predecessor, checkpoint
+    )
+
+
 def _enforce_stage_prerequisites(
     pipeline_dir: Path,
     project_id: str,
@@ -349,8 +403,23 @@ def _enforce_stage_prerequisites(
         if checkpoint.get("status") != "completed":
             incomplete.append(predecessor)
             continue
+        metadata = checkpoint.get("metadata")
+        if isinstance(metadata, dict) and metadata.get("stale") is True:
+            unapproved.append(predecessor)
+            continue
+        predecessor_artifacts = checkpoint.get("artifacts")
+        predecessor_artifacts = predecessor_artifacts if isinstance(predecessor_artifacts, dict) else {}
+        if _optional_stage_not_selected(
+            pipeline_type, predecessor, "completed", predecessor_artifacts, checkpoint.get("metadata")
+        ):
+            continue
         if _stage_requires_approval(pipeline_type, predecessor) and not checkpoint.get(
             "human_approved"
+        ):
+            unapproved.append(predecessor)
+            continue
+        if _stage_requires_approval(pipeline_type, predecessor) and _studio_prerequisite_is_stale(
+            pipeline_dir, project_id, predecessor, checkpoint
         ):
             unapproved.append(predecessor)
 
@@ -440,6 +509,40 @@ def _merge_decision_log(
         json.dump(existing, f, indent=2)
 
 
+def invalidate_checkpoint(
+    pipeline_dir: Path,
+    project_id: str,
+    stage: str,
+    *,
+    status: str = "in_progress",
+    reason: str,
+    cause: dict[str, Any],
+) -> Path:
+    """Archive and mark an existing downstream approval stale without advancing it."""
+    path = _checkpoint_path(pipeline_dir, project_id, stage)
+    with open(path, encoding="utf-8") as handle:
+        current = json.load(handle)
+    validate_checkpoint(current)
+    if current.get("status") != "completed":
+        raise CheckpointValidationError(f"Stage {stage!r} has no completed approval to invalidate")
+    metadata = dict(current.get("metadata") or {})
+    metadata["stale"] = True
+    metadata["stale_reason"] = reason
+    metadata["stale_cause"] = cause
+    updated = dict(current)
+    updated["status"] = status
+    updated["human_approved"] = False
+    updated["timestamp"] = datetime.now(timezone.utc).isoformat()
+    updated["metadata"] = metadata
+    validate_checkpoint(updated)
+    tmp_path = path.with_suffix(".json.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(updated, handle, indent=2)
+    _archive_superseded_checkpoint(path, stage)
+    os.replace(tmp_path, path)
+    return path
+
+
 def write_checkpoint(
     pipeline_dir: Path,
     project_id: str,
@@ -497,9 +600,12 @@ def write_checkpoint(
     # back-compat so in-flight and legacy projects keep resuming.
     manifest_gate = _stage_requires_approval(pipeline_type, stage)
     gated = bool(manifest_gate) or human_approval_required
+    optional_not_selected = _optional_stage_not_selected(
+        pipeline_type, stage, status, artifacts, metadata
+    )
     if gated:
         human_approval_required = True
-        if status == "completed" and not human_approved:
+        if status == "completed" and not human_approved and not optional_not_selected:
             gate_source = (
                 f"human_approval_default: true in the {pipeline_type!r} manifest"
                 if manifest_gate
@@ -564,7 +670,7 @@ def write_checkpoint(
                 else:
                     plan_or_top["decision_log_ref"] = log_ref
 
-    validate_checkpoint(checkpoint)
+    validate_checkpoint(checkpoint, optional_not_selected=optional_not_selected)
 
     # Reject invalid stage/artifact payloads before persisting their decisions.
     if "decision_log" in artifacts and isinstance(artifacts["decision_log"], dict):
@@ -582,7 +688,6 @@ def write_checkpoint(
     # Preserve run history: a superseded completed/awaiting_human checkpoint
     # is copied to history/ (stage versioning, gate audit trail, replay).
     _archive_superseded_checkpoint(path, stage)
-    import os
     os.replace(tmp_path, path)
 
     return path
@@ -636,11 +741,25 @@ def get_completed_stages(
     completed = []
     for stage in stages_to_check:
         cp = read_checkpoint(pipeline_dir, project_id, stage)
+        metadata = cp.get("metadata") if cp else None
         if (
             cp
             and cp.get("status") == "completed"
+            and not (isinstance(metadata, dict) and metadata.get("stale") is True)
             and (pipeline_type is None or cp.get("pipeline_type") == pipeline_type)
         ):
+            artifacts = cp.get("artifacts") if isinstance(cp.get("artifacts"), dict) else {}
+            if _optional_stage_not_selected(
+                pipeline_type, stage, "completed", artifacts, metadata
+            ):
+                completed.append(stage)
+                continue
+            if (
+                cp.get("pipeline_type") == "openmontage-studio"
+                and _stage_requires_approval(pipeline_type, stage)
+                and _studio_prerequisite_is_stale(pipeline_dir, project_id, stage, cp)
+            ):
+                continue
             completed.append(stage)
     return completed
 

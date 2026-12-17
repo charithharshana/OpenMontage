@@ -79,7 +79,7 @@ def test_approved_script_can_be_prepared_before_narration_stage(tmp_path):
     assert narration["editable"] is True
     assert narration["lines"][0]["script_section_id"] == "section-1"
     assert narration["lines"][0]["source_text"] == "Sunlight reaches the panel."
-    assert narration["lines"][0]["line_id"].startswith("section-1-l001-")
+    assert narration["lines"][0]["line_id"] == "section-1-l001"
     assert narration["lines"][0]["scene_id"] == "section-1"
 
 

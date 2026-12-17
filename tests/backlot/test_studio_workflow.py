@@ -1,0 +1,967 @@
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from backlot import studio
+from lib.checkpoint import write_checkpoint
+from tests.contracts.test_phase0_contracts import sample_artifact
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _script() -> dict:
+    return {
+        "version": "1.0",
+        "title": "Readable script",
+        "total_duration_seconds": 8,
+        "sections": [{
+            "id": "s01",
+            "text": "A readable source line.",
+            "start_seconds": 0,
+            "end_seconds": 8,
+            "source_ref": "dp_example",
+        }],
+    }
+
+
+def _write_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def _approve_stage_with_document(project: Path, stage: str, artifact_name: str, **kwargs) -> dict:
+    checkpoint = studio._load_checkpoint_file(project, stage)
+    artifact = checkpoint["artifacts"][artifact_name]
+    studio.save_document(project, stage, {
+        "content": studio._artifact_markdown(artifact_name, artifact),
+        "title": stage.replace("_", " ").title(), "kind": stage, "artifact": artifact,
+    })
+    checkpoint = studio._load_checkpoint_file(project, stage)
+    return studio.record_gate_decision(
+        project, stage, "approve", kwargs.pop("feedback", ""),
+        studio.checkpoint_fingerprint(checkpoint, project), **kwargs,
+    )
+
+
+def _openmontage_script_gate(project: Path) -> dict:
+    _write_json(project / "project.json", {
+        "project_id": project.name,
+        "pipeline_type": "openmontage-studio",
+        "title": "Film",
+    })
+    write_checkpoint(
+        project.parent, project.name, "research", "completed",
+        {"research_brief": sample_artifact("research_brief")},
+        pipeline_type="openmontage-studio",
+    )
+    proposal = sample_artifact("proposal_packet")
+    proposal["approval"] = {"status": "approved"}
+    proposal["production_plan"]["render_runtime"] = "hyperframes"
+    write_checkpoint(
+        project.parent, project.name, "proposal", "completed",
+        {"proposal_packet": proposal}, pipeline_type="openmontage-studio",
+        human_approved=True,
+    )
+    script = _script()
+    write_checkpoint(
+        project.parent, project.name, "script", "awaiting_human",
+        {"script": script}, pipeline_type="openmontage-studio",
+    )
+    return script
+
+
+def test_studio_javascript_parses() -> None:
+    source = (REPO_ROOT / "backlot" / "ui" / "studio.js").read_text(encoding="utf-8")
+    result = subprocess.run(
+        ["node", "--input-type=module", "--check"],
+        input=source.encode("utf-8"),
+        capture_output=True,
+        cwd=REPO_ROOT,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+
+
+def test_studio_mocked_vertical_slice_boots_and_renders_workspace() -> None:
+    result = subprocess.run(
+        ["node", str(REPO_ROOT / "tests" / "backlot" / "studio_ui_harness.mjs")],
+        capture_output=True,
+        cwd=REPO_ROOT,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+
+
+def test_approved_fingerprint_is_reproducible_from_approved_state(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script),
+        "title": "Script", "kind": "script", "artifact": script,
+    })
+    checkpoint = studio._load_checkpoint_file(project, "script")
+    result = studio.record_gate_decision(
+        project, "script", "approve", "", studio.checkpoint_fingerprint(checkpoint, project)
+    )
+
+    approved = studio._load_checkpoint_file(project, "script")
+    assert result["receipt"]["approved_fingerprint"] == studio.checkpoint_fingerprint(approved, project)
+    assert result["receipt"]["approved_fingerprint"] == studio.checkpoint_fingerprint(dict(approved), project)
+
+
+def test_source_language_narration_can_be_approved_without_translation(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    _approve_stage_with_document(project, "script", "script")
+    artifact = {"version": "1.0", "source_language": "en", "lines": [{
+        "line_id": "s01-l001", "scene_id": "s01", "source_text": "A readable source line.",
+    }]}
+    _write_json(project / "artifacts" / "narration_lines.json", artifact)
+    write_checkpoint(
+        project.parent, project.name, "narration_lines", "awaiting_human",
+        {"narration_lines": artifact}, pipeline_type="openmontage-studio",
+        metadata={"optional_branch": "selected"},
+    )
+    checkpoint = studio._load_checkpoint_file(project, "narration_lines")
+    take_path = project / "narration_takes" / "s01-l001" / "take-source.mp3"
+    take_path.parent.mkdir(parents=True, exist_ok=True)
+    take_path.write_bytes(b"mock source narration")
+    take_digest = studio._file_sha256(take_path)
+    _write_json(project / "narration_takes" / "s01-l001" / "index.json", {
+        "line_id": "s01-l001", "selected_take_id": "take-source", "takes": [{
+            "take_id": "take-source", "file": "take-source.mp3", "kind": "synthetic",
+            "sha256": take_digest, "language": "en",
+            "provenance": {"provider": "ai33", "voice_id": "clone_123", "narration_digest": studio._narration_artifact_state(project)["digest"]},
+            "transcript": {"segments": [{"words": [{"word": "A", "start": 0, "end": 1}]}]},
+        }],
+    })
+    studio.save_document(project, "narration_lines", {
+        "content": studio._artifact_markdown("narration_lines", artifact),
+        "title": "Narration", "kind": "narration_lines", "artifact": artifact,
+    })
+
+    checkpoint = studio._load_checkpoint_file(project, "narration_lines")
+    result = studio.record_gate_decision(
+        project, "narration_lines", "approve", "", studio.checkpoint_fingerprint(checkpoint, project)
+    )
+
+    assert result["status"] == "completed"
+
+
+def test_first_agent_authored_document_is_candidate_not_synchronized(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    failed = studio._load_checkpoint_file(project, "script")
+    failed["status"] = "failed"
+    failed["artifacts"] = {}
+    _write_json(project / "checkpoint_script.json", failed)
+    script = _script()
+
+    document = studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script),
+        "title": "Script", "kind": "script", "artifact": script,
+    })
+
+    assert document["projection_status"] == "draft"
+    assert document["versions"][-1]["candidate_artifact_digest"] == studio._canonical_json_digest(script)
+    assert document["artifact_digest"] is None
+
+
+def test_translation_save_invalidates_stale_checkpoint_review(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    _approve_stage_with_document(project, "script", "script")
+    artifact = {"version": "1.0", "source_language": "en", "lines": [{
+        "line_id": "s01-l001", "scene_id": "s01", "source_text": "Original source.",
+    }]}
+    _write_json(project / "artifacts" / "narration_lines.json", artifact)
+    write_checkpoint(
+        project.parent, project.name, "narration_lines", "awaiting_human",
+        {"narration_lines": artifact}, pipeline_type="openmontage-studio",
+    )
+    digest = studio._narration_artifact_state(project)["digest"]
+
+    result = studio.save_narration_translations(project, {
+        "expected_digest": digest, "target_language": "si",
+        "lines": [{"line_id": "s01-l001", "translated_text": "Reviewed translation."}],
+    })
+
+    saved_checkpoint = studio._load_checkpoint_file(project, "narration_lines")
+    assert saved_checkpoint["artifacts"]["narration_lines"]["lines"][0]["translated_text"] == "Reviewed translation."
+    assert saved_checkpoint["status"] == "awaiting_human"
+    assert saved_checkpoint["human_approved"] is False
+
+
+def test_receipt_does_not_validate_a_different_completed_checkpoint(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script),
+        "title": "Script", "kind": "script", "artifact": script,
+    })
+    checkpoint = studio._load_checkpoint_file(project, "script")
+    result = studio.record_gate_decision(
+        project, "script", "approve", "", studio.checkpoint_fingerprint(checkpoint, project)
+    )
+    replaced = dict(checkpoint, timestamp="2030-01-01T00:00:00+00:00", status="completed", human_approved=True)
+    _write_json(project / "checkpoint_script.json", replaced)
+
+    stage = next(stage for stage in studio.get_progress(project)["stages"] if stage["name"] == "script")
+
+    assert result["receipt"]["approved_fingerprint"]
+    assert stage["approved"] is False
+    assert stage["approval_status"] == "stale"
+
+
+def test_proposal_apply_preserves_pending_approval_and_render_runtime(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    proposal_checkpoint = studio._load_checkpoint_file(project, "proposal")
+    proposal = json.loads(json.dumps(proposal_checkpoint["artifacts"]["proposal_packet"]))
+    proposal["approval"]["status"] = "pending"
+    proposal["production_plan"].pop("render_runtime", None)
+    write_checkpoint(
+        project.parent, project.name, "proposal", "awaiting_human",
+        {"proposal_packet": proposal}, pipeline_type="openmontage-studio",
+    )
+    document = studio.save_document(project, "proposal", {
+        "content": studio._artifact_markdown("proposal_packet", proposal),
+        "title": "Proposal", "kind": "proposal", "artifact": proposal,
+    })
+    revised = json.loads(json.dumps(proposal))
+    revised["approval"]["status"] = "approved"
+
+    result = studio.apply_document_artifact(project, "proposal", {
+        "expected_version": document["version"], "expected_sha256": document["sha256"],
+        "expected_artifact_digest": studio._canonical_json_digest(proposal),
+        "expected_candidate_digest": document["candidate_artifact"]["sha256"], "artifact": revised,
+    })
+
+    applied = result["checkpoint"]["artifacts"]["proposal_packet"]
+    assert applied["approval"]["status"] == "pending"
+    assert "render_runtime" not in applied["production_plan"]
+    assert result["checkpoint"]["status"] == "awaiting_human"
+
+
+def test_studio_approval_requires_synchronized_document_and_artifact_binding(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    checkpoint = studio._load_checkpoint_file(project, "script")
+
+    with pytest.raises(studio.StudioError, match="versioned Studio document"):
+        studio.record_gate_decision(
+            project, "script", "approve", "", studio.checkpoint_fingerprint(checkpoint, project)
+        )
+
+
+def test_receipt_id_covers_final_approved_fields(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script),
+        "title": "Script", "kind": "script", "artifact": script,
+    })
+    checkpoint = studio._load_checkpoint_file(project, "script")
+    result = studio.record_gate_decision(
+        project, "script", "approve", "", studio.checkpoint_fingerprint(checkpoint, project)
+    )
+    receipt = result["receipt"]
+    unsigned = {key: value for key, value in receipt.items() if key != "receipt_id"}
+    material = json.dumps(unsigned, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+
+    assert receipt["receipt_id"] == studio._sha256(material)
+    assert receipt["document"]["sha256"]
+    assert receipt["artifact"]["sha256"]
+
+
+def test_projection_edit_invalidates_legacy_approval_without_rewriting_checkpoint(tmp_path):
+    from lib.checkpoint import get_next_stage
+
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    proposal_checkpoint = studio._load_checkpoint_file(project, "proposal")
+    proposal = proposal_checkpoint["artifacts"]["proposal_packet"]
+    document = studio.save_document(project, "proposal", {
+        "content": "# Existing readable proposal history\n",
+        "title": "Proposal", "kind": "proposal", "artifact": proposal,
+    })
+    assert document["projection_status"] == "draft"
+    before = (project / "checkpoint_proposal.json").read_bytes()
+
+    studio.save_document(project, "proposal", {
+        "content": "# New unapplied projection draft\n", "title": "Proposal", "kind": "proposal",
+        "expected_version": document["version"], "expected_sha256": document["sha256"],
+    })
+
+    assert (project / "checkpoint_proposal.json").read_bytes() == before
+    stage = next(stage for stage in studio.get_progress(project)["stages"] if stage["name"] == "proposal")
+    assert stage["approval_status"] == "stale"
+    assert stage["approved"] is False
+    assert get_next_stage(project.parent, project.name, "openmontage-studio") == "proposal"
+
+
+def test_projection_is_lossless_and_first_draft_retains_candidate_json(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    failed = studio._load_checkpoint_file(project, "script")
+    failed["status"] = "failed"
+    failed["artifacts"] = {}
+    _write_json(project / "checkpoint_script.json", failed)
+    script = _script()
+    script["sections"][0]["delivery_cues"] = {"emphasis_words": ["readable"], "pause_after_seconds": 0.5}
+    script["metadata"] = {"nested": {"preserved": True}}
+
+    document = studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script),
+        "title": "Script", "kind": "script", "artifact": script,
+    })
+
+    assert document["projection_status"] == "draft"
+    assert document["candidate_artifact"]["artifact"] == script
+    assert document["candidate_artifact"]["sha256"] == studio._canonical_json_digest(script)
+    assert (project / "studio" / "documents" / "script" / document["candidate_artifact"]["file"]).is_file()
+
+
+def test_markdown_edit_preserves_prior_candidate_for_explicit_apply(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    failed = studio._load_checkpoint_file(project, "script")
+    failed["status"] = "failed"
+    failed["artifacts"] = {}
+    _write_json(project / "checkpoint_script.json", failed)
+    script = _script()
+    first = studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script),
+        "title": "Script", "kind": "script", "artifact": script,
+    })
+
+    edited = studio.save_document(project, "script", {
+        "content": "# Edited readable draft\n", "title": "Script", "kind": "script",
+        "expected_version": first["version"], "expected_sha256": first["sha256"],
+    })
+
+    assert edited["candidate_artifact"]["artifact"] == script
+    assert edited["candidate_artifact"]["sha256"] == studio._canonical_json_digest(script)
+    result = studio.apply_document_artifact(project, "script", {
+        "expected_version": edited["version"], "expected_sha256": edited["sha256"],
+        "expected_artifact_digest": None,
+        "expected_candidate_digest": edited["candidate_artifact"]["sha256"],
+        "artifact": edited["candidate_artifact"]["artifact"],
+    })
+    assert result["checkpoint"]["artifacts"]["script"] == script
+
+
+def test_large_artifact_projection_stays_bounded_with_lossless_sidecar(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    proposal = studio._load_checkpoint_file(project, "proposal")["artifacts"]["proposal_packet"]
+    proposal = json.loads(json.dumps(proposal))
+    proposal["production_plan"]["large_review_note"] = "x" * (studio.MAX_ARTIFACT_MARKDOWN_CHARS + 1000)
+
+    projection = studio._artifact_markdown("proposal_packet", proposal)
+    document = studio.save_document(project, "proposal", {
+        "content": projection, "title": "Proposal", "kind": "proposal", "artifact": proposal,
+    })
+
+    assert len(projection.encode("utf-8")) <= studio.MAX_ARTIFACT_MARKDOWN_CHARS
+    assert document["candidate_artifact"]["artifact"] == proposal
+
+
+def test_historical_document_version_uses_its_own_candidate_file(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    first_artifact = dict(script, title="First candidate")
+    first = studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", first_artifact),
+        "title": "Script", "kind": "script", "artifact": first_artifact,
+    })
+    second_artifact = dict(script, title="Second candidate")
+    studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", second_artifact),
+        "title": "Script", "kind": "script", "artifact": second_artifact,
+        "expected_version": first["version"], "expected_sha256": first["sha256"],
+    })
+
+    historical = studio.get_document(project, "script", version=first["version"])
+
+    assert historical["candidate_artifact"]["artifact"] == first_artifact
+    assert historical["candidate_artifact"]["file"] == first["candidate_artifact"]["file"]
+
+
+def test_apply_rejects_json_that_differs_from_saved_candidate(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    failed = studio._load_checkpoint_file(project, "script")
+    failed["status"] = "failed"
+    failed["artifacts"] = {}
+    _write_json(project / "checkpoint_script.json", failed)
+    candidate = _script()
+    document = studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", candidate),
+        "title": "Script", "kind": "script", "artifact": candidate,
+    })
+
+    with pytest.raises(studio.StudioError, match="candidate"):
+        studio.apply_document_artifact(project, "script", {
+            "expected_version": document["version"], "expected_sha256": document["sha256"],
+            "expected_artifact_digest": None,
+            "artifact": dict(candidate, title="Unreviewed replacement"),
+            "expected_candidate_digest": "0" * 64,
+        })
+
+
+def test_source_only_branch_can_be_selected_through_public_api(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    _approve_stage_with_document(project, "script", "script")
+
+    result = studio.select_narration_branch(project, "not_selected", actor="reviewer")
+
+    assert result["optional_branch"] == "not_selected"
+    checkpoint = studio._load_checkpoint_file(project, "narration_lines")
+    assert checkpoint["status"] == "completed"
+    assert checkpoint["human_approved"] is False
+    assert checkpoint["artifacts"] == {}
+    from lib.checkpoint import get_next_stage
+    assert get_next_stage(project.parent, project.name, "openmontage-studio") == "scene_plan"
+    stage = next(stage for stage in studio.get_progress(project)["stages"] if stage["name"] == "narration_lines")
+    assert stage["approval_status"] == "not_selected"
+    assert stage["awaiting_review"] is False
+
+
+def test_source_only_branch_cannot_replace_existing_narration(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    _approve_stage_with_document(project, "script", "script")
+    artifact = {"version": "1.0", "source_language": "en", "lines": [{
+        "line_id": "s01-l001", "scene_id": "s01", "source_text": "A readable source line.",
+    }]}
+    _write_json(project / "artifacts" / "narration_lines.json", artifact)
+
+    with pytest.raises(studio.StudioError, match="already exists"):
+        studio.select_narration_branch(project, "not_selected", actor="reviewer")
+
+
+def test_document_save_rejects_a_stale_base_version_without_writing(tmp_path):
+    first = studio.save_document(tmp_path, "script", {
+        "content": "# First\n", "title": "Script", "kind": "script",
+    })
+    studio.save_document(tmp_path, "script", {
+        "content": "# Concurrent\n", "title": "Script", "kind": "script",
+        "expected_version": first["version"], "expected_sha256": first["sha256"],
+    })
+
+    with pytest.raises(studio.StudioError) as caught:
+        studio.save_document(tmp_path, "script", {
+            "content": "# Lost update\n", "title": "Script", "kind": "script",
+            "expected_version": first["version"], "expected_sha256": first["sha256"],
+        })
+
+    assert caught.value.status_code == 409
+    current = studio.get_document(tmp_path, "script")
+    assert current["version"] == 2
+    assert current["source"] == "# Concurrent\n"
+
+
+def test_progress_uses_current_standalone_artifact_and_exposes_readable_script(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    current = dict(script, title="Current standalone title")
+    _write_json(project / "artifacts" / "script.json", current)
+    studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", current),
+        "title": "Readable script", "kind": "script",
+        "artifact": current,
+    })
+
+    progress = studio.get_progress(project)
+    stage = next(stage for stage in progress["stages"] if stage["name"] == "script")
+    artifact = next(item for item in stage["artifacts"] if item["name"] == "script")
+
+    assert artifact["available"] is True
+    assert artifact["title"] == "Current standalone title"
+    assert artifact["sha256"]
+    assert artifact["markdown"]
+    assert "A readable source line." in artifact["markdown"]
+    assert stage["documents"][0]["projection_status"] == "synchronized"
+
+
+def test_script_approval_receipt_persists_artifact_and_is_visible(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script),
+        "title": "Readable script", "kind": "script", "artifact": script,
+    })
+    checkpoint = studio._load_checkpoint_file(project, "script")
+    fingerprint = studio.checkpoint_fingerprint(checkpoint, project)
+
+    result = studio.record_gate_decision(
+        project, "script", "approve", "", fingerprint, actor="reviewer",
+    )
+
+    receipt = result["receipt"]
+    assert receipt["project_id"] == "film"
+    assert receipt["stage"] == "script"
+    assert receipt["actor"] == "reviewer"
+    assert receipt["document"]["doc_id"] == "script"
+    assert receipt["document"]["version"] == 1
+    assert receipt["document"]["sha256"]
+    assert receipt["artifact"]["name"] == "script"
+    assert receipt["artifact"]["sha256"]
+    assert receipt["review_fingerprint"] == fingerprint
+    assert receipt["receipt_id"]
+    saved = studio._load_checkpoint_file(project, "script")
+    assert saved["artifacts"]["script"] == script
+    assert (project / "artifacts" / "script.json").is_file()
+    progress = studio.get_progress(project)
+    stage = next(stage for stage in progress["stages"] if stage["name"] == "script")
+    assert stage["approval_receipt"]["receipt_id"] == receipt["receipt_id"]
+    assert studio.read_gate_log(project)[-1]["receipt_id"] == receipt["receipt_id"]
+
+
+def test_proposal_approval_receipt_matches_approved_artifact_and_projection(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    checkpoint = studio._load_checkpoint_file(project, "proposal")
+    proposal = checkpoint["artifacts"]["proposal_packet"]
+    proposal = json.loads(json.dumps(proposal))
+    proposal["approval"]["status"] = "pending"
+    write_checkpoint(
+        project.parent, project.name, "proposal", "awaiting_human",
+        {"proposal_packet": proposal}, pipeline_type="openmontage-studio",
+    )
+    checkpoint = studio._load_checkpoint_file(project, "proposal")
+    document = studio.save_document(project, "proposal", {
+        "content": studio._artifact_markdown("proposal_packet", proposal),
+        "title": "Proposal", "kind": "proposal", "artifact": proposal,
+    })
+    assert document["projection_status"] == "synchronized"
+
+    result = studio.record_gate_decision(
+        project, "proposal", "approve", "Use the selected concept",
+        studio.checkpoint_fingerprint(checkpoint, project), actor="reviewer",
+    )
+
+    receipt = result["receipt"]
+    approved = studio._load_checkpoint_file(project, "proposal")["artifacts"]["proposal_packet"]
+    assert approved["approval"]["status"] == "approved_with_changes"
+    assert receipt["artifact"]["sha256"] == studio._canonical_json_digest(approved)
+    assert receipt["approved_fingerprint"] == studio.checkpoint_fingerprint(
+        studio._load_checkpoint_file(project, "proposal"), project
+    )
+    assert receipt["review_fingerprint"] != receipt["approved_fingerprint"]
+    current_doc = studio.get_document(project, "proposal")
+    assert current_doc["version"] == document["version"] + 1
+    assert current_doc["projection_status"] == "synchronized"
+    assert current_doc["source"] == studio._artifact_markdown("proposal_packet", approved)
+    assert receipt["document"]["sha256"] == current_doc["sha256"]
+    stage = next(stage for stage in studio.get_progress(project)["stages"] if stage["name"] == "proposal")
+    assert stage["approved"] is True
+    assert stage["approval_status"] == "approved"
+
+
+def test_translation_save_preserves_source_text_and_stable_line_id(tmp_path):
+    artifact = {
+        "version": "1.0",
+        "source_language": "en",
+        "lines": [{
+            "line_id": "s01-l001",
+            "scene_id": "s01",
+            "script_section_id": "s01",
+            "source_text": "Original source.",
+        }],
+    }
+    _write_json(tmp_path / "artifacts" / "narration_lines.json", artifact)
+    digest = studio._narration_artifact_state(tmp_path)["digest"]
+
+    result = studio.save_narration_translations(tmp_path, {
+        "expected_digest": digest,
+        "target_language": "si",
+        "lines": [{
+            "line_id": "s01-l001",
+            "translated_text": "Reviewed translation.",
+        }],
+    })
+
+    assert result["lines"][0]["line_id"] == "s01-l001"
+    assert result["lines"][0]["source_text"] == "Original source."
+    assert result["lines"][0]["translated_text"] == "Reviewed translation."
+
+    with pytest.raises(studio.StudioError, match="source_text is immutable"):
+        studio.save_narration_translations(tmp_path, {
+            "expected_digest": result["artifact_digest"],
+            "target_language": "si",
+            "lines": [{"line_id": "s01-l001", "source_text": "Changed source."}],
+        })
+
+
+def test_narration_preparation_uses_language_neutral_stable_ids(tmp_path):
+    script = _script()
+    _write_json(tmp_path / "artifacts" / "script.json", script)
+    _write_json(tmp_path / "checkpoint_script.json", {
+        "stage": "script", "status": "completed", "human_approved": True,
+        "artifacts": {"script": script},
+    })
+
+    narration = studio.prepare_narration_from_script(tmp_path)
+
+    assert narration["lines"][0]["line_id"] == "s01-l001"
+    assert not narration["lines"][0]["line_id"].endswith("-en")
+
+
+def test_document_edit_makes_current_approval_stale(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    saved = studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script), "title": "Script", "kind": "script", "artifact": script,
+    })
+    checkpoint = studio._load_checkpoint_file(project, "script")
+    fingerprint = studio.checkpoint_fingerprint(checkpoint, project)
+    studio.record_gate_decision(project, "script", "approve", "", fingerprint)
+
+    studio.save_document(project, "script", {
+        "content": "# Edited projection\n", "title": "Script", "kind": "script",
+        "expected_version": saved["version"], "expected_sha256": saved["sha256"],
+    })
+
+    stage = next(stage for stage in studio.get_progress(project)["stages"] if stage["name"] == "script")
+    assert stage["approved"] is False
+    assert stage["approval_status"] == "stale"
+    assert stage["approval_receipt"]["receipt_id"]
+
+
+def test_explicit_apply_validates_and_reopens_downstream_approvals(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    document = studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script), "title": "Script", "kind": "script", "artifact": script,
+    })
+    checkpoint = studio._load_checkpoint_file(project, "script")
+    fingerprint = studio.checkpoint_fingerprint(checkpoint, project)
+    studio.record_gate_decision(project, "script", "approve", "", fingerprint)
+    revised = dict(script, title="Explicitly revised script")
+
+    result = studio.apply_document_artifact(project, "script", {
+        "expected_version": document["version"],
+        "expected_sha256": document["sha256"],
+        "expected_artifact_digest": studio._canonical_json_digest(script),
+        "expected_candidate_digest": document["candidate_artifact"]["sha256"],
+        "artifact": revised,
+        "note": "reviewed canonical revision",
+    })
+
+    assert result["artifact"]["sha256"] == studio._canonical_json_digest(revised)
+    assert result["checkpoint"]["status"] == "awaiting_human"
+    assert result["checkpoint"]["human_approved"] is False
+    assert json.loads((project / "artifacts" / "script.json").read_text(encoding="utf-8")) == revised
+    assert studio.get_document(project, "script")["version"] == document["version"] + 1
+    stage = next(stage for stage in studio.get_progress(project)["stages"] if stage["name"] == "script")
+    assert stage["approval_status"] == "stale"
+
+
+def test_first_agent_authored_script_can_be_applied_after_failed_generation(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    failed = studio._load_checkpoint_file(project, "script")
+    failed["status"] = "failed"
+    failed["artifacts"] = {}
+    failed["error"] = "A6 source generation failed; superseded by agent-authored draft"
+    _write_json(project / "checkpoint_script.json", failed)
+    script = _script()
+    draft = studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script),
+        "title": "Agent-authored source Script",
+        "kind": "script",
+        "artifact": script,
+        "note": "agent-authored from approved brief/research/proposal; no provider call",
+    })
+    assert draft["projection_status"] == "draft"
+    assert draft["canonical_stage"] == "script"
+    assert "canonical_artifact" not in draft
+
+    result = studio.apply_document_artifact(project, "script", {
+        "expected_version": draft["version"],
+        "expected_sha256": draft["sha256"],
+        "expected_artifact_digest": None,
+        "expected_candidate_digest": draft["candidate_artifact"]["sha256"],
+        "artifact": script,
+    })
+
+    assert result["checkpoint"]["status"] == "awaiting_human"
+    assert result["checkpoint"]["artifacts"]["script"] == script
+    assert "error" not in result["checkpoint"] or not result["checkpoint"]["error"]
+    assert result["document"]["projection_status"] == "synchronized"
+    assert json.loads((project / "artifacts" / "script.json").read_text(encoding="utf-8")) == script
+    assert list((project / "history").glob("checkpoint_script_*.json"))
+
+
+def test_explicit_apply_rejects_invalid_artifact_without_writing(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    document = studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script), "title": "Script", "kind": "script", "artifact": script,
+    })
+    before = (project / "artifacts" / "script.json")
+    if before.exists():
+        original = before.read_bytes()
+    else:
+        original = None
+
+    with pytest.raises(studio.StudioError) as caught:
+        studio.apply_document_artifact(project, "script", {
+            "expected_version": document["version"],
+            "expected_sha256": document["sha256"],
+            "expected_artifact_digest": studio._canonical_json_digest(script),
+            "expected_candidate_digest": document["candidate_artifact"]["sha256"],
+            "artifact": {"title": "invalid"},
+        })
+
+    assert caught.value.status_code == 422
+    assert (before.exists() and before.read_bytes() == original) or (original is None and not before.exists())
+    assert studio._load_checkpoint_file(project, "script")["status"] == "awaiting_human"
+
+
+def test_projection_edit_preserves_checkpoint_but_makes_receipt_stale(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    saved = studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script),
+        "title": "Script", "kind": "script", "artifact": script,
+    })
+    checkpoint = studio._load_checkpoint_file(project, "script")
+    fingerprint = studio.checkpoint_fingerprint(checkpoint, project)
+    studio.record_gate_decision(project, "script", "approve", "", fingerprint)
+    before = (project / "checkpoint_script.json").read_bytes()
+
+    studio.save_document(project, "script", {
+        "content": "# Unapplied readable draft\n",
+        "title": "Script", "kind": "script",
+        "expected_version": saved["version"], "expected_sha256": saved["sha256"],
+    })
+
+    assert (project / "checkpoint_script.json").read_bytes() == before
+    current = studio._load_checkpoint_file(project, "script")
+    assert current["status"] == "completed"
+    assert current["human_approved"] is True
+    stage = next(stage for stage in studio.get_progress(project)["stages"] if stage["name"] == "script")
+    assert stage["approval_status"] == "stale"
+    assert stage["approved"] is False
+    with pytest.raises(Exception, match="PREREQUISITE VIOLATION"):
+        write_checkpoint(
+            project.parent, project.name, "narration_lines", "awaiting_human",
+            {"narration_lines": {"version": "1.0", "source_language": "en", "lines": [{
+                "line_id": "s01-l001", "scene_id": "s01", "source_text": "A readable source line.",
+            }]}},
+            pipeline_type="openmontage-studio",
+        )
+
+
+def test_reapproval_clears_stale_marker_and_allows_resume(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    saved = studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script),
+        "title": "Script", "kind": "script", "artifact": script,
+    })
+    checkpoint = studio._load_checkpoint_file(project, "script")
+    studio.record_gate_decision(
+        project, "script", "approve", "", studio.checkpoint_fingerprint(checkpoint, project)
+    )
+    studio.save_document(project, "script", {
+        "content": "# Draft revision\n", "title": "Script", "kind": "script",
+        "expected_version": saved["version"], "expected_sha256": saved["sha256"],
+    })
+    stage = next(stage for stage in studio.get_progress(project)["stages"] if stage["name"] == "script")
+    assert stage["approval_status"] == "stale"
+    assert studio._load_checkpoint_file(project, "script")["status"] == "completed"
+    reopened = studio._load_checkpoint_file(project, "script")
+    with pytest.raises(studio.StudioError, match="not awaiting review"):
+        studio.record_gate_decision(
+            project, "script", "approve", "", studio.checkpoint_fingerprint(reopened, project)
+        )
+
+    revised = dict(script, title="Applied before reapproval")
+    draft_document = studio.get_document(project, "script")
+    studio.apply_document_artifact(project, "script", {
+        "expected_version": draft_document["version"],
+        "expected_sha256": draft_document["sha256"],
+        "expected_artifact_digest": studio._canonical_json_digest(script),
+        "expected_candidate_digest": draft_document["candidate_artifact"]["sha256"],
+        "artifact": revised,
+    })
+    reopened = studio._load_checkpoint_file(project, "script")
+    studio.record_gate_decision(
+        project, "script", "approve", "", studio.checkpoint_fingerprint(reopened, project)
+    )
+
+    current = studio._load_checkpoint_file(project, "script")
+    assert current["status"] == "completed"
+    assert current["human_approved"] is True
+    assert "stale" not in current.get("metadata", {})
+    stage = next(stage for stage in studio.get_progress(project)["stages"] if stage["name"] == "script")
+    assert stage["approved"] is True
+    assert stage["approval_status"] == "approved"
+
+
+def test_apply_invalidates_an_existing_downstream_approval(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    _approve_stage_with_document(project, "script", "script")
+    write_checkpoint(
+        project.parent, project.name, "narration_lines", "completed",
+        {"narration_lines": {"version": "1.0", "source_language": "en", "lines": [{
+            "line_id": "s01-l001", "scene_id": "s01", "source_text": "A readable source line.",
+        }]}},
+        pipeline_type="openmontage-studio", human_approved=True,
+        metadata={"optional_branch": "selected"},
+    )
+    document = studio.get_document(project, "script") if (project / "studio" / "documents" / "script" / "manifest.json").exists() else studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script),
+        "title": "Script", "kind": "script", "artifact": script,
+    })
+    revised = dict(script, title="Revision with downstream history")
+
+    result = studio.apply_document_artifact(project, "script", {
+        "expected_version": document["version"],
+        "expected_sha256": document["sha256"],
+        "expected_artifact_digest": studio._canonical_json_digest(script),
+        "expected_candidate_digest": document["candidate_artifact"]["sha256"],
+        "artifact": revised,
+    })
+
+    assert "narration_lines" in result["invalidated_stages"]
+    downstream = studio._load_checkpoint_file(project, "narration_lines")
+    assert downstream["status"] == "in_progress"
+    assert downstream["human_approved"] is False
+    assert downstream["metadata"]["stale"] is True
+    assert list((project / "history").glob("checkpoint_narration_lines_*.json"))
+
+
+def test_legacy_completed_approval_is_visible_without_fabricating_a_receipt(tmp_path):
+    project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    proposal_checkpoint = studio._load_checkpoint_file(project, "proposal")
+    proposal_checkpoint["metadata"] = {"legacy_approval": True}
+    _write_json(project / "checkpoint_proposal.json", proposal_checkpoint)
+
+    stage = next(stage for stage in studio.get_progress(project)["stages"] if stage["name"] == "proposal")
+
+    assert stage["approved"] is True
+    assert stage["approval_status"] == "legacy"
+    assert stage["approval_receipt"] is None
+
+
+def test_http_document_save_and_apply_use_public_guarded_routes(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from backlot import local_guard
+    from backlot import server as server_mod
+    from backlot import state as state_mod
+
+    root = tmp_path / "projects"
+    project = root / "film"
+    script = _openmontage_script_gate(project)
+    monkeypatch.setattr(state_mod, "PROJECTS_DIR", root)
+    monkeypatch.setattr(server_mod, "PROJECTS_DIR", root)
+    monkeypatch.setattr(server_mod, "_PROJECTS_ROOT_STR", str(root.resolve()))
+
+    async def no_watch():
+        return None
+
+    monkeypatch.setattr(server_mod, "_watch_projects", no_watch)
+    with TestClient(server_mod.create_app(), base_url="http://127.0.0.1:4750") as client:
+        headers = {"X-Backlot-Token": local_guard.SESSION_TOKEN}
+        saved_response = client.put("/api/studio/film/documents/script", headers=headers, json={
+            "content": studio._artifact_markdown("script", script),
+            "title": "Script", "kind": "script", "artifact": script,
+        })
+        assert saved_response.status_code == 200, saved_response.text
+        saved = saved_response.json()
+        stale_response = client.put("/api/studio/film/documents/script", headers=headers, json={
+            "content": "# Lost update\n", "expected_version": 0, "expected_sha256": saved["sha256"],
+        })
+        assert stale_response.status_code == 409
+        revised = dict(script, title="Applied through HTTP")
+        applied_response = client.post("/api/studio/film/documents/script/apply", headers=headers, json={
+            "expected_version": saved["version"],
+            "expected_sha256": saved["sha256"],
+            "expected_artifact_digest": studio._canonical_json_digest(script),
+            "expected_candidate_digest": saved["candidate_artifact"]["sha256"],
+            "artifact": revised,
+        })
+        assert applied_response.status_code == 200, applied_response.text
+        assert applied_response.json()["checkpoint"]["status"] == "awaiting_human"
+        assert applied_response.json()["document"]["projection_status"] == "synchronized"
+
+
+def test_document_get_exposes_canonical_artifact_and_markdown_edit_is_draft(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    saved = studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script),
+        "title": "Script", "kind": "script", "artifact": script,
+    })
+    assert saved["projection_status"] == "synchronized"
+    assert saved["canonical_artifact"]["artifact"] == script
+    assert saved["canonical_artifact"]["sha256"] == studio._canonical_json_digest(script)
+
+    edited = studio.save_document(project, "script", {
+        "content": "# Edited Markdown only\n",
+        "title": "Script", "kind": "script", "artifact": script,
+        "expected_version": saved["version"], "expected_sha256": saved["sha256"],
+    })
+    assert edited["projection_status"] == "draft"
+    assert json.loads((project / "checkpoint_script.json").read_text(encoding="utf-8"))["artifacts"]["script"] == script
+
+
+def test_approval_refuses_newer_standalone_artifact_without_overwriting_it(tmp_path):
+    project = tmp_path / "film"
+    script = _openmontage_script_gate(project)
+    studio.save_document(project, "script", {
+        "content": studio._artifact_markdown("script", script), "title": "Script", "kind": "script", "artifact": script,
+    })
+    checkpoint = studio._load_checkpoint_file(project, "script")
+    fingerprint = studio.checkpoint_fingerprint(checkpoint, project)
+    newer = dict(script, title="Newer standalone revision")
+    _write_json(project / "artifacts" / "script.json", newer)
+
+    with pytest.raises(studio.StudioError) as caught:
+        studio.record_gate_decision(project, "script", "approve", "", fingerprint)
+
+    assert caught.value.status_code == 409
+    assert json.loads((project / "artifacts" / "script.json").read_text(encoding="utf-8")) == newer
+    assert studio._load_checkpoint_file(project, "script")["status"] == "awaiting_human"
+
+
+def test_http_live_preview_is_safe_and_does_not_save(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from backlot import local_guard
+    from backlot import server as server_mod
+    from backlot import state as state_mod
+
+    root = tmp_path / "projects"
+    project = root / "film"
+    _openmontage_script_gate(project)
+    monkeypatch.setattr(state_mod, "PROJECTS_DIR", root)
+    monkeypatch.setattr(server_mod, "PROJECTS_DIR", root)
+    monkeypatch.setattr(server_mod, "_PROJECTS_ROOT_STR", str(root.resolve()))
+
+    async def no_watch():
+        return None
+
+    monkeypatch.setattr(server_mod, "_watch_projects", no_watch)
+    with TestClient(server_mod.create_app(), base_url="http://127.0.0.1:4750") as client:
+        response = client.post(
+            "/api/studio/film/documents/preview",
+            headers={"X-Backlot-Token": local_guard.SESSION_TOKEN},
+            json={"content": "# Live <script>alert(1)</script>\n\n**Preview**"},
+        )
+        assert response.status_code == 200, response.text
+        assert "<h1>Live &lt;script&gt;alert(1)&lt;/script&gt;</h1>" in response.json()["preview_html"]
+        assert "<strong>Preview</strong>" in response.json()["preview_html"]
+        assert not (project / "studio" / "documents").exists()
