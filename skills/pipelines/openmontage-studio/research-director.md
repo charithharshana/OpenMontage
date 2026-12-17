@@ -55,10 +55,12 @@ must differ in hook or audience, not just wording.
 ### Step 6: Write the artifact and the document
 
 Write `projects/<project-id>/artifacts/research_brief.json` and validate it
-against the schema. Then save the readable copy with
+against the schema. Then save the readable, editable, versioned projection with
 `PUT /api/studio/<project-id>/documents/research-brief`
-(`kind: "research"`) and a change `note`. The artifact is the source of truth;
-the document is the human copy.
+(`kind: "research"`) and a change `note`. The canonical artifact is the production
+source of truth; the document is its human projection. A projection edit changes
+production data only through explicit canonical apply, validation, and
+re-derivation, which marks affected downstream reviews stale.
 
 ### Step 7: Review and checkpoint
 

@@ -184,7 +184,7 @@ The agent itself orchestrates the production state machine:
 
 `research -> proposal -> script -> scene_plan -> assets -> edit -> compose`
 
-The `openmontage-studio` pipeline inserts `narration_lines` between `script` and `scene_plan` and adds `publish`: `research -> proposal -> script -> narration_lines -> scene_plan -> assets -> edit -> compose -> publish`. Narration is completed and gated before scene planning.
+The `openmontage-studio` pipeline inserts optional `narration_lines` between `script` and `scene_plan` and adds `publish`: `research -> proposal -> script -> [optional narration_lines] -> scene_plan -> assets -> edit -> compose -> publish`. When narration is selected, it is completed and approved in Backlot Studio before scene planning; a source-only film skips translation, AI33 generation, ASR, and narration approval.
 
 The agent:
 
@@ -224,7 +224,7 @@ projects/<project-name>/
 At pipeline initialization, before any stage runs:
 
 1. **Initialize the workspace**: `python -c "from lib.checkpoint import init_project; init_project('<project-id>', title='<Title>', pipeline_type='<pipeline>')"` — creates the layout above and writes `project.json` (the marker the Backlot board reads).
-2. **Open the board**: run `python -m backlot open <project-id>`. This starts the Backlot server if needed and opens the user's browser at the project's live board. If the command fails, continue the production — the board is an observer, never a blocker. This is the agent's ONLY board duty; the board derives everything else from disk.
+2. **Open the board**: run `python -m backlot open <project-id>`. This starts the Backlot server if needed and opens the user's browser at the project's live board. If the command fails, report it and continue non-Studio production — an unavailable board is never a blocker. For `openmontage-studio`, Backlot Studio is the human document and approval authority; chat prepares canonical artifacts and readable projections but never approves a gate. See the stage-specific Studio director guidance and parent ADR 0004.
 
 All tools and agents must write outputs to these paths — **always pass an explicit `output_path` under `projects/<project-id>/`**. Assets written to the repo root, cwd, or temp dirs are invisible to the user's board and violate the workspace contract.
 
@@ -259,7 +259,7 @@ If the folder has tracks, the proposal and asset stages should present them as o
 | `hybrid` | Source footage plus support visuals | production |
 | `avatar-spokesperson` | Presenter-led avatar or lip-sync videos | production |
 | `localization-dub` | Subtitle, dub, and translated variants | beta |
-| `openmontage-studio` | Channel-led film production with Backlot gates, AI33 narration, and local export | beta |
+| `openmontage-studio` | Channel-led film production with Backlot Studio approvals, optional AI33 narration, and exact local export | beta |
 | `documentary-montage` | Real-footage thematic montage via corpus retrieval | beta |
 | `framework-smoke` | Test: minimal 2-stage smoke test | test |
 
@@ -522,7 +522,7 @@ Four selector tools abstract multi-provider capabilities. **Selectors auto-disco
 | `video_selector` | All tools with `capability="video_generation"` | `registry.get_by_capability("video_generation")` |
 | `llm_selector` | All tools with `capability="text_generation"` (script, prompt, and other LLM text); `a6_llm` is the optional A6 provider | `registry.get_by_capability("text_generation")` |
 
-Script stages list `llm_selector` in `tools_available` (the `framework-smoke` fixture is intentionally empty); a stage without it is written directly by the agent. `A6_API` configures the A6 provider; `A6_CHAT_MODEL` optionally overrides the default chat model `gpt-6.3-astra` — see `docs/PROVIDERS.md`.
+Some script stages list `llm_selector` in `tools_available` (the `framework-smoke` fixture is intentionally empty); a stage without it is written directly by the agent. For `openmontage-studio`, the settled contract is narrower: the agent authors the source script without `llm_selector` or `a6_llm`, and A6 is used only for an explicitly requested optional translation preview. Report a manifest that still routes Studio source-script authorship to A6 as implementation drift. `A6_API` configures the A6 provider; `A6_CHAT_MODEL` optionally overrides the default chat model `gpt-6.3-astra` — see `docs/PROVIDERS.md`.
 
 Selectors route based on: user preference > availability > discovery order. They adapt input schemas between providers transparently.
 
@@ -574,18 +574,19 @@ Each stage produces one canonical artifact that becomes the contract for the nex
 |------|---------------|------------------|------------------|
 | `idea` | `*-director.md` | `brief` | Clear hook, target platform, duration, tone, and user intent |
 | `script` | `*-director.md` | `script` | Structured sections, valid timing, coherent narration |
-| `narration_lines` | `*-director.md` | `narration_lines` | Stable line ids per delivered language, AI33 clone-voice takes with local ASR word timings, paid consent |
+| `narration_lines` | `*-director.md` | `narration_lines` | Optional branch; stable source-line ids across translations/takes/scenes, selected AI33 clone-voice takes with local ASR word timings, exact Studio paid consent |
 | `scene_plan` | `*-director.md` | `scene_plan` | Ordered scenes, timings, asset requirements |
 | `assets` | `*-director.md` | `asset_manifest` | Provenance, paths, model/tool metadata, scene linkage |
 | `edit` | `*-director.md` | `edit_decisions` | Concrete cuts, overlays, subtitle/music decisions |
 | `compose` | `*-director.md` | `render_report` | Output paths, encoding profile, verification notes |
 
-`openmontage-studio` completes `narration_lines` before `scene_plan`: AI33 clone voice IDs only (no microphone recording), English/Sinhala editable translation, per-line generation, automatic local ASR word timings, full-track playback with synchronized word highlight, and per-batch paid consent. See `skills/pipelines/openmontage-studio/narration-director.md` and the parent-repository `openmontage-provider-routes` skill.
+When `openmontage-studio` selects narration, it completes `narration_lines` before `scene_plan`: AI33 clone voice IDs only (no microphone recording), optional reviewed translation, per-line generation using stable source-line IDs, automatic local ASR word timings, full-track playback with synchronized source/target word highlight, and exact per-batch Backlot Studio paid consent with no automatic retry. A6 is translation-preview-only and the source script is agent-authored. A source-only film skips these requirements. Canonical JSON remains authoritative; readable documents are editable versioned projections applied back explicitly. See `skills/pipelines/openmontage-studio/narration-director.md`, parent ADR 0004, and the parent-repository `openmontage-provider-routes` skill.
 
 Stage contract rules:
 
 - A completed or awaiting-human checkpoint must include the stage's canonical artifact.
 - Canonical artifacts must validate against the JSON schema in `schemas/artifacts/`.
+- For `openmontage-studio`, each canonical artifact has a readable, editable, versioned Studio document projection. Projection edits do not change production data until explicit canonical apply validates and re-derives JSON; affected downstream approvals become stale.
 - Non-canonical outputs such as media files belong in stage-specific directories.
 - Tools should record seeds/model versions for reproducibility.
 
@@ -605,9 +606,9 @@ The reviewer is a meta skill (`skills/meta/reviewer.md`) — advisory, never dir
 The checkpoint protocol meta skill (`skills/meta/checkpoint-protocol.md`) teaches the agent when to pause:
 
 - Read `human_approval_default` from the pipeline manifest per stage. **The manifest value is binding** — never re-judge it. `lib/checkpoint.py` enforces this: a gated stage cannot be written `completed` without `human_approved=True`.
-- Typical gated stages: `idea`/`proposal`, `script`, `narration_lines` (OpenMontage Studio), `scene_plan`, **`assets`** (review the generated assets scene-by-scene — the Backlot board's filmstrip — before compose locks them in), and `publish` where the pipeline has one. Most pipelines auto-proceed on `edit` and `compose`, but not all (documentary-montage gates `edit`) — the manifest you loaded is the only authority.
-- When approval is required: write the checkpoint as `awaiting_human`, present artifact summary, review findings, and cost snapshot — then **END YOUR TURN**. Doing further pipeline work in the same response is a gate violation.
-- **Approval is per-gate.** An early "go ahead" never covers later gates; explicit full-run pre-authorization must be recorded as a `decision_log` entry (`category: "approval_policy"`) to count.
+- Typical gated stages: `idea`/`proposal`, `script`, optional `narration_lines` (OpenMontage Studio), `scene_plan`, **`assets`** (review the generated assets scene-by-scene — the Backlot board's filmstrip — before compose locks them in), and `publish` where the pipeline has one. Most pipelines auto-proceed on `edit` and `compose`, but not all (documentary-montage gates `edit`) — the manifest you loaded is the stage authority, subject to the settled OpenMontage Studio optional-branch contract.
+- When approval is required: write the checkpoint as `awaiting_human`, present the readable projection, canonical digest, artifact summary, review findings, and cost snapshot — then **END YOUR TURN**. Doing further pipeline work in the same response is a gate violation.
+- **Approval is per-gate.** An early "go ahead" never covers later gates. For `openmontage-studio`, only Backlot Studio records human approval and an immutable receipt bound to the exact projection/artifact revisions; chat and broad pre-authorization do not approve Studio gates. A changed canonical revision invalidates affected downstream approvals.
 - Wait for human to approve, request revision, or abort.
 
 ## Communication Protocol

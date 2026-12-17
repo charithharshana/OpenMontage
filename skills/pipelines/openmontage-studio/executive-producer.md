@@ -19,18 +19,21 @@ existing manifest or canonical artifact schema changes for it.
 | `research` | `research-director.md` | `research_brief` | no | setup |
 | `proposal` | `proposal-director.md` | `proposal_packet`, `decision_log` | yes | setup |
 | `script` | `script-director.md` | `script` | yes | setup |
-| `narration_lines` | `narration-director.md` | `narration_lines` | yes | setup |
+| `narration_lines` | `narration-director.md` | `narration_lines` | when selected | setup |
 | `scene_plan` | `scene-director.md` | `scene_plan` | yes | production |
 | `assets` | `asset-director.md` | `asset_manifest` | yes | production |
 | `edit` | `edit-director.md` | `edit_decisions` | no | production |
 | `compose` | `compose-director.md` | `render_report`, `final_review` | no | production |
 | `publish` | `publish-director.md` | `publish_log` | yes | production |
 
-Setup ends after `narration_lines`; production starts at `scene_plan`. The
-manifest at `modules/openmontage/pipeline_defs/openmontage-studio.yaml` is the
-only authority for stage order, `produces`, and `human_approval_default`. If this
-table and the manifest disagree, the manifest wins and the disagreement is a
-defect to report.
+Setup ends after the source-script gate for a source-only film, or after
+`narration_lines` when that optional branch is selected; production starts at
+`scene_plan`. The manifest at
+`modules/openmontage/pipeline_defs/openmontage-studio.yaml` is the authority for
+stage order, `produces`, and `human_approval_default`, subject to the settled
+optional-branch and Studio-approval contract in parent ADR 0004. If this table,
+the manifest, or a schema disagree with that contract, report the implementation
+drift; do not silently generate mandatory narration or accept chat approval.
 
 ## State
 
@@ -40,13 +43,25 @@ defect to report.
   `python -c "from lib.checkpoint import init_project; init_project('<id>', title='<Title>', pipeline_type='openmontage-studio')"`.
 - Resume with `lib.checkpoint.get_next_stage()`; never rewrite a completed
   checkpoint.
-- The Backlot Studio surface reads documents, channel profile, competitors,
-  narration lines, takes, and the aggregate `pending_review`. It is an observer
-  and a review surface, never the gate authority — `lib.checkpoint` is.
-- Backlot's Narration Studio is the intended compose-style voice workbench:
-  editable English/Sinhala translation, per-line AI33 clone-voice generation,
-  automatic local ASR word timings, and full-track playback with line controls,
-  seek, auto-advance, and synchronized script and Sinhala word highlight.
+- Backlot Studio is the human document, review, and approval authority. It reads
+  canonical artifacts through readable, editable, versioned document projections,
+  plus channel profile, competitors, optional narration lines, takes, and the
+  aggregate `pending_review`. Chat prepares work and reports gate status; it never
+  approves a Studio gate. `lib.checkpoint` persists and enforces the recorded
+  state; it is not a substitute human approval surface.
+- Every Studio decision appends an immutable receipt binding the project, stage,
+  actor/source, timestamp, document version and digest, canonical artifact digest,
+  and review fingerprint. A changed revision invalidates the affected gate and all
+  dependent downstream reviews while preserving earlier history.
+- Canonical JSON is the production source of truth. Document projections are for
+  reading and editing; an explicit canonical apply validates and re-derives JSON.
+  Projection edits never synchronize silently.
+- Backlot's Narration Studio is the intended compose-style voice workbench for the
+  optional narration branch: editable translation, per-line AI33 clone-voice
+  generation, automatic local ASR word timings, and full-track playback with line
+  controls, seek, auto-advance, and synchronized source and target text highlight.
+  A source-only film skips translation, narration generation, ASR, and narration
+  approval.
 
 ## Orchestration Rules
 
@@ -54,57 +69,88 @@ defect to report.
 2. Run preflight once with `registry.provider_menu_summary()` and record the
    real capability envelope in the proposal.
 3. Present both composition runtimes before `render_runtime` is locked.
-4. Checkpoint `in_progress` on entering a stage; refresh
+4. Author the source script directly from the approved brief, research, and
+   proposal. Do not call `llm_selector` or `a6_llm` for Studio source-script
+   authorship; A6 is an optional translation-preview route only.
+5. Checkpoint `in_progress` on entering a stage; refresh
    `metadata.partial_progress` during `assets` and `compose`.
-5. Self-review with `skills/meta/reviewer.md` before checkpointing.
-6. For a gated stage, write `awaiting_human`, present the artifact summary,
-   review findings, and cost snapshot, then end the turn.
-7. Revision requests re-run the stage; the previous checkpoint is archived to
-   `history/` automatically.
+6. Maintain each canonical artifact and its readable, editable, versioned Studio
+   projection with explicit synchronized/draft/stale/approved state. Apply document
+   edits back only through validation and canonical re-derivation.
+7. Self-review with `skills/meta/reviewer.md` before checkpointing.
+8. For a gated stage, write `awaiting_human`, present the projection and canonical
+   digest, review findings, and cost snapshot in Backlot Studio, provide the review
+   link, then end the turn. Wait for the Studio decision and immutable receipt.
+9. Revision requests re-run the stage through explicit canonical apply; the previous
+   projection, artifact, checkpoint, and receipt remain immutable history, and all
+   affected downstream approvals become stale.
 
 ## Cross-Stage Rules
 
-- **Approval is per gate.** A broad "go ahead" never covers a later gate
-  unless it was recorded as a `decision_log` entry with
-  `category: "approval_policy"` at the moment it was given.
-- **Approval binds to artifact versions.** A later document or artifact version
-  changes the review fingerprint and reopens the gate.
+- **Studio approval is per gate.** A broad "go ahead", chat reply, or earlier gate
+  never covers a later gate. Only a current Backlot Studio decision and immutable
+  receipt authorize progress.
+- **Approval binds to projection and artifact versions.** A later explicitly
+  applied document or artifact version changes the review fingerprint, reopens the
+  changed gate, and invalidates every dependent downstream approval.
+- **Canonical JSON and projections stay explicitly synchronized.** Readable
+  documents are editable projections, not a second production source. Canonical
+  apply validates and re-derives the JSON; no silent synchronization occurs.
 - **No silent substitutions.** A provider, model, runtime, or voice change is a
-  logged decision and, when material, a new gate.
-- **Script stays monolingual.** Translation and per-line performance direction
-  live in `narration_lines`.
-- **Narration completes before scene planning.** `narration_lines` follows
-  `script` and gates before `scene_plan`. Narration uses AI33 clone voice IDs
-  only (no microphone recording), English/Sinhala editable translation, per-line
-  generation, automatic post-generation local ASR word timings, and full-track
-  playback with synchronized script and Sinhala word highlight.
-- **Paid narration is consented per batch.** Sample-first; exact script/narration
-  revision, exact clone voice ID and name, exact line IDs and count, output
-  paths, and unquoted spend; no silent substitution; an ambiguous paid request
-  stops the batch with no automatic retry.
-- **Backlot narration may start early.** The approved-script preparation action
-  creates a candidate line artifact before the narration stage; the agent
-  reconciles it against the approved script, then writes the canonical
-  `narration_lines` artifact through the normal gate. AI33 takes and their local
-  ASR evidence remain in Backlot's take ledger until the assets stage
-  materializes the selected audio. Scene planning follows narration and adopts
-  the approved line scene ids and timings.
-- **Delivery is local.** The workflow ends at a verified local export; external
-  publishing is out of scope.
+  logged decision and, when material, a new Studio gate.
+- **The agent authors the source script.** It stays monolingual and uses no external
+  text-generation provider. Optional translation and per-line performance direction
+  live in `narration_lines`; A6 produces only an unsaved translation preview.
+- **Translation and narration are optional branches.** A source-only film proceeds
+  without a target language, AI33 take, ASR evidence, or narration approval. When
+  narration is selected, `narration_lines` follows `script` and receives Studio
+  approval before `scene_plan`, using exact AI33 clone voice IDs, per-line
+  generation, local ASR word timings, and reviewed full-track playback.
+- **Stable line identity crosses every stage.** One source-line ID joins source
+  revisions, optional translations, takes, ASR evidence, scenes, assets, and exports.
+  Source-text changes create a new narration revision and invalidate dependent
+  takes without renumbering the line.
+- **Narration owns speech; scenes own visuals.** Scene planning references approved
+  line IDs and timings but does not rename lines or silently change spoken timing.
+  Visual-only remapping invalidates scene plan and downstream work; narration content
+  or timing changes also reopen narration.
+- **Paid narration is consented per batch in Backlot Studio.** Sample-first; exact
+  script/narration revision, exact clone voice ID and name, exact stable line IDs
+  and count, sample, speed/settings, output paths, and unquoted spend; no silent
+  substitution; an ambiguous paid request stops for deliberate reconciliation with
+  no automatic retry.
+- **Backlot narration may start early only as candidate preparation.** The agent
+  reconciles it against the approved script, preserves stable line IDs, then writes
+  the canonical `narration_lines` artifact through explicit apply and the normal
+  Studio gate. AI33 takes and local ASR evidence remain in Backlot's take ledger
+  until the assets stage materializes selected audio through a validated handoff.
+- **Delivery is an exact local package.** Compose records the reviewed final
+  picture by path and digest; export packages that exact file with subtitles when
+  available, metadata, narration manifest when applicable, export log, file digests,
+  and probe evidence. External publishing is out of scope.
 
 ## Common Pitfalls
 
-- Planning the scene plan before the `narration_lines` gate, so a narration
-  revision invalidates it.
+- Planning the scene plan before the applicable script gate and, when selected,
+  the `narration_lines` Studio gate, so an upstream revision invalidates it.
+- Calling A6 to author the source script, or treating an A6 translation preview as
+  saved canonical content.
 - Generating paid narration from a draft that is not bound to the current
-  `narration_lines` digest and batch consent.
-- Treating a Backlot document version as the gate. The checkpoint is the gate.
-- Letting the assets gate pass on paths that do not resolve on disk.
-- Re-rendering at publish instead of exporting the reviewed render.
+  `narration_lines` digest and exact Backlot Studio batch consent.
+- Treating a Backlot document version, checkpoint flag, or chat reply as the gate.
+  The current Studio decision and immutable receipt are the approval authority.
+- Letting projection edits change canonical JSON without explicit validated apply.
+- Letting the assets gate pass on paths, digests, takes, or consent evidence that
+  do not resolve and match on disk.
+- Re-rendering at publish instead of exporting the exact reviewed final picture.
 
 ## Completion
 
-Every manifest stage has a checkpoint; every gated stage holds an approval for
-its current artifacts; every narration line and language has a selected AI33
-take with local ASR word timings and a consented synthetic source materialized
-through the assets handoff; the export is verified and reported.
+Every applicable manifest stage has a checkpoint; every gated stage holds a current
+Backlot Studio approval receipt for its exact projection and canonical artifact;
+and changed upstream revisions have invalidated all affected downstream reviews.
+For a source-only film, no narration requirements apply. When narration is selected,
+every stable source line selected for narration has any required reviewed translation,
+selected AI33 take with local ASR word timings, and consented synthetic source
+materialized through the validated assets handoff. The export is the exact reviewed final picture in a verified local
+package and is approved and reported in Studio.

@@ -2,23 +2,25 @@
 
 ## When to Use
 
-You are the assets stage of an `openmontage-studio` film. You have an approved
-`narration_lines` artifact and an approved `scene_plan`. Your job is to produce
-every asset the plan requires, record provenance and rights, and stay inside the
-approved budget.
+You are the assets stage of an `openmontage-studio` film. You have a
+Backlot-Studio-approved `scene_plan` and, only when selected, an approved
+`narration_lines` artifact. Your job is to produce every asset the plan requires,
+record provenance and rights, validate any narration handoff, and stay inside the
+approved budget. A source-only film has no narration handoff requirements.
 
-This is a human gate. The user reviews the generated assets — the Backlot
-filmstrip and narration tab — before any draft render.
+This is a Backlot Studio human gate. The user reviews the generated assets — the
+Backlot filmstrip and optional narration tab — before any draft render. Chat never
+approves the gate.
 
 ## Prerequisites
 
 | Layer | Resource | Purpose |
 |-------|----------|---------|
 | Schema | `schemas/artifacts/asset_manifest.schema.json` | Artifact validation |
-| Prior artifact | `narration_lines` | Line ids, text, approved digest, selected AI33 takes and timed transcripts |
-| Prior artifact | `scene_plan` | Required assets per scene |
-| Take ledger | `projects/<project-id>/narration_takes/<line-folder>/index.json` | Selected AI33 take and local ASR transcript per line |
-| Prior artifact | `proposal_packet` | Approved tool path, budget, voice plan |
+| Optional prior artifact | `narration_lines` | Stable line ids, text, current Studio-approved digest, selected AI33 takes and timed transcripts |
+| Prior artifact | `scene_plan` | Required assets and visual scene/line joins per scene |
+| Optional take ledger | `projects/<project-id>/narration_takes/<line-folder>/index.json` | Selected AI33 take and local ASR transcript per stable source line |
+| Prior artifact | `proposal_packet` | Approved tool path, budget, optional voice plan |
 | Registry | `registry.get_by_capability(...)` | Real providers and status |
 | Layer 3 | Tool `agent_skills` | Provider-specific prompting |
 
@@ -26,25 +28,29 @@ filmstrip and narration tab — before any draft render.
 
 ### Step 1: Read the plan
 
-List every `required_asset` from the scene plan and every narration line. For
-each, decide generate, source, or use the approved narration take. Read the
-proposed budget and the approved voice plan before spending anything.
+List every `required_asset` from the scene plan and, only when narration was
+selected, every stable narration line. For each, decide generate, source, or use
+the approved narration take. Read the proposed budget and optional approved voice
+plan before spending anything. A source-only film skips the take-ledger and
+narration-handoff requirements.
 
-### Step 2: Read the AI33 take ledger; a selected take is not yet an asset
+### Step 2: Read the optional AI33 take ledger; a selected take is not yet an asset
 
-Backlot takes live under `projects/<project-id>/narration_takes/<line-folder>/`.
-Narration uses AI33 clone-voice takes only; there is no microphone recording.
-Each folder's `index.json` names the `line_id`, the `selected_take_id`, and every
-take's `take_id`, `file`, `mime`, `bytes`, `sha256`, `duration_seconds`,
-synthetic provenance (`voice_id`, `voice_name`, `decision_id`,
-`narration_digest`), and local ASR transcript with word timings.
+When narration is selected, Backlot takes live under
+`projects/<project-id>/narration_takes/<line-folder>/`. Narration uses AI33
+clone-voice takes only; there is no microphone recording. Each folder's
+`index.json` names the stable source `line_id`, the `selected_take_id`, and every
+take's `take_id`, `file`, `mime`, `bytes`, `sha256`, `duration_seconds`, synthetic
+provenance (`voice_id`, `voice_name`, `decision_id`, `narration_digest`), and
+local ASR transcript with word timings.
 
 A selected take is a candidate source, not a production asset: nothing in the
 asset plan references it until Step 7 copies it under `assets/audio/`, adds its
-manifest entry, and writes the handoff ledger. Treat "every line has a selected
-AI33 take" as input to the handoff, never as narration satisfied. Also check
-`music_library/` before generating music. Do not pay to regenerate something the
-user already generated or supplied.
+manifest entry, and writes the validated handoff ledger. Treat "every selected
+line has a selected AI33 take" as input to the handoff, never as narration
+satisfied. Direct paid synthesis into production assets is not a supported
+shortcut. Also check `music_library/` before generating music. Do not pay to
+regenerate something the user already generated or supplied.
 
 ### Step 3: Announce before spending
 
@@ -54,10 +60,11 @@ and get approval when the change is material.
 
 ### Step 4: Generate in samples first
 
-Generate one sample per asset family, review it, then batch. Narration was
-sampled and consented per batch in `narration_lines`; regenerate it here only
-when a line is revised and re-gated. Apply the voice performance plan: pacing,
-pauses, emphasis, pronunciation guides.
+Generate one sample per asset family, review it, then batch. When narration was
+selected, it was sampled and consented per batch in Backlot Studio during
+`narration_lines`; regenerate it only when a line is revised, explicitly applied,
+and re-gated with fresh exact consent. Apply the optional voice performance plan:
+pacing, pauses, emphasis, pronunciation guides.
 
 ### Step 5: Read Layer 3 skills
 
@@ -71,14 +78,15 @@ Every asset goes under `projects/<project-id>/assets/<type>/` with an explicit
 `output_path`. Assets written elsewhere are invisible to the board and violate
 the workspace contract.
 
-### Step 7: Materialize the narration handoff
+### Step 7: Materialize the optional validated narration handoff
 
-A selected AI33 take becomes a production asset only through this step. For
-every line in the approved `narration_lines` artifact:
+Skip this step for a source-only film. When narration is selected, a selected AI33
+take becomes a production asset only through this explicit handoff. For every
+stable source line in the current Studio-approved `narration_lines` artifact:
 
 1. Read its take folder `projects/<project-id>/narration_takes/<line-folder>/index.json`
    and the `selected_take_id`. No selected AI33 take blocks the gate for that
-   line. The selected take carries automatic local ASR transcript evidence with
+   selected line. The selected take carries automatic local ASR transcript evidence with
    word timings; write a separate transcript JSON under
    `assets/audio/transcripts/` and carry that path, language, take id, and
    word-timed evidence in the open
@@ -99,9 +107,10 @@ provenance. A byte-for-byte copy is the default.
 
 Read the take's `label` and `provenance` before classifying it. AI33 takes are
 synthetic: record `state: "synthetic_voice"` with the take's `voice_id`,
-`voice_name`, consent `decision_id`, and `narration_digest`. A paid synthetic
-line written directly under `assets/audio/` is recorded the same way and adds
-its `cost_usd` and consent `decision_id`.
+`voice_name`, exact Backlot Studio consent `decision_id`, and `narration_digest`.
+Every handoff row also carries its stable source `line_id` and visual `scene_id`.
+Do not synthesize paid audio directly into `assets/audio/` to bypass the selected
+take and validated handoff.
 
 Keep the join outside `narration_lines`: that artifact rejects unknown fields, so
 `take_id` and the asset id live in the manifest entry and the ledger, bound to
@@ -115,10 +124,10 @@ The manifest entry uses only existing schema fields:
 
 ```json
 {
-  "id": "narration-s02-l003-en",
+  "id": "narration-s02-l003",
   "type": "narration",
   "subtype": "synthetic_voice",
-  "path": "assets/audio/s02-l003-en.wav",
+  "path": "assets/audio/s02-l003.wav",
   "source_tool": "tts_selector",
   "provider": "ai33",
   "scene_id": "scene-02",
@@ -126,7 +135,7 @@ The manifest entry uses only existing schema fields:
   "duration_seconds": 4.2,
   "cost_usd": 0,
   "license": "synthetic-ai33",
-  "generation_summary": "AI33 clone voice Aaron Ralby (clone_2698781) for line s02-l003-en, consent voice-consent-..., copied from narration_takes/s02-l003-en/take_20261215T101500123456Z.wav; sha256 9f2c..."
+  "generation_summary": "AI33 clone voice Aaron Ralby (clone_2698781) for line s02-l003, consent voice-consent-..., copied from narration_takes/s02-l003/take_20261215T101500123456Z.wav; sha256 9f2c..."
 }
 ```
 
@@ -144,23 +153,23 @@ so no schema change) with the narration digest once per artifact:
   "narration_artifact_path": "artifacts/narration_lines.json",
   "lines": [
     {
-      "line_id": "s02-l003-en",
+      "line_id": "s02-l003",
       "scene_id": "scene-02",
       "language": "en",
       "state": "synthetic_voice",
       "take_id": "take-20261215T101500123456Z",
-      "take_source_path": "narration_takes/s02-l003-en/take_20261215T101500123456Z.wav",
+      "take_source_path": "narration_takes/s02-l003/take_20261215T101500123456Z.wav",
       "take_sha256": "9f2c...",
-      "asset_id": "narration-s02-l003-en",
-      "asset_path": "assets/audio/s02-l003-en.wav",
+      "asset_id": "narration-s02-l003",
+      "asset_path": "assets/audio/s02-l003.wav",
       "copy_sha256": "9f2c...",
       "transcoded": false,
       "voice_id": "clone_2698781",
       "voice_name": "Aaron Ralby",
       "decision_id": "voice-consent-...",
       "transcript": {
-        "path": "assets/audio/transcripts/s02-l003-en_take-20261215T101500123456Z.json",
-        "language": "en",
+        "path": "assets/audio/transcripts/s02-l003_take-20261215T101500123456Z.json",
+      "language": "en",
         "take_id": "take-20261215T101500123456Z"
       }
     }
@@ -168,16 +177,16 @@ so no schema change) with the narration digest once per artifact:
 }
 ```
 
-An AI33 take row records `state: "synthetic_voice"`, the take fields, the
-`voice_id`, `voice_name`, and consent `decision_id`. A paid synthetic line
-generated directly into `assets/audio/` has no Backlot take and therefore omits
-the take fields.
+An AI33 take row records `state: "synthetic_voice"`, the stable line and scene
+IDs, the take fields, the `voice_id`, `voice_name`, and exact Backlot Studio
+consent `decision_id`. A direct paid-audio path without a selected Backlot take is
+not an accepted handoff.
 
 `narration_artifact_digest` is the sha256 of the raw bytes of
 `artifacts/narration_lines.json`, the same value Backlot reports as
 `artifact_digest` from `GET /api/studio/<project-id>/narration`. Confirm the two
-agree before writing the ledger: a digest that matches nothing Backlot shows is
-not bound to the approved revision.
+and the current Studio approval receipt agree before writing the ledger: a digest
+that matches nothing Backlot shows is not bound to the approved revision.
 
 ### Step 8: Build the asset manifest
 
@@ -190,21 +199,27 @@ from Step 7 and carry its provenance summary. Validate against the schema.
 Verify every path resolves to a real file on disk, check style consistency
 across images and clips, and total the spend against the approved budget.
 
-Then validate the handoff before any checkpoint write:
+For a source-only film, validate the required visual/audio assets without creating
+a narration handoff. When narration is selected, validate the handoff before any
+checkpoint write:
 
-- every `narration_lines` line has exactly one ledger row and one manifest entry;
+- every selected stable `narration_lines` line has exactly one ledger row and one
+  manifest entry;
 - every row's `asset_path` resolves inside the project and its digest matches the
   copied file;
 - every row's `take_id` still equals the line's current `selected_take_id` in the
-  AI33 take ledger, and its `voice_id` and consent `decision_id` match the
-  approved narration batch;
-- `narration_artifact_digest` equals the digest of the narration artifact the
-  `narration_lines` gate approved.
+  AI33 take ledger, and its `voice_id` and exact Backlot Studio consent
+  `decision_id` match the approved narration batch;
+- every row preserves the stable source `line_id` and current visual `scene_id`;
+- `narration_artifact_digest` equals the digest in the current Studio narration
+  approval receipt.
 
 A missing, duplicate, stale, or unverified row means the narration handoff is
 absent: the assets stage cannot complete, and the checkpoint stays un-gated until
-the handoff exists. Write `checkpoint_assets.json` with `status: "awaiting_human"`,
-the artifact, and a gate record in open checkpoint metadata:
+the handoff exists. Replacing a selected take or changing an upstream revision
+invalidates the handoff and downstream edit, compose, and export reviews. Write
+`checkpoint_assets.json` with `status: "awaiting_human"`, the artifact, and a gate
+record in open checkpoint metadata:
 
 ```json
 "metadata": {
@@ -217,24 +232,29 @@ the artifact, and a gate record in open checkpoint metadata:
 ```
 
 The checkpoint's inline `asset_manifest` carries the full ledger, so the gate
-record and the per-line rows travel together. Present the asset list, the
-filmstrip, the narration handoff count, and the spend, then end the turn.
+record and the per-line rows travel together. Maintain a readable, editable,
+versioned asset projection beside the canonical manifest; explicit canonical apply
+is required for edits and invalidates affected downstream reviews. Present the
+asset list, filmstrip, optional narration handoff count, current digests, and spend
+in Backlot Studio, provide the review link, then end the turn. Only Studio approval
+creates the immutable receipt; chat does not approve.
 
 ## Quality Checklist
 
 - [ ] Every `required_asset` from the scene plan exists
-- [ ] Every narration line has a selected AI33 take with local ASR word timings
-- [ ] Every selected AI33 take is copied under `assets/audio/` with a matching digest
-- [ ] Every line has exactly one manifest entry and one handoff ledger row
-- [ ] Every handoff row names `line_id`, asset id, path, `take_id`, `voice_id`, consent `decision_id`, and transcript evidence
-- [ ] `narration_artifact_digest` matches the approved narration artifact
+- [ ] Source-only branch skips narration requirements; selected narration has a selected AI33 take with local ASR word timings for every stable line
+- [ ] Every selected AI33 take is copied under `assets/audio/` with a matching digest through the explicit handoff
+- [ ] Every selected stable line has exactly one manifest entry and one handoff ledger row
+- [ ] Every handoff row names stable `line_id`, visual `scene_id`, asset id, path, `take_id`, `voice_id`, exact Studio consent `decision_id`, and transcript evidence
+- [ ] `narration_artifact_digest` matches the current Studio-approved narration artifact and receipt
 - [ ] Every manifest path resolves to an existing file under the project
 - [ ] Costs recorded per asset and total inside the approved budget
 - [ ] Rights and provenance recorded for sourced media
 - [ ] Style consistent across images and clips
 - [ ] Paid calls announced; material swaps approved and logged
-- [ ] `asset_manifest` validates against its schema
-- [ ] Checkpoint is `awaiting_human` with the verified handoff; turn ends at the gate
+- [ ] `asset_manifest` validates against its schema and its readable projection shows synchronized canonical state
+- [ ] Checkpoint is `awaiting_human` with any required verified handoff; Studio review link is provided; turn ends at the gate
+- [ ] Completion requires a current Backlot Studio approval receipt for the exact projection and canonical revision
 
 ## Failure Handling
 
@@ -243,8 +263,9 @@ filmstrip, the narration handoff count, and the spend, then end the turn.
 | Provider unavailable | Surface the family as degraded or blocked; do not silently substitute |
 | Over budget mid-run | Stop, report spend, present cheaper options, wait |
 | Generated asset lacks rights | Do not use it; source a cleared alternative |
-| A line needs a new AI33 take | Revise `narration_lines` and re-gate before assets |
-| No selected AI33 take for a line | Block that line; select or generate a consented AI33 take in Backlot |
+| Narration not selected | Skip take-ledger and handoff requirements; validate only required plan assets |
+| A line needs a new AI33 take | Revise and explicitly apply `narration_lines`, obtain fresh Studio narration approval and exact paid consent, then re-gate before assets |
+| No selected AI33 take for a selected line | Block that line; select or generate a consented AI33 take in Backlot Studio |
 | Selected take lacks timed transcript | Re-run local ASR for the selected take before the handoff |
 | Copied take digest differs | Re-copy from the take folder; never record an unverified copy |
-| AI33 take reselected after materialization | Re-run Step 7 for that line, update the row, re-verify |
+| AI33 take reselected after materialization | Re-run Step 7 for that stable line, update the row, re-verify, and invalidate downstream edit/compose/export reviews |

@@ -8,7 +8,8 @@ Your job is to present genuinely different concepts, an honest production plan
 and cost, and to lock the runtime before any media generation.
 
 This is the first human gate. Nothing is generated or spent before the user
-approves.
+approves in Backlot Studio. Chat presents the work and review link but never
+approves the gate.
 
 ## Prerequisites
 
@@ -89,20 +90,26 @@ points, and name concrete savings options if the plan is near or over budget.
 
 ### Step 6: Assemble the approval gate
 
-Set `approval.status: "pending"` until the user decides. Present the concepts,
-the plan, the cost, and the runtime choice in one message, with your
-recommendation and its reasoning.
+Set `approval.status: "pending"` until the user decides in Backlot Studio. Write
+the canonical packet and a readable, editable, versioned proposal projection.
+Present the concepts, plan, cost, runtime choice, projection/artifact digests, and
+your recommendation in Studio.
 
 ### Step 7: Gate
 
 Write `checkpoint_proposal.json` with `status: "awaiting_human"`,
-`artifacts.proposal_packet`, and `artifacts.decision_log`, then end the turn.
-The Studio Progress tab and the chat path both record approval; both write
-`human_approved: true` and `metadata.approval_recorded_via`.
+`artifacts.proposal_packet`, and `artifacts.decision_log`, provide the Backlot
+Studio review link, then end the turn. Only Studio records approval and appends an
+immutable receipt binding the document version/digest, canonical artifact digest,
+and review fingerprint; chat never writes approval.
 
-The proposal checkpoint can only complete with `approval.status` set to
-`approved` or `approved_with_changes`, and only then may `render_runtime` be
-written. A pending proposal keeps the runtime unset.
+A projection edit requires explicit canonical apply, schema validation, and
+re-derivation. The new revision reopens this gate and marks every downstream stage
+stale while preserving prior versions and receipts.
+
+The proposal checkpoint can only complete from the current Studio decision with
+`approval.status` set to `approved` or `approved_with_changes`, and only then may
+`render_runtime` be written. A pending proposal keeps the runtime unset.
 
 ## Quality Checklist
 
@@ -115,7 +122,9 @@ written. A pending proposal keeps the runtime unset.
 - [ ] Music plan resolved, not deferred
 - [ ] Voice selection names delivery style and pacing policy
 - [ ] `proposal_packet` and `decision_log` validate against their schemas
-- [ ] Checkpoint is `awaiting_human`; turn ends at the gate
+- [ ] Readable proposal projection and canonical artifact have matching revision/digest state
+- [ ] Checkpoint is `awaiting_human`; Studio review link is provided; turn ends at the gate
+- [ ] Completion requires a current Studio approval receipt, not a chat reply
 
 ## Failure Handling
 
