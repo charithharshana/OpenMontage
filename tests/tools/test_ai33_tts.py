@@ -226,6 +226,43 @@ class TestDiscoveryAndSelection:
         assert out.read_bytes() == RIFF_BYTES
         assert len(transport.posts()) == 1
 
+    def test_selector_explicit_route_adapts_to_ai33_schema(
+        self, monkeypatch, transport, ai33_environment, tmp_path
+    ) -> None:
+        from tools.audio.tts_selector import TTSSelector
+
+        transport.queue.append(FakeResponse(payload={"success": True, "task_id": "task-1"}))
+        transport.queue.append(FakeResponse(payload={"status": "done", "metadata": {"audio_url": AUDIO_URL}}))
+        transport.queue.append(FakeResponse(content=RIFF_BYTES))
+        selector = TTSSelector()
+        monkeypatch.setattr(selector, "_providers", lambda: [AI33TTS()])
+
+        result = selector.execute({
+            "text": "Hello source.",
+            "voice_id": EXPECTED_DEFAULT_VOICE_ID,
+            "voice_name": DEFAULT_VOICE_NAME,
+            "preferred_tool": "ai33_tts",
+            "preferred_provider": "ai33",
+            "allowed_providers": ["ai33"],
+            "sample_mode": True,
+            "speed": 1.1,
+            "output_path": str(tmp_path / "voice.wav"),
+            "task_context": {"intent": "test"},
+        })
+
+        assert result.success, result.error
+        assert len(transport.posts()) == 1
+        request = transport.posts()[0]
+        body = request["data"].decode("utf-8")
+        assert 'name="voice_id"' in body
+        assert EXPECTED_DEFAULT_VOICE_ID in body
+        assert 'name="text"' in body
+        assert "Hello source." in body
+        assert 'name="speed"' in body
+        assert "1.1" in body
+        assert "preferred_provider" not in body
+        assert "sample_mode" not in body
+
     def test_fixed_https_base_and_status(self, ai33_environment) -> None:
         assert BASE_URL == "https://api.ai33.pro"
         assert AI33TTS().get_status() == ToolStatus.AVAILABLE
