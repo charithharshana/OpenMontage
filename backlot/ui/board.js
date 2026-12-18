@@ -20,6 +20,7 @@ let selectedStage = null;   // stage drawer open for this stage name
 let activeRender = 0;
 let replay = null;          // {t0, t1, t, playing} — replay mode when non-null
 let firstPaint = true;
+let drawerReturnFocus = null;
 
 function applyTheme(theme) {
   currentTheme = theme === "light" ? "light" : "dark";
@@ -190,6 +191,7 @@ function renderRail(s) {
       : STAGE_ICONS[st.status] || String(index + 1);
     const node = el("div", {
       class: `stage ${cls}${selectedStage === st.name ? " selected" : ""}${st.undeclared ? " undeclared" : ""}`,
+      "data-stage-name": st.name,
       title: st.undeclared ? `"${humanize(st.name)}" ran but isn't declared by this pipeline's manifest` : null,
       role: "button",
       tabindex: "0",
@@ -215,8 +217,31 @@ function renderRail(s) {
 }
 
 function toggleDrawer(stageName) {
-  selectedStage = selectedStage === stageName ? null : stageName;
+  const closing = selectedStage === stageName;
+  const opening = selectedStage !== stageName;
+  if (opening) {
+    const active = document.activeElement;
+    drawerReturnFocus = {
+      element: active,
+      fromReviewTrigger: active?.getAttribute?.("data-drawer-open") === stageName,
+    };
+  }
+  selectedStage = closing ? null : stageName;
   render();
+  if (opening) {
+    const drawer = app.querySelector(".drawer");
+    const close = drawer?.querySelector(".drawer-close");
+    drawer?.scrollIntoView({ block: "nearest" });
+    close?.focus({ preventScroll: true });
+  } else if (closing) {
+    const returnTarget = drawerReturnFocus?.element?.isConnected ? drawerReturnFocus.element
+      : drawerReturnFocus?.fromReviewTrigger
+        ? [...app.querySelectorAll("[data-drawer-open]")].find((node) => node.getAttribute("data-drawer-open") === stageName)
+        : [...app.querySelectorAll(".stage")].find((node) => node.getAttribute("data-stage-name") === stageName);
+    returnTarget?.focus({ preventScroll: true });
+    returnTarget?.scrollIntoView({ block: "nearest" });
+    drawerReturnFocus = null;
+  }
 }
 
 const STAGE_ARTIFACTS = {
@@ -261,6 +286,339 @@ function reviewSummaryText(review) {
   ].filter(Boolean).join(" · ");
 }
 
+function proposalSelectionRecorded(value) {
+  return typeof value === "string" && value.length > 0
+    && !/pending|unselected|not_locked|not_selected|recommendation|required_during/i.test(value);
+}
+
+function proposalConceptSelection(artifact) {
+  const status = String(artifact.approval?.status || "").toLowerCase();
+  return ["approved", "approved_with_changes"].includes(status)
+    || proposalSelectionRecorded(artifact.metadata?.selection_state?.concept);
+}
+
+function proposalRuntimeSelection(artifact) {
+  return Boolean(artifact.production_plan?.render_runtime || artifact.metadata?.runtime_review?.approved_runtime)
+    || proposalSelectionRecorded(artifact.metadata?.selection_state?.render_runtime);
+}
+
+function verifiedStageApproval(stage, pipelineType = "openmontage-studio") {
+  if (pipelineType !== "openmontage-studio") {
+    return stage?.status === "completed" && stage?.human_approved === true;
+  }
+  const receipt = stage?.approval_receipt || stage?.receipt;
+  const receiptApproved = typeof receipt?.receipt_id === "string" && receipt.receipt_id.length > 0
+    && (!("action" in receipt) || receipt.action === "approve");
+  return stage?.status === "completed" && stage?.approved === true && stage?.human_approved !== false
+    && String(stage?.approval_status || "").toLowerCase() === "approved" && receiptApproved;
+}
+
+function proposalApprovalState(artifact, stage, pipelineType = "openmontage-studio") {
+  const status = String(artifact.approval?.status || "pending").toLowerCase();
+  const stageStatus = String(stage?.approval_status || "").toLowerCase();
+  const approvedStatus = status === "approved" || status === "approved_with_changes";
+  if (approvedStatus && verifiedStageApproval(stage, pipelineType)) {
+    return { approved: true, currency: "verified", label: status === "approved_with_changes" ? "Approved with changes" : "Approved" };
+  }
+  if (stageStatus === "stale") return { approved: false, currency: "stale", label: "Approval stale · Check approval in Studio" };
+  if (status === "rejected") return { approved: false, currency: "rejected", label: "Changes requested" };
+  if (stageStatus === "legacy" || stage?.status === "completed" || approvedStatus) {
+    return { approved: false, currency: "unknown", label: stage?.status === "completed" || stageStatus === "legacy" ? "Proposal complete" : "Check approval in Studio" };
+  }
+  return { approved: false, currency: "pending", label: "Pending approval" };
+}
+
+function proposalSelectionState(approval, recordedSelection, pendingLabel, selectedLabel, subjectLabel = "") {
+  if (approval.approved) return selectedLabel;
+  if (approval.currency === "pending") return pendingLabel;
+  const currency = approval.currency === "stale" ? "approval stale" : "currency unknown";
+  return `${recordedSelection ? "Selected" : "Recommended"}${subjectLabel ? ` · ${subjectLabel}` : ""} · ${currency}`;
+}
+
+function proposalApprovalMessage(approval) {
+  if (approval.approved) return "The recorded proposal approval applies to this revision.";
+  if (approval.currency === "pending") return "Recommendations and selected values below are not human approval. Review and decide in Studio.";
+  if (approval.currency === "stale") return "The recorded approval may be stale. Check approval in Studio before continuing.";
+  if (approval.currency === "rejected") return "Changes were requested. Review the feedback and decide again in Studio.";
+  return "Approval currency is unknown. Check approval in Studio; saved recommendations and selections are not verified as current.";
+}
+
+function decisionState(decision) {
+  const selected = String(decision.selected || "pending").toLowerCase();
+  if (decision.user_approved === true || ["approved", "approved_with_changes"].includes(selected)) {
+    return { key: "approved", label: "Approved" };
+  }
+  if (["pending", "unselected", ""].includes(selected)) return { key: "pending", label: "Pending" };
+  return { key: "selected", label: "Selected · not approved" };
+}
+
+function decisionSelectedLabel(decision) {
+  const selected = String(decision.selected || "");
+  if (["pending", "unselected", ""].includes(selected.toLowerCase())) return "No selection yet";
+  const option = (decision.options_considered || []).find((item) => String(item.option_id ?? item.label) === selected);
+  return option?.label || option?.option_id || selected;
+}
+
+function detailGroup(title, rows) {
+  const content = rows.filter((row) => {
+    if (row == null) return false;
+    if (typeof row !== "object" || !row.nodeType) return true;
+    if (["UL", "OL"].includes(row.tagName)) return row.childNodes.length > 0;
+    return row.textContent.trim().length > 0;
+  });
+  if (!content.length) return null;
+  return el("details", { class: "artifact-disclosure" },
+    el("summary", {}, title),
+    el("div", { class: "artifact-disclosure-body" }, content),
+  );
+}
+
+function labeledText(label, value) {
+  if (value == null || value === "") return null;
+  return el("div", { class: "artifact-detail" },
+    el("h5", {}, label),
+    el("p", {}, String(value)),
+  );
+}
+
+function textList(label, values) {
+  const items = (Array.isArray(values) ? values : []).filter((value) => value != null && String(value).trim());
+  if (!items.length) return null;
+  return el("div", { class: "artifact-detail" },
+    el("h5", {}, label),
+    el("ul", {}, items.map((value) => el("li", {}, String(value)))),
+  );
+}
+
+function proposalConcepts(artifact, approval) {
+  const selectedId = artifact.selected_concept?.concept_id;
+  const recordedSelection = proposalConceptSelection(artifact);
+  const concepts = Array.isArray(artifact.concept_options) ? artifact.concept_options : [];
+  const rows = concepts.map((concept) => {
+    if (!concept || typeof concept !== "object") return null;
+    const selected = String(concept.id) === String(selectedId);
+    const stateLabel = selected ? proposalSelectionState(approval, recordedSelection, "Recommended · pending", "Approved concept") : null;
+    return el("li", { class: `approval-concept${stateLabel ? " selected" : ""}` },
+      el("div", { class: "approval-item-title" },
+        el("h5", {}, String(concept.title || concept.name || concept.id || "Concept")),
+        stateLabel ? el("span", { class: `approval-state ${approval.approved ? "approved" : "pending"}` }, stateLabel) : null,
+      ),
+      labeledText("Hook", concept.hook),
+      labeledText("Visual approach", concept.visual_approach),
+      labeledText("Why this works", concept.why_this_works),
+      detailGroup("Concept details", [
+        reviewFacts([
+          reviewFact("duration", concept.target_duration_seconds != null ? fmtDuration(concept.target_duration_seconds) : null),
+          reviewFact("structure", concept.narrative_structure ? humanize(concept.narrative_structure) : null),
+          reviewFact("platform", concept.target_platform ? humanize(concept.target_platform) : null),
+          reviewFact("playbook", concept.suggested_playbook ? humanize(concept.suggested_playbook) : null),
+          reviewFact("tone", concept.tone),
+        ]),
+        labeledText("Audience", concept.target_audience),
+        labeledText("Core message", concept.core_message),
+        textList("Key points", concept.key_points),
+        labeledText("Call to action", concept.cta),
+        textList("Research basis", concept.grounded_in),
+      ]),
+    );
+  }).filter(Boolean);
+  if (!rows.length) return null;
+  return el("section", { class: "artifact-section" },
+    el("h4", {}, `Concept options (${rows.length})`),
+    el("ul", { class: "approval-concepts" }, rows),
+  );
+}
+
+function runtimeDetails(artifact, approval) {
+  const plan = artifact.production_plan || {};
+  const recordedSelection = proposalRuntimeSelection(artifact);
+  const review = artifact.metadata?.runtime_review || {};
+  const presentation = review.presentation && typeof review.presentation === "object" ? review.presentation : {};
+  const selected = plan.render_runtime || review.approved_runtime;
+  const candidate = review.candidate_runtime;
+  if (!selected && !candidate && !Object.keys(presentation).length) return null;
+  const stateLabel = selected
+    ? proposalSelectionState(approval, recordedSelection, `Recommended · ${humanize(selected)} · pending`, `Selected · ${humanize(selected)}`, humanize(selected))
+    : candidate ? proposalSelectionState(approval, recordedSelection, `Recommended · ${humanize(candidate)} · pending`, `Selected · ${humanize(candidate)}`, humanize(candidate)) : "Pending selection";
+  const rows = Object.entries(presentation).map(([runtime, detail]) => {
+    if (!detail || typeof detail !== "object") return null;
+    const isSelected = String(selected || "").toLowerCase() === runtime.toLowerCase();
+    const isCandidate = !selected && String(candidate || "").toLowerCase() === runtime.toLowerCase();
+    const label = isSelected
+      ? proposalSelectionState(approval, recordedSelection, "Recommended · pending", "Approved runtime")
+      : isCandidate ? proposalSelectionState(approval, recordedSelection, "Recommended · pending", "Selected runtime") : detail.available === false ? "Unavailable" : "Option";
+    return el("li", { class: isSelected || isCandidate ? "selected" : "" },
+      el("div", { class: "approval-item-title" },
+        el("h5", {}, humanize(runtime)),
+        el("span", { class: `approval-state ${isSelected && approval.approved ? "approved" : "pending"}` }, label),
+      ),
+      labeledText("Best for", detail.best_for),
+      labeledText("Tradeoff", detail.tradeoff),
+      labeledText("Recommendation", detail.recommendation),
+      labeledText("Why not selected", detail.rejected_because),
+    );
+  }).filter(Boolean);
+  return el("section", { class: "artifact-section" },
+    el("div", { class: "artifact-section-head" },
+      el("h4", {}, "Render runtime"),
+      el("span", { class: `approval-state ${selected && approval.approved ? "approved" : "pending"}` }, stateLabel),
+    ),
+    rows.length ? el("ul", { class: "artifact-options" }, rows) : null,
+  );
+}
+
+function proposalSupportingDetails(artifact, approval) {
+  const plan = artifact.production_plan || {};
+  const cost = artifact.cost_estimate || {};
+  const metadata = artifact.metadata || {};
+  const warnings = (metadata.preflight?.runtime_warnings || []).filter((warning) => {
+    const text = String(warning);
+    return /hyperframes|remotion|ffmpeg|runtime|render|memory|chrome/i.test(text)
+      && !/provider_menu_summary|torch|shm\.dll|transcriber|whisper|kokoro/i.test(text);
+  });
+  const revision = metadata.proposal_revision ?? artifact.revision;
+  const tradeoffs = (plan.quality_tradeoffs || []).map((item) => el("li", {},
+    labeledText("Tradeoff", item.tradeoff),
+    labeledText("Recommendation", item.recommendation),
+    labeledText("Quality impact", item.quality_impact),
+  ));
+  const alternatives = (plan.alternative_paths || []).map((item) => el("li", {},
+    labeledText("Path", item.description),
+    reviewFacts([
+      reviewFact("estimated cost", item.total_cost_usd != null ? fmtMoney(item.total_cost_usd) : null),
+      reviewFact("quality", item.quality_level ? humanize(item.quality_level) : null),
+    ]),
+    labeledText("What changes", item.what_changes),
+  ));
+  const costs = (cost.line_items || []).filter((item) => Number(item.quantity ?? 1) !== 0 || Number(item.estimated_usd) !== 0).map((item) => el("li", {},
+    el("div", { class: "approval-item-title" },
+      el("h5", {}, String(item.operation || humanize(item.tool || "Cost item"))),
+      el("span", { class: "artifact-cost" }, fmtMoney(item.estimated_usd)),
+    ),
+    labeledText("Notes", item.notes),
+  ));
+  return [
+    el("section", { class: "artifact-section" },
+      el("h4", {}, "Plan and cost"),
+      reviewFacts([
+        reviewFact("pipeline", plan.pipeline ? humanize(plan.pipeline) : null),
+        reviewFact("composition", plan.composition_mode ? humanize(plan.composition_mode) : null),
+        reviewFact("creative renderer", plan.renderer_family ? humanize(plan.renderer_family) : null),
+        reviewFact("playbook", plan.playbook ? humanize(plan.playbook) : null),
+        reviewFact("estimated cost", cost.total_estimated_usd != null ? fmtMoney(cost.total_estimated_usd) : null),
+        reviewFact("budget", cost.budget_cap_usd != null ? fmtMoney(cost.budget_cap_usd) : null),
+        reviewFact("revision", revision != null ? `Revision ${revision}` : null),
+        reviewFact("approval", approval.label),
+      ]),
+      detailGroup(`Quality tradeoffs (${tradeoffs.length})`, [el("ul", { class: "artifact-options" }, tradeoffs)]),
+      detailGroup(`Alternative paths (${alternatives.length})`, [el("ul", { class: "artifact-options" }, alternatives)]),
+      detailGroup(`Cost items (${costs.length})`, [el("ul", { class: "artifact-options" }, costs)]),
+      plan.art_direction ? detailGroup("Art direction", [labeledText("Proposal direction", plan.art_direction)]) : null,
+    ),
+    warnings.length ? el("section", { class: "artifact-section artifact-warnings", role: "note" },
+      el("h4", {}, "Runtime warnings"),
+      el("ul", {}, warnings.map((warning) => el("li", {}, String(warning)))),
+    ) : null,
+    artifact.approval?.user_notes ? detailGroup("Approval notes", [el("p", {}, String(artifact.approval.user_notes))]) : null,
+  ].filter(Boolean);
+}
+
+function fullProposalContent(artifact, stage, pipelineType) {
+  const approval = proposalApprovalState(artifact, stage, pipelineType);
+  const recordedSelection = proposalConceptSelection(artifact);
+  return [
+    el("div", { class: `artifact-approval-state ${approval.approved ? "approved" : "pending"}`, role: "status" },
+      el("strong", {}, approval.label),
+      el("span", {}, proposalApprovalMessage(approval)),
+    ),
+    proposalConcepts(artifact, approval),
+    artifact.selected_concept?.rationale ? el("section", { class: "artifact-section" },
+      el("h4", {}, proposalSelectionState(approval, recordedSelection, "Recommendation rationale · pending", "Approved concept rationale", "concept rationale")),
+      el("p", { class: "artifact-full-text" }, String(artifact.selected_concept.rationale)),
+      textList("Requested modifications", artifact.selected_concept.modifications),
+    ) : null,
+    runtimeDetails(artifact, approval),
+    ...proposalSupportingDetails(artifact, approval),
+  ].filter(Boolean);
+}
+
+function decisionRevisionGroups(decisions) {
+  const latest = new Map();
+  decisions.forEach((decision, index) => {
+    if (!decision || typeof decision !== "object") return;
+    const key = `${decision.category || "decision"}::${decision.subject || ""}`;
+    latest.set(key, index);
+  });
+  const current = [];
+  const history = [];
+  decisions.forEach((decision, index) => {
+    if (!decision || typeof decision !== "object") return;
+    const key = `${decision.category || "decision"}::${decision.subject || ""}`;
+    const entry = { decision, index };
+    if (latest.get(key) === index) current.push(entry);
+    else history.push(entry);
+  });
+  return { current, history };
+}
+
+function fullDecisionLogContent(artifact) {
+  const decisions = Array.isArray(artifact.decisions) ? artifact.decisions : [];
+  const groups = decisionRevisionGroups(decisions);
+  const renderDecision = ({ decision, index }, superseded) => {
+    const state = decisionState(decision);
+    const options = (decision.options_considered || []).map((option) => {
+      if (!option || typeof option !== "object") return null;
+      const selected = String(option.option_id ?? option.label) === String(decision.selected);
+      return el("li", { class: selected ? "selected" : "" },
+        el("div", { class: "approval-item-title" },
+          el("h5", {}, String(option.label || option.option_id || "Option")),
+          selected ? el("span", { class: `approval-state ${state.key}` }, state.label) : null,
+        ),
+        labeledText("Rationale", option.reason),
+        labeledText("Rejected because", option.rejected_because),
+        option.score != null ? reviewFacts([reviewFact("score", String(option.score))]) : null,
+      );
+    }).filter(Boolean);
+    const details = el("div", { class: "decision-card-details" },
+      labeledText("Full decision reason", decision.reason),
+      reviewFacts([
+        reviewFact("stage", decision.stage ? humanize(decision.stage) : null),
+        reviewFact("confidence", decision.confidence != null ? String(decision.confidence) : null),
+        reviewFact("history", superseded ? "Superseded by a later entry" : null),
+      ]),
+    );
+    return el("li", { class: "approval-decision", "data-decision-id": decision.decision_id || null, "data-decision-index": index },
+      el("div", { class: "approval-item-title" },
+        el("div", {},
+          el("span", { class: "artifact-decision-category" }, humanize(decision.category || "decision")),
+          el("h4", {}, String(decision.subject || "Decision")),
+        ),
+        el("span", { class: `approval-state approval-decision-state ${state.key}` }, state.label),
+      ),
+      el("p", { class: "artifact-decision-selection" },
+        el("span", {}, state.key === "pending" ? "Selection" : "Selected label"),
+        el("strong", {}, decisionSelectedLabel(decision)),
+      ),
+      el("p", { class: "artifact-decision-reason" }, shortText(decision.reason, 180)),
+      detailGroup(`Options and rationale (${options.length})`, [el("ul", { class: "artifact-options" }, options)]),
+      detailGroup("Decision details", [details]),
+    );
+  };
+  const currentRows = groups.current.map((entry) => renderDecision(entry, false));
+  const historyRows = groups.history.map((entry) => renderDecision(entry, true));
+  const total = currentRows.length + historyRows.length;
+  if (!total) return [el("p", { class: "hint" }, "No saved decisions are present in this decision log.")];
+  return [el("section", { class: "artifact-section decision-log-section" },
+    el("h4", {}, `Saved decisions (${total})`),
+    el("p", { class: "artifact-section-intro" }, "Current decisions are shown first. Pending means no selection is recorded; Selected · not approved awaits human approval. Open a card for options and details."),
+    el("ol", { class: "approval-decisions current-decisions" }, currentRows),
+    historyRows.length ? el("details", { class: "artifact-disclosure decision-history" },
+      el("summary", {}, `Earlier decision revisions (${historyRows.length})`),
+      el("ol", { class: "approval-decisions decision-history-list" }, historyRows),
+    ) : null,
+  )];
+}
+
 function renderDrawer(s) {
   if (!selectedStage) return null;
   const st = s.stages.find((x) => x.name === selectedStage);
@@ -287,36 +645,45 @@ function renderDrawer(s) {
   }
 
   const names = artifactNamesForStage(st);
+  const hasDecisionLog = Boolean(s.artifacts.decision_log && names.includes("decision_log"));
+  if (hasDecisionLog) body.classList.add("drawer-scroll-region");
   let shown = false;
   for (const name of names) {
     const artifact = s.artifacts[name];
     if (!artifact) continue;
     shown = true;
-    const summary = artifactReviewContent(name, artifact);
+    const fullReview = name === "proposal_packet" || name === "decision_log";
+    const summary = fullReview
+      ? name === "proposal_packet" ? fullProposalContent(artifact, st, s.pipeline?.pipeline_type) : fullDecisionLogContent(artifact)
+      : artifactReviewContent(name, artifact, st, s.pipeline?.pipeline_type);
     body.append(
-      el("div", { class: "d-cat", style: "font-family:var(--mono);font-size:calc(9.5px * var(--fs-scale));color:var(--text-3);letter-spacing:.1em;text-transform:uppercase;margin:6px 0 4px" }, name),
-      el("div", { class: "drawer-artifact-summary" },
-        el("h4", {}, artifactReviewTitle(name, artifact, s)),
-        ...summary),
-      s.pipeline?.pipeline_type === "openmontage-studio"
-        ? el("a", { class: "chip drawer-studio-link", href: `/studio/${encodedProjectId}` }, "Open Studio for the readable document →")
-        : null,
+      el("section", { class: "drawer-artifact", "data-artifact": name },
+        el("div", { class: "d-cat artifact-kicker" }, humanize(name)),
+        el("div", { class: "drawer-artifact-summary" },
+          el("h3", {}, artifactReviewTitle(name, artifact, s)),
+          ...summary)),
     );
   }
   if (!shown) {
     body.append(el("div", { class: "hint" },
       st.status === "pending" ? "This stage hasn't run yet." : "No canonical artifact found on disk for this stage."));
   }
+  const studioLink = shown && s.pipeline?.pipeline_type === "openmontage-studio"
+    ? el("a", { class: "chip drawer-studio-link", href: `/studio/${encodedProjectId}` }, "Review in Studio")
+    : null;
+  if (studioLink && !hasDecisionLog) body.append(studioLink);
 
-  return el("div", { class: "drawer" },
+  const drawerId = `stage-drawer-${st.name.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+  return el("section", { class: `drawer${hasDecisionLog ? " drawer-wide" : ""}`, id: drawerId, role: "region", "aria-labelledby": `${drawerId}-title`, tabindex: "-1" },
     el("div", { class: "drawer-head" },
-      el("h3", {}, `${st.name} — ${st.status}`),
+      el("h2", { id: `${drawerId}-title` }, `${humanize(st.name)} — ${humanize(st.status)}`),
       st.gate_skipped ? el("span", { class: "gate-chip" }, "⚑ GATE SKIPPED") : null,
       st.versions > 1 ? el("span", { class: "ver-chip" }, `v${st.versions}`) : null,
-      st.timestamp ? el("span", { class: "meta", style: "font-family:var(--mono);font-size:calc(10.5px * var(--fs-scale));color:var(--text-3)" }, st.timestamp) : null,
-      el("span", { class: "close", onclick: () => toggleDrawer(st.name) }, "CLOSE ✕"),
+      st.timestamp ? el("span", { class: "meta drawer-timestamp" }, st.timestamp) : null,
+      el("button", { class: "drawer-close", type: "button", onclick: () => toggleDrawer(st.name), "aria-label": `Close ${humanize(st.name)} drawer` }, "Close"),
     ),
     body,
+    studioLink && hasDecisionLog ? el("div", { class: "drawer-actions" }, studioLink) : null,
   );
 }
 
@@ -426,7 +793,7 @@ function genericArtifactSummary(artifact) {
   return [reviewFacts(facts), ...items].filter(Boolean);
 }
 
-function artifactReviewContent(name, artifact) {
+function artifactReviewContent(name, artifact, stage = null, pipelineType = "openmontage-studio") {
   if (name === "brief") {
     return [
       artifact.hook ? el("p", { class: "approval-lead" }, artifact.hook) : null,
@@ -440,20 +807,38 @@ function artifactReviewContent(name, artifact) {
     ].filter(Boolean);
   }
   if (name === "proposal_packet") {
-    const selected = (artifact.selected_concept || {}).concept_id;
+    const selected = artifact.selected_concept?.concept_id;
+    const selectedConcept = (artifact.concept_options || []).find((concept) => String(concept.id) === String(selected));
     const plan = artifact.production_plan || {};
     const cost = artifact.cost_estimate || {};
+    const runtimeReview = artifact.metadata?.runtime_review || {};
+    const runtime = plan.render_runtime || runtimeReview.approved_runtime;
+    const candidate = runtimeReview.candidate_runtime;
+    const approval = proposalApprovalState(artifact, stage, pipelineType);
+    const recordedConceptSelection = proposalConceptSelection(artifact);
+    const recordedRuntimeSelection = proposalRuntimeSelection(artifact);
     return [
+      el("div", { class: `approval-proposal-state ${approval.approved ? "approved" : "pending"}`, role: "status" },
+        el("strong", {}, approval.label),
+        el("span", {}, proposalApprovalMessage(approval)),
+      ),
       reviewFacts([
-        reviewFact("runtime", plan.render_runtime),
-        reviewFact("pipeline", plan.pipeline),
+        reviewFact("runtime", runtime
+          ? proposalSelectionState(approval, recordedRuntimeSelection, `${humanize(runtime)} · recommended, pending`, humanize(runtime), humanize(runtime))
+          : candidate ? proposalSelectionState(approval, recordedRuntimeSelection, `${humanize(candidate)} · recommended, pending`, humanize(candidate), humanize(candidate)) : "Pending selection"),
+        reviewFact("composition", plan.composition_mode ? humanize(plan.composition_mode) : null),
+        reviewFact("pipeline", plan.pipeline ? humanize(plan.pipeline) : null),
         reviewFact("estimated cost", cost.total_estimated_usd != null ? fmtMoney(cost.total_estimated_usd) : null),
         reviewFact("concepts", Array.isArray(artifact.concept_options) ? artifact.concept_options.length : null),
       ]),
-      titledItems(artifact.concept_options, selected),
-      (artifact.selected_concept || {}).rationale
-        ? el("p", { class: "approval-rationale" },
-          el("b", {}, "WHY THIS CONCEPT  "), shortText(artifact.selected_concept.rationale))
+      selectedConcept ? el("div", { class: "approval-recommended-concept" },
+        el("span", { class: `approval-state ${approval.approved ? "approved" : "pending"}` }, proposalSelectionState(approval, recordedConceptSelection, "Recommended · pending", "Approved concept")),
+        el("h3", {}, String(selectedConcept.title || selectedConcept.name || selected)),
+        selectedConcept.hook ? el("p", {}, String(selectedConcept.hook)) : null,
+      ) : null,
+      artifact.selected_concept?.rationale
+        ? el("p", { class: "approval-rationale approval-full-rationale" },
+          el("b", {}, proposalSelectionState(approval, recordedConceptSelection, "RECOMMENDATION RATIONALE · PENDING  ", "APPROVED CONCEPT RATIONALE  ", "CONCEPT RATIONALE")), String(artifact.selected_concept.rationale))
         : null,
     ].filter(Boolean);
   }
@@ -727,7 +1112,7 @@ function renderApprovalReview(s) {
         el("a", { class: "chip", href: `/studio/${encodedProjectId}` }, "OPEN STUDIO →")),
       el("div", { class: "approval-review-foot" },
         el("span", {}, "Next step: ask the agent to verify the exact artifact and restore the automatic checkpoint, then continue production."),
-        el("button", { type: "button", onclick: () => toggleDrawer(recovery.name) }, "OPEN FULL ARTIFACT")));
+        el("button", { type: "button", "data-drawer-open": recovery.name, onclick: () => toggleDrawer(recovery.name) }, "OPEN FULL ARTIFACT")));
   }
   const awaiting = s.stages.find((item) => needsHumanReview(item, s));
   if (!awaiting) return null;
@@ -749,7 +1134,7 @@ function renderApprovalReview(s) {
   },
     el("div", { class: "approval-artifact-kicker" }, humanize(name)),
     el("h2", {}, artifactReviewTitle(name, artifact, s)),
-    ...artifactReviewContent(name, artifact),
+    ...artifactReviewContent(name, artifact, awaiting, s.pipeline?.pipeline_type),
   ));
 
   if (!artifacts.length) {
@@ -778,8 +1163,6 @@ function renderApprovalReview(s) {
     ),
     reviewSummary ? el("div", { class: "approval-review-note" },
       el("b", {}, "SELF-REVIEW  "), shortText(reviewSummary, 260)) : null,
-    proposalNeedsReview ? el("p", { class: "approval-guidance", role: "status" },
-      "Next step: open Studio to review and approve the proposal. Follow any runtime setup shown there before continuing.") : null,
     el("div", { class: "approval-artifacts" }, artifacts),
     el("div", { class: "approval-review-foot" },
       el("span", {}, proposalNeedsReview
@@ -787,7 +1170,7 @@ function renderApprovalReview(s) {
         : nextStage
           ? `After approval, continue at ${humanize(nextStage.name)}.${s.stages.some((stage) => sourceOnlyNarration(stage, s)) ? " Source-only narration is skipped." : ""}`
           : "This is the final approval gate."),
-      el("button", { type: "button", onclick: () => toggleDrawer(awaiting.name) }, "OPEN FULL ARTIFACT"),
+      el("button", { type: "button", "data-drawer-open": awaiting.name, onclick: () => toggleDrawer(awaiting.name) }, "OPEN FULL ARTIFACT"),
     ),
   );
 }
@@ -828,7 +1211,15 @@ function openNarrModal(card) {
 }
 
 function closeModal() { modal.classList.remove("open"); }
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  const modalOpen = modal.classList.contains("open");
+  closeModal();
+  if (!modalOpen && selectedStage) {
+    e.preventDefault();
+    toggleDrawer(selectedStage);
+  }
+});
 modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
 
 // ---------------------------------------------------------------------------
@@ -839,36 +1230,48 @@ function renderDecisions(s) {
   const log = s.artifacts.decision_log;
   const decisions = (log && log.decisions) || [];
   if (!decisions.length) return null;
-  const body = el("div", { class: "panel-body" });
-  // Collapse by category+subject: a decision that changed mid-run (e.g. voice
-  // openai_onyx → chirp3) is superseded by the later entry — show the CURRENT
-  // choice, not the first one recorded, and mark that it was revised.
-  const current = new Map();
-  decisions.forEach((d, i) => {
-    const key = `${d.category || "decision"}::${d.subject || ""}`;
-    const prev = current.get(key);
-    current.set(key, { d, order: i, revised: prev ? prev.revised + 1 : 0 });
-  });
-  const shown = [...current.values()].sort((a, b) => b.order - a.order).slice(0, 8);
-  for (const { d, revised } of shown) {
-    const selLabel = (() => {
-      // Prefer the human label of the selected option over its bare id.
-      const opt = (d.options_considered || []).find((o) => (o.option_id ?? o.label) === d.selected);
-      return (opt && opt.label) || d.selected || "";
-    })();
-    const alts = (d.options_considered || [])
-      .filter((o) => (o.option_id ?? o.label) !== d.selected && (o.option_id || o.label));
-    body.append(el("div", { class: "decision" },
-      el("div", { class: "d-cat" }, `${d.category || "decision"}${d.confidence ? ` · ${d.confidence}` : ""}`,
-        revised ? el("span", { class: "d-revised" }, " · revised") : null),
-      el("div", { class: "d-pick" }, `${d.subject || ""} `, el("span", { class: "arrow" }, "→"), ` ${selLabel}`),
-      d.reason ? el("div", { class: "d-why" }, d.reason) : null,
-      alts.length ? el("div", { class: "d-alt" }, "also considered: ",
-        alts.slice(0, 3).map((o, i) => [i ? " · " : "", el("s", {}, o.label || o.option_id)]).flat()) : null,
+  const groups = decisionRevisionGroups(decisions);
+  const body = el("div", { class: "panel-body decision-rail-body" });
+  const renderDecision = ({ decision, index }, superseded) => {
+    const state = decisionState(decision);
+    const revised = groups.history.some((entry) => entry.decision.category === decision.category && entry.decision.subject === decision.subject);
+    const options = (decision.options_considered || []).filter((option) => option && typeof option === "object");
+    return el("details", { class: "decision decision-rail-card", "data-decision-id": decision.decision_id || null, "data-decision-index": index },
+      el("summary", { class: "decision-rail-summary" },
+        el("span", { class: "d-cat" }, humanize(decision.category || "decision"),
+          revised && !superseded ? el("span", { class: "d-revised" }, " · revised") : null),
+        el("span", { class: "d-pick" }, `${decision.subject || "Decision"} `, el("span", { class: "arrow" }, "→"), ` ${decisionSelectedLabel(decision)}`),
+        el("span", { class: `approval-state ${state.key}` }, state.label),
+        decision.reason ? el("span", { class: "d-why" }, shortText(decision.reason, 140)) : null,
+      ),
+      el("div", { class: "decision-rail-details" },
+        decision.reason ? el("p", { class: "d-why" }, String(decision.reason)) : null,
+        options.length ? el("ul", { class: "decision-rail-options" }, options.map((option) => {
+          const selected = String(option.option_id ?? option.label) === String(decision.selected);
+          return el("li", { class: selected ? "selected" : "" },
+            el("strong", {}, String(option.label || option.option_id || "Option")),
+            option.reason ? el("span", {}, String(option.reason)) : null,
+            option.rejected_because ? el("span", {}, `Not selected: ${String(option.rejected_because)}`) : null,
+          );
+        })) : null,
+        superseded ? el("p", { class: "d-alt" }, "Superseded by a later entry.") : null,
+      ),
+    );
+  };
+  const currentRows = groups.current.slice().sort((a, b) => b.index - a.index).map((entry) => renderDecision(entry, false));
+  const historyRows = groups.history.slice().sort((a, b) => b.index - a.index).map((entry) => renderDecision(entry, true));
+  body.append(...currentRows);
+  if (historyRows.length) {
+    body.append(el("details", { class: "decision-rail-history" },
+      el("summary", {}, `Earlier revisions (${historyRows.length})`),
+      el("div", { class: "decision-rail-history-list" }, historyRows),
     ));
   }
-  return el("div", { class: "panel" },
-    el("div", { class: "panel-head" }, el("h2", {}, "Decisions"), el("span", { class: "meta" }, "decision_log.json")),
+  return el("div", { class: "panel decision-rail-panel" },
+    el("div", { class: "panel-head" },
+      el("h2", {}, "Decisions"),
+      el("span", { class: "meta" }, `${groups.current.length} current${groups.history.length ? ` · ${groups.history.length} earlier` : ""}`),
+    ),
     body);
 }
 

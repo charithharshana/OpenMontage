@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import subprocess
 from pathlib import Path
@@ -284,6 +285,38 @@ def test_proposal_apply_preserves_pending_approval_and_render_runtime(tmp_path):
     revised = json.loads(json.dumps(proposal))
     revised["approval"]["status"] = "approved"
 
+    secret = "proposal-fixture-secret"
+    original_runtime = revised["production_plan"]["render_runtime"]
+    revised["production_plan"]["render_runtime"] = secret
+    with pytest.raises(studio.StudioError, match="selected renderer is locked|render_runtime is locked") as raised:
+        studio.apply_document_artifact(project, "proposal", {
+            "expected_version": document["version"], "expected_sha256": document["sha256"],
+            "expected_artifact_digest": studio._canonical_json_digest(proposal),
+            "expected_candidate_digest": document["candidate_artifact"]["sha256"], "artifact": revised,
+        })
+    assert secret not in raised.value.detail
+    assert "Failed validating" not in raised.value.detail
+    assert "On instance" not in raised.value.detail
+    assert "On schema" not in raised.value.detail
+    assert len(raised.value.detail) <= 500
+    assert studio._load_checkpoint_file(project, "proposal")["artifacts"]["proposal_packet"] == proposal
+
+    revised["production_plan"]["render_runtime"] = original_runtime
+    revised["concept_options"] = revised["concept_options"][:2]
+    with pytest.raises(studio.StudioError) as raised:
+        studio.apply_document_artifact(project, "proposal", {
+            "expected_version": document["version"], "expected_sha256": document["sha256"],
+            "expected_artifact_digest": studio._canonical_json_digest(proposal),
+            "expected_candidate_digest": document["candidate_artifact"]["sha256"], "artifact": revised,
+        })
+    assert secret not in raised.value.detail
+    assert "Failed validating" not in raised.value.detail
+    assert "On instance" not in raised.value.detail
+    assert "On schema" not in raised.value.detail
+    assert len(raised.value.detail) <= 500
+    assert studio._load_checkpoint_file(project, "proposal")["artifacts"]["proposal_packet"] == proposal
+
+    revised["concept_options"] = proposal["concept_options"]
     result = studio.apply_document_artifact(project, "proposal", {
         "expected_version": document["version"], "expected_sha256": document["sha256"],
         "expected_artifact_digest": studio._canonical_json_digest(proposal),
@@ -297,8 +330,9 @@ def test_proposal_apply_preserves_pending_approval_and_render_runtime(tmp_path):
     assert result["checkpoint"]["status"] == "awaiting_human"
 
 
-def test_proposal_apply_rejects_render_runtime_change(tmp_path):
-    """Finding 5: changing a locked render_runtime through canonical apply
+@pytest.mark.parametrize("submitted_runtime", ["remotion", None])
+def test_proposal_apply_rejects_render_runtime_change(tmp_path, submitted_runtime):
+    """Finding 5: changing or removing a locked render_runtime through canonical apply
     must be rejected."""
     project = tmp_path / "film"
     _write_json(project / "project.json", {
@@ -324,7 +358,10 @@ def test_proposal_apply_rejects_render_runtime_change(tmp_path):
         "title": "Proposal", "kind": "proposal", "artifact": proposal,
     })
     revised = json.loads(json.dumps(proposal))
-    revised["production_plan"]["render_runtime"] = "remotion"  # was hyperframes
+    if submitted_runtime is None:
+        revised["production_plan"].pop("render_runtime")
+    else:
+        revised["production_plan"]["render_runtime"] = submitted_runtime
 
     with pytest.raises(studio.StudioError, match="render_runtime is locked"):
         studio.apply_document_artifact(project, "proposal", {
@@ -332,6 +369,8 @@ def test_proposal_apply_rejects_render_runtime_change(tmp_path):
             "expected_artifact_digest": studio._canonical_json_digest(proposal),
             "expected_candidate_digest": document["candidate_artifact"]["sha256"], "artifact": revised,
         })
+    assert studio._load_checkpoint_file(project, "proposal")["artifacts"]["proposal_packet"] == proposal
+    assert json.loads((project / "artifacts" / "proposal_packet.json").read_text(encoding="utf-8")) == proposal
 
 
 def test_studio_approval_requires_synchronized_document_and_artifact_binding(tmp_path):
@@ -1094,22 +1133,37 @@ def test_http_proposal_approval_requires_explicit_allowed_runtime(tmp_path, monk
         assert pending["render_runtime"] is None
         assert pending["candidate_runtime"] == "hyperframes"
         assert pending["runtime_options"] == ["hyperframes", "ffmpeg"]
+        assert set(("render_runtime", "candidate_runtime", "runtime_options")) <= set(pending)
         fingerprint = pending["review_fingerprint"]
         assert fingerprint == studio.checkpoint_fingerprint(checkpoint, project)
         decision_url = "/api/studio/film/stages/proposal/decision"
+        before = {
+            path.relative_to(project): path.read_bytes()
+            for path in project.rglob("*") if path.is_file()
+        }
 
         missing = client.post(decision_url, headers=headers, json={
             "action": "approve", "review_fingerprint": fingerprint,
         })
         assert missing.status_code == 422
-        assert "render_runtime is required" in missing.json()["detail"]
+        assert "Choose an available renderer" in missing.json()["detail"]
+        assert "render_runtime" not in missing.json()["detail"]
+        assert len(missing.json()["detail"]) <= 300
 
         invalid = client.post(decision_url, headers=headers, json={
             "action": "approve", "review_fingerprint": fingerprint,
             "render_runtime": "remotion",
         })
         assert invalid.status_code == 422
-        assert "render_runtime must be one of" in invalid.json()["detail"]
+        assert "Remotion is not available for this proposal" in invalid.json()["detail"]
+        assert "HyperFrames" in invalid.json()["detail"]
+        assert "FFmpeg" in invalid.json()["detail"]
+        assert len(invalid.json()["detail"]) <= 300
+        after_rejections = {
+            path.relative_to(project): path.read_bytes()
+            for path in project.rglob("*") if path.is_file()
+        }
+        assert after_rejections == before
         assert studio._load_checkpoint_file(project, "proposal")["status"] == "awaiting_human"
 
         changes = client.post(decision_url, headers=headers, json={
@@ -1118,6 +1172,7 @@ def test_http_proposal_approval_requires_explicit_allowed_runtime(tmp_path, monk
         })
         assert changes.status_code == 200, changes.text
         assert studio._load_checkpoint_file(project, "proposal")["status"] == "awaiting_human"
+        assert (project / "studio" / "gate_decisions.jsonl").is_file()
 
         approved = client.post(decision_url, headers=headers, json={
             "action": "approve", "feedback": "Use HyperFrames",
@@ -1125,7 +1180,16 @@ def test_http_proposal_approval_requires_explicit_allowed_runtime(tmp_path, monk
         })
         assert approved.status_code == 200, approved.text
         receipt = approved.json()["receipt"]
+        state = client.get("/api/studio/film", headers=headers).json()
+        progress = state["progress"]
+        assert progress["active_stage"] == "script"
+        proposal_stage = next(stage for stage in state["stages"] if stage["name"] == "proposal")
+        assert proposal_stage["approval_status"] == "approved"
+        assert proposal_stage["approval_receipt"]["receipt_id"] == receipt["receipt_id"]
 
+    from lib.checkpoint import get_next_stage
+    assert get_next_stage(project.parent, project.name, "openmontage-studio") == "script"
+    assert studio.approval_is_current(project, "proposal")
     saved = studio._load_checkpoint_file(project, "proposal")
     approved_proposal = saved["artifacts"]["proposal_packet"]
     assert saved["status"] == "completed"
@@ -1137,6 +1201,8 @@ def test_http_proposal_approval_requires_explicit_allowed_runtime(tmp_path, monk
     assert approved_proposal["metadata"]["runtime_review"]["approved_runtime"] == "hyperframes"
     assert approved_proposal["metadata"]["runtime_review"]["render_runtime_locked"] is True
     assert approved_proposal["metadata"]["runtime_review"]["status"] == "approved_backlot_studio"
+    assert approved_proposal["metadata"]["runtime_review"]["candidate_runtime"] == "hyperframes"
+    assert approved_proposal["metadata"]["runtime_review"]["presentation"]["remotion"]["available"] is False
     assert "Approved runtime: hyperframes" in approved_proposal["metadata"]["runtime_review"]["approved_value_statement"]
     assert json.loads((project / "artifacts" / "proposal_packet.json").read_text(encoding="utf-8")) == approved_proposal
     document = studio.get_document(project, "proposal")
@@ -1146,6 +1212,347 @@ def test_http_proposal_approval_requires_explicit_allowed_runtime(tmp_path, monk
     assert receipt["document"]["sha256"] == document["sha256"]
     assert receipt["approved_fingerprint"] == studio.checkpoint_fingerprint(saved, project)
     assert studio.read_gate_log(project)[-1]["receipt_id"] == receipt["receipt_id"]
+
+
+@pytest.mark.parametrize("selected_runtime", ["hyperframes", "ffmpeg"])
+def test_proposal_approval_appends_runtime_decision_and_reload_is_current(tmp_path, selected_runtime):
+    from backlot.state import load_board_state
+    from lib.checkpoint import get_next_stage
+    from schemas.artifacts import validate_artifact
+
+    project = tmp_path / "one-storm-one-street"
+    checkpoint = _pending_proposal_without_runtime(project)
+    proposal = checkpoint["artifacts"]["proposal_packet"]
+    proposal["concept_options"][1]["title"] = "The Street Is a Fast Lane"
+    proposal["selected_concept"] = {
+        "concept_id": "c2",
+        "rationale": "The recommended concept remains independently pending.",
+    }
+    proposal["production_plan"]["pipeline"] = "openmontage-studio"
+    proposal["metadata"]["selection_state"] = {
+        "concept": "pending",
+        "render_runtime": "unselected_human_choice_required_during_studio_approval",
+    }
+    proposal["approval"]["user_notes"] = "No approval or runtime selection has been recorded."
+    proposal["metadata"]["runtime_review"]["presentation"] = {
+        "hyperframes": {"available": True},
+        "remotion": {
+            "available": False,
+            "rejected_because": "runtime not available on this machine: remotion-composer node_modules are NOT installed",
+        },
+        "ffmpeg": {"available": True},
+    }
+    decision_log = {
+        "version": "1.0",
+        "project_id": project.name,
+        "decisions": [
+            {
+                "decision_id": "d-proposal-001",
+                "stage": "proposal",
+                "category": "concept_selection",
+                "subject": "Proposal concept direction",
+                "options_considered": [{
+                    "option_id": "c2", "label": "The Street Is a Fast Lane",
+                    "score": 0.94, "reason": "Matches the storm-drainage brief.",
+                }],
+                "selected": "pending",
+                "reason": "The concept remains independently pending.",
+                "user_visible": True,
+                "user_approved": False,
+                "confidence": 0.88,
+            },
+            {
+                "decision_id": "d-proposal-002",
+                "stage": "proposal",
+                "category": "render_runtime_selection",
+                "subject": "Composition render runtime",
+                "options_considered": [
+                    {
+                        "option_id": "hyperframes", "label": "HyperFrames",
+                        "score": 0.93, "reason": "Best fit for original SVG street diagrams.",
+                    },
+                    {
+                        "option_id": "remotion", "label": "Remotion",
+                        "score": 0.72, "reason": "React mechanics could fit after setup.",
+                        "rejected_because": "runtime not available on this machine",
+                    },
+                    {
+                        "option_id": "ffmpeg", "label": "FFmpeg",
+                        "score": 0.42, "reason": "Available for local encoding and simple transitions.",
+                        "rejected_because": "Not recommended as sole runtime without an explicitly approved reduced-motion scope; not rejected by the agent as a human option.",
+                    },
+                ],
+                "selected": "pending",
+                "reason": "HyperFrames is recommended, not selected; the person chooses during Studio approval.",
+                "user_visible": True,
+                "user_approved": False,
+                "confidence": 0.86,
+            },
+        ],
+    }
+    write_checkpoint(
+        project.parent, project.name, "proposal", "awaiting_human",
+        {"proposal_packet": proposal, "decision_log": decision_log},
+        pipeline_type="openmontage-studio",
+        metadata={
+            "selection_state": {
+                "concept": "pending",
+                "render_runtime": "unselected_human_choice_required_during_studio_approval",
+            },
+            "approved_runtime": None,
+        },
+    )
+    _write_json(project / "artifacts" / "proposal_packet.json", proposal)
+    _write_json(project / "artifacts" / "decision_log.json", decision_log)
+    studio.save_document(project, "proposal", {
+        "content": studio._artifact_markdown("proposal_packet", proposal),
+        "title": "Proposal", "kind": "proposal", "artifact": proposal,
+        "expected_version": 1,
+        "expected_sha256": studio.get_document(project, "proposal")["sha256"],
+    })
+    checkpoint = studio._load_checkpoint_file(project, "proposal")
+    original_decisions = json.loads(json.dumps(decision_log["decisions"]))
+    original_concept = json.loads(json.dumps(original_decisions[0]))
+    original_runtime = json.loads(json.dumps(original_decisions[1]))
+
+    result = studio.record_gate_decision(
+        project, "proposal", "approve", "", studio.checkpoint_fingerprint(checkpoint, project),
+        render_runtime=selected_runtime,
+    )
+
+    saved = studio._load_checkpoint_file(project, "proposal")
+    approved = saved["artifacts"]["proposal_packet"]
+    inline_log = saved["artifacts"]["decision_log"]
+    stored_log = json.loads((project / "decision_log.json").read_text(encoding="utf-8"))
+    artifact_log = json.loads((project / "artifacts" / "decision_log.json").read_text(encoding="utf-8"))
+    assert len(inline_log["decisions"]) == 3
+    assert inline_log["decisions"][:2] == original_decisions
+    assert stored_log == inline_log == artifact_log
+    appended = inline_log["decisions"][-1]
+    assert appended["decision_id"] not in {item["decision_id"] for item in original_decisions}
+    assert appended["category"] == original_runtime["category"]
+    assert appended["subject"] == original_runtime["subject"]
+    assert appended["selected"] == selected_runtime
+    appended_options = {option["option_id"]: option for option in appended["options_considered"]}
+    assert set(appended_options) == {"hyperframes", "remotion", "ffmpeg"}
+    for option_id, option in appended_options.items():
+        original_option = next(item for item in original_runtime["options_considered"] if item["option_id"] == option_id)
+        assert option["reason"] == original_option["reason"]
+        if option_id == selected_runtime:
+            assert "rejected_because" not in option
+        else:
+            assert option["rejected_because"]
+            if option_id == "remotion":
+                assert option["rejected_because"] == proposal["metadata"]["runtime_review"]["presentation"]["remotion"]["rejected_because"]
+            else:
+                assert "superseded by explicitly approved" in option["rejected_because"].lower()
+    assert appended["user_approved"] is True
+    assert appended["reason"]
+    assert inline_log["decisions"][0] == original_concept
+    assert inline_log["decisions"][1] == original_runtime
+    validate_artifact("decision_log", inline_log)
+    assert approved["production_plan"]["render_runtime"] == selected_runtime
+    assert approved["metadata"]["runtime_review"]["approved_runtime"] == selected_runtime
+    assert approved["metadata"]["selection_state"]["render_runtime"] == selected_runtime
+    assert approved["metadata"]["selection_state"]["concept"] == "pending"
+    assert saved["metadata"]["selection_state"]["render_runtime"] == selected_runtime
+    assert saved["metadata"]["approved_runtime"] == selected_runtime
+    assert approved["approval"]["user_notes"] == f"Render runtime {selected_runtime} approved through Backlot Studio; other proposal choices are unchanged."
+
+    reloaded = studio._load_checkpoint_file(project, "proposal")
+    assert reloaded == saved
+    assert studio.pending_review(project) is None
+    assert studio.approval_is_current(project, "proposal", reloaded)
+    assert get_next_stage(project.parent, project.name, "openmontage-studio") == "script"
+    progress = studio.get_progress(project)
+    proposal_stage = next(stage for stage in progress["stages"] if stage["name"] == "proposal")
+    assert proposal_stage["approved"] is True
+    assert proposal_stage["approval_receipt"]["receipt_id"] == result["receipt"]["receipt_id"]
+    assert result["receipt"]["approved_fingerprint"] == studio.checkpoint_fingerprint(reloaded, project)
+    assert result["receipt"]["artifact"]["name"] == "proposal_packet"
+    assert result["receipt"]["artifact"]["sha256"] == studio._canonical_json_digest(approved)
+    document = studio.get_document(project, "proposal")
+    assert document["projection_status"] == "synchronized"
+    assert document["source"] == studio._artifact_markdown("proposal_packet", approved)
+    board = load_board_state(project)
+    board_runtime_decisions = [
+        item for item in board["artifacts"]["decision_log"]["decisions"]
+        if item["category"] == "render_runtime_selection"
+    ]
+    assert board_runtime_decisions[-1] == appended
+    assert board_runtime_decisions[0]["selected"] == "pending"
+
+
+def test_runtime_approval_ignores_later_same_category_different_subject(tmp_path):
+    project = tmp_path / "one-storm-one-street"
+    checkpoint = _pending_proposal_without_runtime(project)
+    proposal = checkpoint["artifacts"]["proposal_packet"]
+    proposal["production_plan"]["pipeline"] = "openmontage-studio"
+    proposal["metadata"]["runtime_review"]["presentation"] = {
+        "hyperframes": {"available": True},
+        "remotion": {
+            "available": False,
+            "rejected_because": "runtime not available on this machine",
+        },
+        "ffmpeg": {"available": True},
+    }
+    runtime_decision = {
+        "decision_id": "d-runtime-original",
+        "stage": "proposal",
+        "category": "render_runtime_selection",
+        "subject": "Composition render runtime",
+        "options_considered": [
+            {"option_id": "hyperframes", "label": "HyperFrames", "score": 0.9, "reason": "Matches the brief."},
+            {"option_id": "remotion", "label": "Remotion", "score": 0.7, "reason": "Requires setup.", "rejected_because": "runtime not available on this machine"},
+            {"option_id": "ffmpeg", "label": "FFmpeg", "score": 0.4, "reason": "Available for assembly."},
+        ],
+        "selected": "pending",
+        "reason": "The person chooses during Studio approval.",
+        "user_visible": True,
+        "user_approved": False,
+        "confidence": 0.86,
+    }
+    unrelated_decision = {
+        "decision_id": "d-render-report-runtime",
+        "stage": "proposal",
+        "category": "render_runtime_selection",
+        "subject": "Final report runtime",
+        "options_considered": [
+            {"option_id": "hyperframes", "label": "HyperFrames", "score": 1.0, "reason": "Used for the completed render."},
+        ],
+        "selected": "hyperframes",
+        "reason": "Records a different proposal runtime fact, not the pending composition choice.",
+        "user_visible": True,
+        "user_approved": True,
+        "confidence": 0.9,
+    }
+    original_decisions = [runtime_decision, unrelated_decision]
+    write_checkpoint(
+        project.parent, project.name, "proposal", "awaiting_human",
+        {"proposal_packet": proposal, "decision_log": {
+            "version": "1.0", "project_id": project.name,
+            "decisions": copy.deepcopy(original_decisions),
+        }},
+        pipeline_type="openmontage-studio",
+    )
+    _write_json(project / "artifacts" / "proposal_packet.json", proposal)
+    _write_json(project / "artifacts" / "decision_log.json", {
+        "version": "1.0", "project_id": project.name,
+        "decisions": copy.deepcopy(original_decisions),
+    })
+    studio.save_document(project, "proposal", {
+        "content": studio._artifact_markdown("proposal_packet", proposal),
+        "title": "Proposal", "kind": "proposal", "artifact": proposal,
+    })
+    checkpoint = studio._load_checkpoint_file(project, "proposal")
+
+    studio.record_gate_decision(
+        project, "proposal", "approve", "", studio.checkpoint_fingerprint(checkpoint, project),
+        render_runtime="ffmpeg",
+    )
+
+    decisions = studio._load_checkpoint_file(project, "proposal")["artifacts"]["decision_log"]["decisions"]
+    assert len(decisions) == 3
+    assert decisions[:2] == original_decisions
+    appended = decisions[-1]
+    assert appended["subject"] == "Composition render runtime"
+    assert appended["selected"] == "ffmpeg"
+    assert appended["decision_id"] != unrelated_decision["decision_id"]
+    assert {option["option_id"] for option in appended["options_considered"]} == {"hyperframes", "remotion", "ffmpeg"}
+    assert decisions[1] == unrelated_decision
+
+
+def test_runtime_approval_uses_latest_options_for_identified_pair():
+    proposal = sample_artifact("proposal_packet")
+    proposal["production_plan"].pop("render_runtime", None)
+    proposal["metadata"] = {"runtime_review": {"presentation": {
+        "hyperframes": {"available": True},
+        "ffmpeg": {"available": True},
+    }}}
+    old = {
+        "decision_id": "d-old", "stage": "proposal",
+        "category": "render_runtime_selection", "subject": "Target runtime",
+        "options_considered": [
+            {"option_id": "hyperframes", "label": "Old HyperFrames", "score": 0.9, "reason": "Old rationale."},
+        ],
+        "selected": "hyperframes", "reason": "Old choice.",
+    }
+    pending = {
+        "decision_id": "d-pending", "stage": "proposal",
+        "category": "render_runtime_selection", "subject": "Target runtime",
+        "options_considered": [
+            {"option_id": "hyperframes", "label": "Current HyperFrames", "score": 0.9, "reason": "Current rationale.", "rejected_because": "stale rejection"},
+            {"option_id": "ffmpeg", "label": "Current FFmpeg", "score": 0.4, "reason": "Current alternative."},
+        ],
+        "selected": "pending", "reason": "Current pending choice.",
+    }
+    updated = {
+        "proposal_packet": proposal,
+        "decision_log": {"version": "1.0", "project_id": "film", "decisions": [old, pending]},
+    }
+    original = copy.deepcopy(updated)
+
+    studio._append_runtime_decision(updated, "ffmpeg", "review-fingerprint")
+
+    decisions = updated["decision_log"]["decisions"]
+    assert decisions[:2] == original["decision_log"]["decisions"]
+    assert len(decisions) == 3
+    assert decisions[-1]["subject"] == "Target runtime"
+    assert decisions[-1]["options_considered"][0]["label"] == "Current HyperFrames"
+    assert decisions[-1]["options_considered"][0]["rejected_because"]
+    assert "rejected_because" not in decisions[-1]["options_considered"][1]
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_runtime_approval_does_not_fabricate_missing_or_ambiguous_subject_history(ambiguous):
+    proposal = sample_artifact("proposal_packet")
+    proposal["production_plan"].pop("render_runtime", None)
+    proposal["metadata"] = {"runtime_review": {"presentation": {
+        "hyperframes": {"available": True},
+        "remotion": {"available": False},
+        "ffmpeg": {"available": True},
+    }}}
+    def pending_decision(decision_id, subject):
+        return {
+            "decision_id": decision_id,
+            "stage": "proposal",
+            "category": "render_runtime_selection",
+            "subject": subject,
+            "options_considered": [
+                {"option_id": "hyperframes", "label": "HyperFrames", "score": 0.9, "reason": "Matches."},
+                {"option_id": "remotion", "label": "Remotion", "score": 0.7, "reason": "Unavailable.", "rejected_because": "runtime not available on this machine"},
+                {"option_id": "ffmpeg", "label": "FFmpeg", "score": 0.4, "reason": "Available."},
+            ],
+            "selected": "pending",
+            "reason": "Awaiting the person.",
+        }
+    decisions = []
+    if ambiguous:
+        decisions = [
+            pending_decision("d-first", "First runtime subject"),
+            pending_decision("d-second", "Second runtime subject"),
+        ]
+    else:
+        decisions = [{
+            "decision_id": "d-other-subject",
+            "stage": "compose",
+            "category": "render_runtime_selection",
+            "subject": "Final report runtime",
+            "options_considered": [
+                {"option_id": "hyperframes", "label": "HyperFrames", "score": 1.0, "reason": "Used for the completed render."},
+            ],
+            "selected": "hyperframes",
+            "reason": "A distinct decision.",
+        }]
+    updated = {
+        "proposal_packet": proposal,
+        "decision_log": {"version": "1.0", "project_id": "film", "decisions": decisions},
+    }
+    original = copy.deepcopy(updated)
+
+    studio._append_runtime_decision(updated, "ffmpeg", "review-fingerprint")
+
+    assert updated == original
 
 
 def test_runtime_decision_scope_preserves_legacy_and_prefilled_approvals(tmp_path):
@@ -1168,8 +1575,9 @@ def test_runtime_decision_scope_preserves_legacy_and_prefilled_approvals(tmp_pat
     assert pending["render_runtime"] == "remotion"
     assert pending["candidate_runtime"] is None
     assert pending["runtime_options"] == []
+    assert set(("render_runtime", "candidate_runtime", "runtime_options")) <= set(pending)
 
-    with pytest.raises(studio.StudioError, match="only when the proposal has no render_runtime"):
+    with pytest.raises(studio.StudioError, match="already has a locked renderer"):
         studio.record_gate_decision(
             project, "proposal", "approve", "", fingerprint, render_runtime="remotion",
         )
@@ -1187,7 +1595,7 @@ def test_runtime_decision_scope_preserves_legacy_and_prefilled_approvals(tmp_pat
     })
     script_checkpoint = studio._load_checkpoint_file(script_project, "script")
     assert "render_runtime" not in studio.pending_review(script_project)
-    with pytest.raises(studio.StudioError, match="only when approving a proposal"):
+    with pytest.raises(studio.StudioError, match="only when approving"):
         studio.record_gate_decision(
             script_project, "script", "approve", "",
             studio.checkpoint_fingerprint(script_checkpoint, script_project),
@@ -1212,7 +1620,7 @@ def test_missing_runtime_without_applicable_options_fails_closed(tmp_path):
     fingerprint = studio.checkpoint_fingerprint(checkpoint, project)
     assert studio.pending_review(project)["runtime_options"] == []
 
-    with pytest.raises(studio.StudioError, match="none recorded as applicable"):
+    with pytest.raises(studio.StudioError, match="no renderer has been recorded as available"):
         studio.record_gate_decision(
             project, "proposal", "approve", "", fingerprint, render_runtime="hyperframes",
         )

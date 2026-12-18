@@ -56,15 +56,21 @@ class Node {
   }
   getAttribute(key) { return this.attributes[key] ?? null; }
   hasAttribute(key) { return Object.hasOwn(this.attributes, key); }
-  removeAttribute(key) { delete this.attributes[key]; }
+  removeAttribute(key) {
+    delete this.attributes[key];
+    if (key === "disabled") this.disabled = false;
+  }
   addEventListener(name, callback) { (this.listeners[name] ||= []).push(callback); }
   dispatch(name, extra = {}) {
     const event = { target: this, preventDefault() {}, ...extra };
-    for (const callback of this.listeners[name] || []) callback(event);
+    const pending = [];
+    for (const callback of this.listeners[name] || []) pending.push(callback(event));
     const direct = this.attributes[`on${name}`];
-    if (typeof direct === "function") direct(event);
+    if (typeof direct === "function") pending.push(direct(event));
+    return Promise.all(pending);
   }
   focus() { document.activeElement = this; }
+  select() { this.selected = true; }
   closest(selector) {
     let node = this;
     while (node) {
@@ -159,7 +165,8 @@ const snapshot = {
   stages: [
     { name: "research", label: "Research", status: "completed", artifacts: [], documents: [] },
     { name: "proposal", label: "Proposal", status: "awaiting_human", gate: true, awaiting_human: true, awaiting_review: true,
-      artifacts: [{ name: "proposal_packet", label: "Proposal packet", available: true, title: "Flood map", markdown: "# Proposal\n\nReadable proposal evidence" }], documents: [] },
+      artifacts: [{ name: "proposal_packet", label: "Proposal packet", available: true, title: "Flood map", summary: "A community-led explanation of local flood risk.", estimated_usd: 12.5,
+        markdown: "# Proposal\n\n## Recommended concept\n\n**Hook:** Readable proposal evidence\n\nA plain explanation that\nwraps across two source lines.\n\n**Core message:** Prepare before the water rises.\n\n**Visual approach:** Design-led maps.\n\n**Approval:** pending" }], documents: [{ doc_id: "proposal", title: "Proposal", kind: "proposal", latest_version: 2, projection_status: "synchronized", available: true }] },
     { name: "script", label: "Script", status: "awaiting_human", gate: true, awaiting_human: true, awaiting_review: true,
       artifacts: [{ name: "script", label: "Script", available: true, title: "Source script", markdown: "# Script\n\nA readable source line." }], documents: [] },
     { name: "narration_lines", label: "Narration lines", status: "pending", optional: true, artifacts: [], documents: [] },
@@ -200,6 +207,8 @@ class MockAudio {
 }
 let mockNarrationResponse = null;
 let mockDecisionResponse = null;
+let mockDecisionError = null;
+let decisionGate = null;
 const context = {
   console,
   document,
@@ -215,6 +224,8 @@ const context = {
   setTimeout(callback) { if (callback) setImmediate(callback); return 1; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
   URLSearchParams,
   Date,
+  navigator: { clipboard: { writeText: async (value) => { context.copiedText = value; } } },
+  copiedText: "",
   Audio: MockAudio,
   URL: { createObjectURL() { return "blob:mock-take"; }, revokeObjectURL() {} },
   fetch: async (url, options = {}) => {
@@ -222,6 +233,10 @@ const context = {
     let payload = snapshot;
     if (String(url).includes("/api/project/")) payload = board;
     if (String(url).match(/^\/api\/studio\/[^/]+$/) && (!options.method || options.method === "GET")) payload = context.__studioTest ? context.__studioTest.getState().snapshot : snapshot;
+    if (String(url).includes("/documents/proposal") && (!options.method || options.method === "GET")) payload = {
+      doc_id: "proposal", title: "Proposal", kind: "proposal", version: 2, source: "# Proposal\n\nReadable proposal evidence",
+      preview_html: "<h1>Proposal</h1>", sha256: "a".repeat(64), projection_status: "synchronized", versions: [{ version: 2, created_at: new Date().toISOString() }],
+    };
     if (String(url).includes("/documents/script") && (!options.method || options.method === "GET") && !String(url).endsWith("/translate")) payload = {
       doc_id: "script", title: "Script", kind: "script", version: 1, source: "# Script\n\nA readable source line.",
       preview_html: "<h1>Script</h1>", sha256: "a".repeat(64), projection_status: "synchronized", versions: [{ version: 1, created_at: new Date().toISOString() }],
@@ -237,7 +252,12 @@ const context = {
       const response = typeof mockNarrationResponse === "function" ? mockNarrationResponse(url, options) : mockNarrationResponse;
       if (response) payload = response;
     }
+    if (mockDecisionError && String(url).endsWith("/decision") && options.method === "POST") {
+      if (decisionGate) await decisionGate;
+      return { ok: false, status: 422, statusText: "Unprocessable Entity", json: async () => mockDecisionError };
+    }
     if (mockDecisionResponse && String(url).endsWith("/decision")) {
+      if (options.method === "POST" && decisionGate) await decisionGate;
       const response = typeof mockDecisionResponse === "function" ? mockDecisionResponse(url, options) : mockDecisionResponse;
       if (response) payload = response;
     }
@@ -253,11 +273,18 @@ const root = path.resolve(here, "../..");
 const libSource = fs.readFileSync(path.join(root, "backlot/ui/lib.js"), "utf8").replace(/export\s+/g, "");
 const studioSource = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
   .replace('import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";', "");
-vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, scriptTranslation, scriptTranslationBusy, scriptTranslationError }) };`, context, { filename: "studio.js" });
+vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, recoveryCommand, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
 await new Promise((resolve) => setImmediate(resolve));
 
 const api = context.__studioTest;
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
+const proposalApprovalButton = () => elements.view.querySelector(".studio-decision")?.querySelectorAll("button").find((button) => button.textContent === "Approve proposal");
+const approvalButton = () => {
+  const button = proposalApprovalButton();
+  assert(button, "Expected proposal approval action is missing");
+  return button;
+};
+const changesButton = () => elements.view.querySelector(".studio-decision").querySelectorAll("button").find((button) => button.textContent === "Request changes");
 const text = elements.view.textContent;
 for (const label of ["Brief", "Research", "Proposal", "Script", "Narration", "Scene Plan", "Assets", "Edit", "Compose", "Export"]) {
   assert(text.includes(label), `Missing visible workspace stage: ${label}`);
@@ -473,8 +500,10 @@ assert(JSON.stringify([...api.getState().voiceBatchSelection]) === JSON.stringif
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const decisionRequests = () => requests.filter((request) => String(request.url).includes("/decision"));
-const showOverview = async (review) => {
+const showOverview = async (review, pipelineType = "openmontage-studio") => {
   const next = structuredClone(snapshot);
+  next.pipeline_type = pipelineType;
+  next.progress.pipeline_type = pipelineType;
   for (const stage of next.stages) {
     if (["proposal", "script"].includes(stage.name)) {
       stage.status = "awaiting_human";
@@ -494,31 +523,56 @@ const showOverview = async (review) => {
   api.render();
   await flush();
 };
-const findDecisionButton = (label) => elements.view.querySelector(".studio-decision").querySelectorAll("button").find((button) => button.textContent === label);
+const decisionPanel = () => elements.view.querySelector(".studio-decision");
+const runtimePicker = () => decisionPanel().querySelector('[aria-label="Renderer for proposal approval"]');
+const assertCleanDecisionCopy = () => assert(!/lib\.checkpoint|fingerprint|artifact|production_plan|render_runtime|schema|payload/i.test(decisionPanel().textContent), "Decision gate exposes technical checkpoint, artifact, schema, or fingerprint copy");
 
 await showOverview({
   stage: "proposal",
   review_fingerprint: "proposal-review",
   render_runtime: null,
   candidate_runtime: "hyperframes",
-  runtime_options: ["remotion", "hyperframes", "ffmpeg"],
+  runtime_options: ["hyperframes", "ffmpeg"],
 });
-const runtimePicker = elements.view.querySelector(".studio-decision").querySelector('[aria-label="Render runtime for proposal approval"]');
-assert(runtimePicker, "Missing-runtime proposal approval has no explicit render-runtime selector");
-assert(runtimePicker.value === "", "Candidate runtime was silently selected before explicit approval");
-assert(elements.view.querySelector(".studio-decision").textContent.includes("Recommended: hyperframes"), "Candidate runtime recommendation is not visible");
-const runtimeGuidance = elements.view.querySelector(".studio-decision").textContent;
-assert(runtimeGuidance.includes("React components") && runtimeGuidance.includes("existing scene stack"), "Remotion purpose/tradeoff guidance is missing");
-assert(runtimeGuidance.includes("HTML/CSS/GSAP") && runtimeGuidance.includes("more setup and validation"), "HyperFrames purpose/tradeoff guidance is missing");
-assert(runtimeGuidance.includes("cuts, trims, and subtitles") && runtimeGuidance.includes("no rich animated scenes"), "FFmpeg purpose/tradeoff guidance is missing");
-const proposalDecisionCount = decisionRequests().length;
-await findDecisionButton("Approve stage").dispatch("click");
+assert(runtimePicker(), "Missing-runtime proposal approval has no explicit renderer selector");
+const proposalSummary = decisionPanel().querySelector(".studio-proposal-summary");
+assert(proposalSummary, "Proposal review lacks an in-context summary");
+assert(proposalSummary.textContent.includes("Flood map"), "Proposal title is missing from the review summary");
+assert(proposalSummary.textContent.includes("Recommended concept"), "Recommended concept label is missing");
+assert(proposalSummary.textContent.includes("A community-led explanation of local flood risk."), "Recommended concept rationale is missing");
+assert(proposalSummary.textContent.includes("Estimated cost: $12.50"), "Estimated proposal cost is missing");
+assert(proposalSummary.textContent.includes("Readable proposal evidence"), "Readable review evidence is missing from the decision panel");
+assert(!proposalSummary.textContent.includes("# Proposal") && !proposalSummary.textContent.includes("**Hook:**"), "Review summary exposes raw Markdown");
+assert(proposalSummary.textContent.includes("A plain explanation that wraps across two source lines."), "Readable projection broke a plain paragraph across source lines");
+const reviewDetails = proposalSummary.querySelector("details.studio-review-details");
+assert(reviewDetails && !reviewDetails.hasAttribute("open") && reviewDetails.textContent.includes("Readable proposal evidence"), "Full review details are not available in a collapsed same-panel disclosure");
+const openProposal = proposalSummary.querySelectorAll("button").find((button) => button.textContent.includes("Proposal"));
+assert(openProposal, "Actual proposal document cannot be opened from the review panel");
+await openProposal.dispatch("click");
 await flush();
-assert(decisionRequests().length === proposalDecisionCount, "Missing-runtime proposal approved without an explicit runtime selection");
-assert(elements.view.querySelector(".studio-inline-status").textContent.includes("Choose a render runtime"), "Missing runtime selection has no user-visible explanation");
-runtimePicker.value = "hyperframes";
-runtimePicker.dispatch("change");
-await findDecisionButton("Approve stage").dispatch("click");
+assert(api.getState().tab === "documents" && api.getState().activeDoc?.doc_id === "proposal", "Review document action did not open the actual proposal");
+api.switchTab("overview", { push: false });
+api.render();
+assert(!elements.view.querySelectorAll("p.studio-next").length, "Redundant next-step banner remains outside the review panel");
+assert(decisionPanel().childNodes.findIndex((node) => node.classList?.contains("studio-runtime-choice"))
+  < decisionPanel().childNodes.findIndex((node) => node.classList?.contains("studio-proposal-summary")), "Renderer selector is not presented before long proposal details");
+assert(runtimePicker().value === "", "Candidate runtime was silently selected before explicit approval");
+assert(decisionPanel().querySelector("label").textContent.includes("Renderer"), "Renderer selector has no visible label");
+assert(decisionPanel().textContent.includes("Recommended: HyperFrames"), "Candidate runtime recommendation is not visible");
+assert(decisionPanel().textContent.includes("Unavailable renderers are not listed"), "Unavailable renderer choices are not explained");
+assert(decisionPanel().textContent.includes("design-led motion") && decisionPanel().textContent.includes("simple cuts"), "Concise renderer guidance is missing");
+assertCleanDecisionCopy();
+assert(approvalButton().disabled && approvalButton().hasAttribute("disabled"), "Approval is enabled before a deliberate renderer selection");
+assert(!changesButton().disabled, "Request changes is unavailable before renderer selection");
+const proposalDecisionCount = decisionRequests().length;
+await approvalButton().dispatch("click");
+await flush();
+assert(decisionRequests().length === proposalDecisionCount, "Missing-runtime proposal approved without an explicit renderer selection");
+assert(decisionPanel().querySelector(".studio-inline-status").textContent.includes("Choose a renderer"), "Missing renderer selection has no user-visible explanation");
+runtimePicker().value = "hyperframes";
+runtimePicker().dispatch("change");
+assert(!approvalButton().disabled && !approvalButton().hasAttribute("disabled"), "Approval did not enable after an allowed explicit renderer selection");
+await approvalButton().dispatch("click");
 await flush();
 await flush();
 const runtimeApproval = decisionRequests().at(-1);
@@ -532,29 +586,24 @@ await showOverview({
   review_fingerprint: "proposal-changes-review",
   render_runtime: null,
   candidate_runtime: "hyperframes",
-  runtime_options: ["remotion", "hyperframes", "ffmpeg"],
+  runtime_options: ["hyperframes", "ffmpeg"],
 });
 const changesDecisionCount = decisionRequests().length;
 const changesNote = elements.view.querySelector(".studio-notes");
 changesNote.value = "Revise the delivery plan.";
 changesNote.dispatch("input");
-await findDecisionButton("Request changes").dispatch("click");
+await changesButton().dispatch("click");
 await flush();
 await flush();
 assert(decisionRequests().length === changesDecisionCount + 1, "Requesting changes did not submit without a runtime selection");
 const changesBody = JSON.parse(decisionRequests().at(-1).options.body);
 assert(changesBody.action === "request_changes" && !Object.hasOwn(changesBody, "render_runtime"), "Requesting changes incorrectly required or sent render_runtime");
 
-await showOverview({
-  stage: "script",
-  review_fingerprint: "script-review",
-  render_runtime: null,
-  candidate_runtime: "hyperframes",
-  runtime_options: ["remotion", "hyperframes", "ffmpeg"],
-});
-assert(!elements.view.querySelector(".studio-decision").querySelector('[aria-label="Render runtime for proposal approval"]'), "Nonproposal approval exposed proposal runtime selection");
+await showOverview({ stage: "script", review_fingerprint: "script-review" });
+assert(!runtimePicker(), "Nonproposal approval exposed proposal runtime selection");
 const scriptDecisionCount = decisionRequests().length;
-await findDecisionButton("Approve stage").dispatch("click");
+const scriptApprove = decisionPanel().querySelectorAll("button").find((button) => button.textContent === "Approve stage");
+await scriptApprove.dispatch("click");
 await flush();
 await flush();
 assert(decisionRequests().length === scriptDecisionCount + 1, "Nonproposal approval was blocked by proposal runtime metadata");
@@ -562,30 +611,198 @@ const scriptBody = JSON.parse(decisionRequests().at(-1).options.body);
 assert(!Object.hasOwn(scriptBody, "render_runtime"), "Nonproposal approval unexpectedly sent render_runtime");
 
 await showOverview({ stage: "proposal", review_fingerprint: "legacy-proposal-review" });
-assert(!elements.view.querySelector(".studio-decision").querySelector('[aria-label="Render runtime for proposal approval"]'), "Legacy proposal payload exposed the new runtime selector");
+assert(!runtimePicker(), "Legacy proposal payload exposed the new runtime selector");
+assert(!proposalApprovalButton(), "Incompatible proposal still exposes a confusing disabled approval action");
+const recovery = decisionPanel().querySelector(".studio-compatibility-recovery");
+assert(recovery, "Incompatible proposal has no usable recovery panel");
+assert(recovery.textContent.includes("This Studio server cannot safely approve this proposal"), "Incompatible server state is not explained clearly");
+assert(recovery.textContent.includes("directory containing modules"), "Recovery instructions do not identify the repository-root starting point");
+assert(recovery.textContent.includes("Request changes below remains available"), "Recovery does not preserve the Request changes path");
+const recoveryCommand = "Set-Location -LiteralPath \"modules/openmontage\"; python -m backlot studio -- 'film'";
+const recoveryFallback = recovery.querySelector("textarea[aria-label=\"PowerShell recovery command\"]");
+assert(recoveryFallback && recoveryFallback.value === recoveryCommand, "Recovery command is missing, unsafe, or not selectable");
+assert(recoveryFallback.hasAttribute("readonly"), "Recovery fallback is editable instead of readonly");
+assert(!recoveryCommand.includes("D:\\openmotion\\modules") && !recoveryCommand.includes("MetafyLabs"), "Recovery command contains a hardcoded machine or user path");
+const copyRecovery = recovery.querySelectorAll("button").find((button) => button.textContent === "Copy PowerShell command");
+assert(copyRecovery, "Copy PowerShell command action is missing");
+await copyRecovery.dispatch("click");
+await flush();
+assert(context.copiedText === recoveryCommand, "Recovery copy did not copy the exact validated command");
+assert(copyRecovery.textContent === "Copied" && recovery.querySelector(".studio-copy-status").textContent.includes("Paste it into Windows PowerShell"), "Recovery copy did not report truthful success");
+context.navigator.clipboard.writeText = async () => { throw new Error("denied"); };
+await copyRecovery.dispatch("click");
+await flush();
+assert(copyRecovery.textContent === "Copy PowerShell command", "Failed recovery copy falsely claims success");
+assert(recovery.querySelector(".studio-copy-status").textContent.includes("Copy failed"), "Failed recovery copy has no honest error");
+assert(recoveryFallback.selected && document.activeElement === recoveryFallback, "Failed recovery copy did not focus and select the manual fallback");
 const legacyDecisionCount = decisionRequests().length;
-await findDecisionButton("Approve stage").dispatch("click");
+assert(!changesButton().disabled, "Legacy proposal removed Request changes");
+assertCleanDecisionCopy();
+const legacyNote = elements.view.querySelector(".studio-notes");
+legacyNote.value = "Please revise this proposal.";
+legacyNote.dispatch("input");
+await changesButton().dispatch("click");
 await flush();
 await flush();
-assert(decisionRequests().length === legacyDecisionCount + 1, "Legacy proposal approval regressed");
+assert(decisionRequests().length === legacyDecisionCount + 1, "Legacy proposal Request changes was blocked");
 const legacyBody = JSON.parse(decisionRequests().at(-1).options.body);
-assert(!Object.hasOwn(legacyBody, "render_runtime"), "Legacy proposal approval unexpectedly sent render_runtime");
+assert(legacyBody.action === "request_changes" && !Object.hasOwn(legacyBody, "render_runtime"), "Legacy Request changes sent runtime metadata");
+
+await showOverview({ stage: "proposal", review_fingerprint: "legacy-busy-review" });
+let releaseLegacyDecision;
+decisionGate = new Promise((resolve) => { releaseLegacyDecision = resolve; });
+const legacyBusyCount = decisionRequests().length;
+const legacyNoteBusy = elements.view.querySelector(".studio-notes");
+legacyNoteBusy.value = "Keep this incompatible-review note.";
+legacyNoteBusy.dispatch("input");
+const pendingLegacyChanges = changesButton().dispatch("click");
+await flush();
+assert(changesButton().disabled && elements.view.querySelector(".studio-notes").disabled, "Incompatible Request changes did not disable its controls during submission");
+await changesButton().dispatch("click");
+assert(decisionRequests().length === legacyBusyCount + 1, "Incompatible Request changes submitted duplicate decisions");
+releaseLegacyDecision();
+await pendingLegacyChanges;
+await flush();
+assert(!elements.view.querySelector(".studio-decision").querySelectorAll("button").find((button) => button.textContent === "Request changes").disabled
+  && !elements.view.querySelector(".studio-notes").disabled, "Incompatible decision controls did not recover");
+decisionGate = null;
+
+await showOverview({
+  stage: "proposal",
+  review_fingerprint: "null-without-options-review",
+  render_runtime: null,
+  candidate_runtime: "hyperframes",
+});
+assert(!proposalApprovalButton(), "Incomplete runtime contract still exposes a disabled approval action");
+assert(decisionPanel().querySelector(".studio-compatibility-recovery"), "Incomplete null runtime metadata lacks usable recovery UI");
+assert(!runtimePicker(), "Null runtime without options exposed an unsafe renderer selector");
+assert(!changesButton().disabled, "Incomplete runtime contract removed Request changes");
+
+await showOverview({
+  stage: "proposal",
+  review_fingerprint: "malformed-options-review",
+  render_runtime: null,
+  candidate_runtime: "hyperframes",
+  runtime_options: "hyperframes",
+});
+assert(!proposalApprovalButton() && decisionPanel().querySelector(".studio-compatibility-recovery"), "Malformed runtime options left a disabled approval dead end");
+assert(!changesButton().disabled, "Malformed runtime options removed Request changes");
+
+await showOverview({
+  stage: "proposal",
+  review_fingerprint: "no-options-review",
+  render_runtime: null,
+  candidate_runtime: "hyperframes",
+  runtime_options: [],
+});
+assert(!proposalApprovalButton() && decisionPanel().querySelector(".studio-compatibility-recovery"), "Empty runtime options left a disabled approval dead end");
+assert(!changesButton().disabled, "Empty runtime options removed Request changes");
+
+await showOverview({
+  stage: "proposal",
+  review_fingerprint: "unavailable-candidate-review",
+  render_runtime: null,
+  candidate_runtime: "remotion",
+  runtime_options: ["hyperframes", "ffmpeg"],
+});
+assert(decisionPanel().textContent.includes("Remotion was recommended, but it is unavailable now"), "Unavailable recommendation is presented as a valid choice");
+assert(approvalButton().disabled, "Unavailable recommendation enabled approval without selection");
 
 await showOverview({
   stage: "proposal",
   review_fingerprint: "locked-proposal-review",
   render_runtime: "remotion",
-  candidate_runtime: "hyperframes",
-  runtime_options: ["remotion", "hyperframes", "ffmpeg"],
 });
-assert(!elements.view.querySelector(".studio-decision").querySelector('[aria-label="Render runtime for proposal approval"]'), "Existing proposal runtime was made editable again");
+assert(!runtimePicker(), "Existing proposal runtime was made editable again");
+assert(decisionPanel().textContent.includes("Renderer: Remotion"), "Prefilled valid runtime is not preserved visibly");
+assert(!approvalButton().disabled, "Proposal with an existing runtime was blocked");
+assertCleanDecisionCopy();
 const lockedDecisionCount = decisionRequests().length;
-await findDecisionButton("Approve stage").dispatch("click");
+await approvalButton().dispatch("click");
 await flush();
 await flush();
 assert(decisionRequests().length === lockedDecisionCount + 1, "Proposal with an existing runtime was blocked");
 const lockedBody = JSON.parse(decisionRequests().at(-1).options.body);
 assert(!Object.hasOwn(lockedBody, "render_runtime"), "Existing locked runtime was resent or changed");
+
+await showOverview({
+  stage: "proposal",
+  review_fingerprint: "error-review",
+  render_runtime: null,
+  candidate_runtime: "hyperframes",
+  runtime_options: ["hyperframes", "ffmpeg"],
+});
+runtimePicker().value = "hyperframes";
+runtimePicker().dispatch("change");
+const errorNote = elements.view.querySelector(".studio-notes");
+errorNote.value = "Keep this review note.";
+errorNote.dispatch("input");
+let releaseDecision;
+decisionGate = new Promise((resolve) => { releaseDecision = resolve; });
+mockDecisionError = { detail: [{ loc: ["body", "production_plan", "render_runtime"], msg: "Field required", type: "missing" }] };
+const errorDecisionCount = decisionRequests().length;
+const pendingApproval = approvalButton().dispatch("click");
+await flush();
+assert(decisionRequests().length === errorDecisionCount + 1, "Error-case approval did not submit once");
+assert(approvalButton().disabled && changesButton().disabled, "Decision buttons were not disabled during submission");
+assert(approvalButton().getAttribute("aria-busy") === "true" && approvalButton().getAttribute("aria-label") === "Recording Proposal decision", "Approval button did not show its pending state");
+await approvalButton().dispatch("click");
+await changesButton().dispatch("click");
+assert(decisionRequests().length === errorDecisionCount + 1, "Repeat clicks submitted duplicate decisions");
+releaseDecision();
+await pendingApproval;
+await flush();
+assert(decisionPanel().querySelector(".studio-notes").value === "Keep this review note.", "Error discarded the review note");
+assert(!/production_plan|render_runtime|Field required|"loc"|schema|payload/i.test(decisionPanel().textContent), "Old backend validation dump leaked into the gate");
+assert(decisionPanel().textContent.includes("Open a compatible local Studio"), "Old backend error lacks actionable local Studio recovery guidance");
+assert(!approvalButton().disabled && !changesButton().disabled, "Buttons did not recover after the error");
+mockDecisionError = { detail: "The reviewed document changed; refresh Studio before trying again." };
+await approvalButton().dispatch("click");
+await flush();
+assert(decisionPanel().textContent.includes("The reviewed document changed; refresh Studio before trying again."), "Useful short backend feedback was not preserved");
+assert(decisionPanel().querySelector(".studio-notes").value === "Keep this review note.", "Short error discarded the review note");
+mockDecisionError = { detail: `Useful context: ${"x".repeat(400)}` };
+await approvalButton().dispatch("click");
+await flush();
+const boundedError = decisionPanel().querySelector(".studio-inline-status").textContent;
+assert(boundedError.length <= 300 && boundedError.startsWith("Useful context:"), "Long backend feedback was not bounded safely");
+decisionGate = null;
+mockDecisionError = null;
+
+const refreshRuntimeState = structuredClone(snapshot);
+refreshRuntimeState.pending_review = { stage: "proposal", review_fingerprint: "refresh-review", render_runtime: null, candidate_runtime: "hyperframes", runtime_options: ["hyperframes", "ffmpeg"] };
+api.applyAggregate(refreshRuntimeState);
+const refreshSignatureBefore = api.getState().lastAggregateSignature;
+const refreshRuntimeChanged = structuredClone(refreshRuntimeState);
+refreshRuntimeChanged.pending_review.runtime_options = ["ffmpeg"];
+api.applyAggregate(refreshRuntimeChanged);
+assert(api.getState().lastAggregateSignature !== refreshSignatureBefore, "Refresh signature ignores runtime info");
+
+assert(api.recoveryCommand("film") === recoveryCommand, "Valid project id did not produce the exact recovery command");
+assert(api.recoveryCommand("film-name-1") === "Set-Location -LiteralPath \"modules/openmontage\"; python -m backlot studio -- 'film-name-1'", "Valid kebab-case project slug was rejected");
+await showOverview({ stage: "proposal", review_fingerprint: "runtime-summary-review", render_runtime: null, candidate_runtime: "hyperframes", runtime_options: ["hyperframes"] });
+assert(decisionPanel().querySelector(".studio-proposal-concept"), "Actual concept rationale disappeared from the review summary");
+const runtimeSummaryState = structuredClone(snapshot);
+runtimeSummaryState.pending_review = { stage: "proposal", review_fingerprint: "runtime-summary-review", render_runtime: null, candidate_runtime: "hyperframes", runtime_options: ["hyperframes"] };
+runtimeSummaryState.stages.find((stage) => stage.name === "proposal").artifacts[0].summary = "Selected runtime: hyperframes";
+api.applyAggregate(runtimeSummaryState);
+api.render();
+assert(!decisionPanel().querySelector(".studio-proposal-concept"), "Runtime fallback was falsely labeled as a recommended concept");
+for (const unsafeId of ["bad\";calc", "../film", ".", "..", "film.", "film;calc", "film name", "-film", "Film", "film_name", null, 42]) {
+  assert(api.recoveryCommand(unsafeId) === "", `Unsafe project id produced a command: ${unsafeId}`);
+}
+
+await showOverview({ stage: "proposal", review_fingerprint: "non-studio-review" }, "animated-explainer");
+const nonStudioApprove = decisionPanel().querySelectorAll("button").find((button) => button.textContent === "Approve stage");
+assert(nonStudioApprove && !nonStudioApprove.disabled, "Non-Studio proposal label or availability changed");
+assert(!proposalApprovalButton(), "Non-Studio proposal adopted the Studio-only Approve proposal label");
+assert(!decisionPanel().textContent.includes("compatible local Studio"), "Non-Studio proposal shows Studio recovery guidance");
+const nonStudioDecisionCount = decisionRequests().length;
+await nonStudioApprove.dispatch("click");
+await flush();
+await flush();
+assert(decisionRequests().length === nonStudioDecisionCount + 1, "Non-Studio proposal approval regressed");
+assert(!Object.hasOwn(JSON.parse(decisionRequests().at(-1).options.body), "render_runtime"), "Non-Studio proposal sent Studio runtime metadata");
 
 const sourceOnlyMismatch = structuredClone(snapshot);
 const sourceOnlyStage = sourceOnlyMismatch.stages.find((stage) => stage.name === "narration_lines");
@@ -621,4 +838,4 @@ assert(requests.filter((request) => String(request.url).includes("/narration")).
 api.applyAggregate(structuredClone(snapshot));
 api.switchTab("overview", { push: false });
 api.render();
-console.log(JSON.stringify({ ok: true, requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, workflowStateUnchanged: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, exactAsrHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, consentIsolation: true, explicitProposalRuntime: true, changesSkipRuntime: true, legacyAndNonproposalDecisionsPreserved: true, sourceOnlyOrphanGuard: true }));
+console.log(JSON.stringify({ ok: true, requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, workflowStateUnchanged: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, exactAsrHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, consentIsolation: true, explicitProposalRuntime: true, proposalReviewSummary: true, changesSkipRuntime: true, incompatibleRecoveryCommand: true, recoveryCopyFallback: true, unsafeProjectIdRejected: true, prefilledRuntimePreserved: true, conciseDecisionErrors: true, repeatSubmissionGuard: true, runtimeRefreshSignature: true, nonStudioDecisionsPreserved: true, sourceOnlyOrphanGuard: true }));

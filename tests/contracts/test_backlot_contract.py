@@ -126,6 +126,63 @@ class TestGateEnforcement:
         )
         assert get_next_stage(tmp_path, "film", "cinematic") == "script"
 
+    def test_proposal_schema_error_is_bounded_and_excludes_payload_values(self, tmp_path):
+        from tests.contracts.test_phase0_contracts import sample_artifact
+
+        write_checkpoint(
+            tmp_path,
+            "film",
+            "research",
+            "completed",
+            {"research_brief": sample_artifact("research_brief")},
+            pipeline_type="cinematic",
+        )
+        secret = "fixture-secret-that-must-not-leak"
+        approved_proposal = sample_artifact("proposal_packet")
+        approved_proposal["production_plan"]["pipeline"] = secret
+        approved_proposal["production_plan"]["render_runtime"] = secret
+
+        with pytest.raises(CheckpointValidationError) as raised:
+            write_checkpoint(
+                tmp_path,
+                "film",
+                "proposal",
+                "completed",
+                {"proposal_packet": approved_proposal},
+                pipeline_type="cinematic",
+                human_approved=True,
+            )
+
+        message = str(raised.value)
+        assert "render runtime" in message
+        assert "production plan" in message
+        assert secret not in message
+        assert "Failed validating" not in message
+        assert "On instance" not in message
+        assert "On schema" not in message
+        assert len(message) <= 500
+        assert not (tmp_path / "film" / "checkpoint_proposal.json").exists()
+
+        approved_proposal = sample_artifact("proposal_packet")
+        approved_proposal["production_plan"]["render_runtime"] = "hyperframes"
+        approved_proposal["concept_options"][0]["target_duration_seconds"] = secret
+        with pytest.raises(CheckpointValidationError) as raised:
+            write_checkpoint(
+                tmp_path,
+                "film",
+                "proposal",
+                "completed",
+                {"proposal_packet": approved_proposal},
+                pipeline_type="cinematic",
+                human_approved=True,
+            )
+        message = str(raised.value)
+        assert "concept options" in message
+        assert "item 1" in message
+        assert "target duration seconds" in message
+        assert secret not in message
+        assert len(message) <= 500
+
     def test_assets_stage_now_gates(self, tmp_path):
         """The assets gate flip: every pipeline's assets stage requires approval."""
         manifest_assets = {"version": "1.0", "assets": [], "total_cost_usd": 0.0}

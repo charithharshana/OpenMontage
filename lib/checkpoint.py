@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from functools import lru_cache
 from datetime import datetime, timezone
 from pathlib import Path
@@ -95,6 +96,65 @@ HISTORY_DIRNAME = "history"
 
 class CheckpointValidationError(ValueError):
     """Raised when a checkpoint or its canonical artifacts are invalid."""
+
+
+MAX_VALIDATION_ERROR_CHARS = 400
+
+
+def validation_error_detail(exc: Exception) -> str:
+    if not isinstance(exc, jsonschema.ValidationError):
+        return "The submitted value does not match the required format."
+    schema_path = list(exc.absolute_schema_path)
+    labels = []
+    path_index = 0
+    index = 0
+    while index < len(schema_path) - 1:
+        marker = schema_path[index]
+        if marker == "properties":
+            name = schema_path[index + 1]
+            if (path_index < len(exc.absolute_path)
+                    and exc.absolute_path[path_index] == name
+                    and isinstance(name, str)
+                    and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name)):
+                labels.append(name.replace("_", " "))
+                path_index += 1
+            index += 2
+            continue
+        if marker in {"items", "prefixItems"}:
+            if (path_index < len(exc.absolute_path)
+                    and isinstance(exc.absolute_path[path_index], int)
+                    and 0 <= exc.absolute_path[path_index] < 1000):
+                labels.append(f"item {exc.absolute_path[path_index] + 1}")
+                path_index += 1
+        index += 1
+    field = labels[-1] if labels else "value"
+    validator = exc.validator
+    if validator == "required" and isinstance(exc.validator_value, list) and isinstance(exc.instance, dict):
+        missing = next(
+            (
+                name for name in exc.validator_value
+                if isinstance(name, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name)
+                and name not in exc.instance
+            ),
+            None,
+        )
+        detail = (
+            f"Missing {missing.replace('_', ' ')} ({missing})."
+            if missing else "Missing required field."
+        )
+    elif validator == "enum":
+        detail = f"Choose a supported {field}."
+    elif validator == "type":
+        detail = f"Enter {field} in the required format."
+    elif validator in {"minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems", "pattern"}:
+        detail = f"Check {field}; it does not meet the required limit or format."
+    elif validator == "additionalProperties":
+        detail = "Remove unexpected fields and try again."
+    else:
+        detail = f"Check {field}; it does not match the required schema."
+    location_parts = labels if validator in {"required", "additionalProperties"} else labels[:-1]
+    location = " > ".join(location_parts)
+    return f"{location} {detail}".strip()[:MAX_VALIDATION_ERROR_CHARS]
 
 
 def _validate_style_playbook(style_playbook: str | None) -> None:
@@ -224,7 +284,7 @@ def _validate_artifacts_for_stage(
             validate_artifact(artifact_name, artifact_data)
         except Exception as exc:
             raise CheckpointValidationError(
-                f"Artifact {artifact_name!r} failed schema validation: {exc}"
+                f"Artifact {artifact_name!r} is invalid: {validation_error_detail(exc)}"
             ) from exc
 
 
@@ -272,7 +332,9 @@ def validate_checkpoint(checkpoint: dict[str, Any], *, optional_not_selected: bo
     try:
         jsonschema.validate(instance=checkpoint, schema=_load_checkpoint_schema())
     except jsonschema.ValidationError as exc:
-        raise CheckpointValidationError(f"Checkpoint failed schema validation: {exc.message}") from exc
+        raise CheckpointValidationError(
+            f"Checkpoint is invalid: {validation_error_detail(exc)}"
+        ) from exc
 
 
 def _checkpoint_path(pipeline_dir: Path, project_id: str, stage: str) -> Path:

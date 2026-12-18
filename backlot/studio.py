@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from lib.paths import REPO_ROOT
+from lib.checkpoint import validation_error_detail
 
 STUDIO_DIRNAME = "studio"
 DOCUMENTS_DIRNAME = "documents"
@@ -821,10 +822,10 @@ def apply_document_artifact(project_dir: Path, doc_id: str, payload: dict) -> di
             current_plan = artifact.get("production_plan") if isinstance(artifact.get("production_plan"), dict) else {}
             previous_runtime = previous_plan.get("render_runtime")
             submitted_runtime = current_plan.get("render_runtime")
-            if previous_runtime and submitted_runtime and previous_runtime != submitted_runtime:
+            if previous_runtime and previous_runtime != submitted_runtime:
                 raise StudioError(409, "render_runtime is locked at proposal approval; changing it requires a new proposal revision and explicit re-approval")
             if not previous_runtime and not submitted_runtime:
-                raise StudioError(422, "render_runtime is required in production_plan before the proposal can be approved")
+                raise StudioError(422, "Choose a renderer in the production plan before applying the proposal.")
             approval = artifact.get("approval") if isinstance(artifact.get("approval"), dict) else {}
             approval = dict(approval)
             approval["status"] = "pending"
@@ -832,7 +833,7 @@ def apply_document_artifact(project_dir: Path, doc_id: str, payload: dict) -> di
         try:
             validate_artifact(name, artifact)
         except Exception as exc:
-            raise StudioError(422, f"artifact failed schema validation: {exc}") from exc
+            raise StudioError(422, f"The {name.replace('_', ' ')} is invalid: {validation_error_detail(exc)}") from exc
         updated_artifacts = dict((checkpoint or {}).get("artifacts") or {})
         updated_artifacts[name] = artifact
         metadata = dict((checkpoint or {}).get("metadata") or {})
@@ -3014,6 +3015,95 @@ def pending_review(project_dir: Path, stage: Optional[str] = None) -> Optional[d
 
 
 
+def _append_runtime_decision(
+    updated: dict,
+    selected_runtime: str,
+    review_fingerprint: str,
+) -> None:
+    current = updated.get("decision_log")
+    if not isinstance(current, dict) or not isinstance(current.get("decisions"), list):
+        return
+    pending = []
+    for decision in current["decisions"]:
+        if not isinstance(decision, dict):
+            continue
+        if (
+            decision.get("category") != "render_runtime_selection"
+            or decision.get("stage") != "proposal"
+            or decision.get("selected") != "pending"
+            or not isinstance(decision.get("subject"), str)
+            or not decision.get("subject")
+        ):
+            continue
+        options = decision.get("options_considered")
+        if isinstance(options, list) and any(
+            isinstance(option, dict) and option.get("option_id") == selected_runtime
+            for option in options
+        ):
+            pending.append(decision)
+    subjects = {decision["subject"] for decision in pending}
+    if len(subjects) != 1:
+        return
+    subject = subjects.pop()
+    previous = next(
+        decision for decision in reversed(current["decisions"])
+        if isinstance(decision, dict)
+        and decision.get("category") == "render_runtime_selection"
+        and decision.get("subject") == subject
+    )
+    if previous.get("selected") == selected_runtime and previous.get("user_approved") is True:
+        return
+    options = previous.get("options_considered")
+    if not isinstance(options, list) or not any(
+        isinstance(option, dict) and option.get("option_id") == selected_runtime
+        for option in options
+    ):
+        return
+    proposal = updated.get("proposal_packet")
+    proposal_metadata = proposal.get("metadata") if isinstance(proposal, dict) else None
+    runtime_review = proposal_metadata.get("runtime_review") if isinstance(proposal_metadata, dict) else None
+    presentation = runtime_review.get("presentation") if isinstance(runtime_review, dict) else None
+    presentation = presentation if isinstance(presentation, dict) else {}
+    revised_options = []
+    for original in options:
+        if not isinstance(original, dict) or not isinstance(original.get("option_id"), str):
+            return
+        option = copy.deepcopy(original)
+        option_id = option["option_id"]
+        if option_id == selected_runtime:
+            option.pop("rejected_because", None)
+        else:
+            runtime_presentation = presentation.get(option_id)
+            unavailable = isinstance(runtime_presentation, dict) and runtime_presentation.get("available") is False
+            unavailable_reason = runtime_presentation.get("rejected_because") if unavailable else None
+            existing_reason = option.get("rejected_because")
+            stale_human_option = isinstance(existing_reason, str) and "not rejected by the agent as a human option" in existing_reason.lower()
+            if unavailable and isinstance(unavailable_reason, str) and unavailable_reason:
+                option["rejected_because"] = unavailable_reason
+            elif not isinstance(existing_reason, str) or not existing_reason or stale_human_option:
+                option["rejected_because"] = (
+                    "runtime not available on this machine" if unavailable else
+                    f"Superseded by explicitly approved {selected_runtime} through Backlot Studio proposal approval."
+                )
+        revised_options.append(option)
+    decision_id = f"studio-runtime-{review_fingerprint}"
+    if any(isinstance(item, dict) and item.get("decision_id") == decision_id for item in current["decisions"]):
+        return
+    decision = {
+        "decision_id": decision_id,
+        "stage": "proposal",
+        "category": previous.get("category"),
+        "subject": subject,
+        "options_considered": revised_options,
+        "selected": selected_runtime,
+        "reason": f"Explicitly selected and approved as {selected_runtime} through Backlot Studio proposal approval for review {review_fingerprint}; other proposal choices are unchanged.",
+        "user_visible": True,
+        "user_approved": True,
+        "confidence": 1.0,
+    }
+    updated["decision_log"] = dict(current, decisions=[*current["decisions"], decision])
+
+
 def _gate_log_entry(
     stage: str,
     action: str,
@@ -3073,7 +3163,7 @@ def record_gate_decision(
     if action not in ("approve", "request_changes"):
         raise StudioError(422, "action must be 'approve' or 'request_changes'")
     if render_runtime is not None and not (stage == "proposal" and action == "approve"):
-        raise StudioError(422, "render_runtime is accepted only when approving a proposal")
+        raise StudioError(422, "A renderer can be selected only when approving a proposal")
     feedback = _clean_text(feedback, "feedback", MAX_NOTE_CHARS)
     if action == "request_changes" and not feedback:
         raise StudioError(422, "feedback is required when requesting changes")
@@ -3175,15 +3265,21 @@ def record_gate_decision(
             existing_runtime = runtime_review["render_runtime"]
             if existing_runtime:
                 if render_runtime is not None:
-                    raise StudioError(422, "render_runtime is accepted only when the proposal has no render_runtime")
+                    raise StudioError(422, "This proposal already has a locked renderer")
                 selected_runtime = existing_runtime
             else:
-                if not isinstance(render_runtime, str) or not render_runtime:
-                    raise StudioError(422, "render_runtime is required when approving a proposal without one")
                 options = runtime_review["runtime_options"]
+                labels = {"remotion": "Remotion", "hyperframes": "HyperFrames", "ffmpeg": "FFmpeg"}
+                available = ", ".join(labels[name] for name in options)
+                if not isinstance(render_runtime, str) or not render_runtime:
+                    if available:
+                        raise StudioError(422, f"Choose an available renderer: {available}.")
+                    raise StudioError(422, "Choose a renderer after recording an available option for this proposal.")
                 if render_runtime not in options:
-                    choices = ", ".join(options) if options else "none recorded as applicable"
-                    raise StudioError(422, f"render_runtime must be one of: {choices}")
+                    selected = labels.get(render_runtime, "That renderer")
+                    if available:
+                        raise StudioError(422, f"{selected} is not available for this proposal. Choose: {available}.")
+                    raise StudioError(422, f"{selected} is not available for this proposal; no renderer has been recorded as available.")
                 selected_runtime = render_runtime
                 plan = proposal.get("production_plan")
                 if not isinstance(plan, dict):
@@ -3199,6 +3295,10 @@ def record_gate_decision(
                 recorded_review["status"] = "approved_backlot_studio"
                 recorded_review["approved_value_statement"] = f"Approved runtime: {selected_runtime}; locked by Backlot Studio proposal approval."
                 artifact_metadata["runtime_review"] = recorded_review
+            selection_state = artifact_metadata.get("selection_state")
+            if isinstance(selection_state, dict):
+                artifact_metadata["selection_state"] = dict(selection_state, render_runtime=selected_runtime)
+            if artifact_metadata:
                 proposal["metadata"] = artifact_metadata
             approval = proposal.get("approval")
             if not isinstance(approval, dict):
@@ -3206,6 +3306,13 @@ def record_gate_decision(
             approval["status"] = "approved_with_changes" if feedback else "approved"
             if feedback:
                 approval["user_notes"] = feedback
+            else:
+                notes = approval.get("user_notes")
+                if isinstance(notes, str):
+                    approval["user_notes"] = notes.replace(
+                        "No approval or runtime selection has been recorded.",
+                        f"Render runtime {selected_runtime} approved through Backlot Studio; other proposal choices are unchanged.",
+                    )
             proposal["approval"] = approval
             updated["proposal_packet"] = proposal
 
@@ -3222,6 +3329,12 @@ def record_gate_decision(
                 metadata["render_runtime_unset"] = False
                 metadata["approval_status"] = updated["proposal_packet"]["approval"]["status"]
                 metadata.pop("known_approval_route_conflict", None)
+            if "approved_runtime" in metadata:
+                metadata["approved_runtime"] = selected_runtime
+            selection_state = metadata.get("selection_state")
+            if isinstance(selection_state, dict):
+                metadata["selection_state"] = dict(selection_state, render_runtime=selected_runtime)
+            _append_runtime_decision(updated, selected_runtime, fingerprint)
         metadata["approval_recorded_via"] = "backlot-studio gate decision"
         for key in ("stale", "stale_reason", "stale_cause", "stale_document"):
             metadata.pop(key, None)
@@ -3281,7 +3394,7 @@ def record_gate_decision(
         if bound_document:
             document = dict(bound_document)
             document["version"] = bound_document.get("latest_version")
-        artifact = next((item for item in artifact_records if item.get("name")), None)
+        artifact = next((item for item in artifact_records if item.get("name") == "proposal_packet"), None) if stage == "proposal" else next((item for item in artifact_records if item.get("name")), None)
         receipt = dict(entry)
         receipt["document"] = document
         receipt["artifact"] = artifact

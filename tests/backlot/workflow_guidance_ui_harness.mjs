@@ -11,6 +11,7 @@ class ClassList {
   values() { return String(this.node.className || "").split(/\s+/).filter(Boolean); }
   contains(value) { return this.values().includes(value); }
   add(...values) { this.node.className = [...new Set([...this.values(), ...values])].join(" "); }
+  remove(...values) { this.node.className = this.values().filter((item) => !values.includes(item)).join(" "); }
   toggle(value, force) {
     const enabled = force === undefined ? !this.contains(value) : Boolean(force);
     if (enabled) this.add(value);
@@ -35,16 +36,33 @@ class Node {
     this.dataset = {};
     this._value = "";
     this.disabled = false;
+    this.isConnected = true;
     this._innerHTML = "";
   }
   append(...children) {
     for (const child of children.flat()) {
       const node = child != null && child.nodeType ? child : new Node("", String(child));
       node.parentNode = this;
+      const markConnected = (child) => {
+        child.isConnected = this.isConnected !== false;
+        for (const grandchild of child.childNodes) markConnected(grandchild);
+      };
+      markConnected(node);
       this.childNodes.push(node);
     }
   }
-  replaceChildren(...children) { this.childNodes = []; this.append(...children); }
+  replaceChildren(...children) { this.clearChildren(); this.append(...children); }
+  clearChildren() {
+    for (const child of this.childNodes) {
+      const markDisconnected = (node) => {
+        node.isConnected = false;
+        for (const grandchild of node.childNodes) markDisconnected(grandchild);
+      };
+      markDisconnected(child);
+      child.parentNode = null;
+    }
+    this.childNodes = [];
+  }
   setAttribute(key, value) {
     this.attributes[key] = String(value);
     if (key === "class") this.className = String(value);
@@ -55,13 +73,17 @@ class Node {
   }
   getAttribute(key) { return this.attributes[key] ?? null; }
   hasAttribute(key) { return Object.hasOwn(this.attributes, key); }
+  removeAttribute(key) {
+    delete this.attributes[key];
+    if (key === "disabled") this.disabled = false;
+  }
   addEventListener(name, callback) { (this.listeners[name] ||= []).push(callback); }
   dispatch(name, extra = {}) {
     const event = { target: this, preventDefault() {}, ...extra };
     for (const callback of this.listeners[name] || []) callback(event);
   }
   focus() { document.activeElement = this; }
-  scrollIntoView() {}
+  scrollIntoView() { this.scrolledIntoView = true; }
   select() { this.selected = true; }
   get value() { return this._value; }
   set value(value) { this._value = String(value); }
@@ -76,9 +98,9 @@ class Node {
     if (this.tagName === "DETAILS" && !this.open) return this.childNodes[0]?.visibleTextContent || "";
     return this.childNodes.map((child) => child.visibleTextContent).join("");
   }
-  set textContent(value) { this.childNodes = []; if (this.tagName === "TEXTAREA") this.value = value; else if (value) this.append(new Node("", String(value))); }
+  set textContent(value) { this.clearChildren(); if (this.tagName === "TEXTAREA") this.value = value; else if (value) this.append(new Node("", String(value))); }
   get innerHTML() { return this._innerHTML || this.textContent; }
-  set innerHTML(value) { this._innerHTML = String(value); this.childNodes = []; }
+  set innerHTML(value) { this._innerHTML = String(value); this.clearChildren(); }
   matches(selector) {
     return selector.split(",").some((part) => {
       const compound = part.trim();
@@ -102,7 +124,7 @@ class Node {
       }
     };
     visit(this);
-    return results;
+    return Object.assign(results, { item: (index) => results[index] || null });
   }
   querySelector(selector) {
     if (selector.startsWith("#")) return this.querySelectorAll(`[id="${selector.slice(1)}"]`)[0] || null;
@@ -121,11 +143,12 @@ class Node {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
 const libSource = fs.readFileSync(path.join(root, "backlot/ui/lib.js"), "utf8").replace(/export\s+/g, "");
+const boardCssSource = fs.readFileSync(path.join(root, "backlot/ui/board.css"), "utf8");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 function makeDocument(ids) {
   const elements = Object.fromEntries(ids.map((id) => [id, new Node("div")]));
-  for (const [id, node] of Object.entries(elements)) { node.id = id; node.setAttribute("id", id); }
+  for (const [id, node] of Object.entries(elements)) { node.id = id; node.setAttribute("id", id); node.isConnected = true; }
   const token = new Node("meta");
   token.setAttribute("content", "test-token");
   document = {
@@ -155,7 +178,8 @@ function makeDocument(ids) {
     createElement(tag) { return new Node(tag); },
     createTextNode(text) { return new Node("", text); },
     createDocumentFragment() { return new Node("fragment"); },
-    addEventListener() {},
+    addEventListener(name, callback) { (this.listeners[name] ||= []).push(callback); },
+    listeners: {},
   };
   return { document, elements };
 }
@@ -269,18 +293,22 @@ async function studioHarness() {
 
   const decision = elements.view.querySelector(".studio-decision");
   assert(decision, "proposal review did not render");
-  assert.match(decision.textContent, /one more confirmation/i, "runtime approval lacks an explicit final confirmation");
-  const picker = decision.querySelector('[aria-label="Render runtime for proposal approval"]');
+  assert.match(decision.textContent, /Approval locks your choice/i, "runtime approval lacks an explicit lock explanation");
+  const picker = decision.querySelector('[aria-label="Renderer for proposal approval"]');
+  const approve = () => button("Approve proposal");
+  assert(approve().disabled, "proposal approval is enabled before explicit renderer selection");
   picker.value = "hyperframes";
+  picker.dispatch("change");
+  assert(!approve().disabled, "proposal approval did not enable after explicit renderer selection");
   const before = requests.filter((request) => String(request.url).endsWith("/decision")).length;
   context.confirmResponse = false;
-  button("Approve stage").dispatch("click");
+  approve().dispatch("click");
   await flush();
   assert.equal(requests.filter((request) => String(request.url).endsWith("/decision")).length, before, "runtime approval skipped confirmation");
-  assert(context.confirmations.at(-1).includes("hyperframes"), "confirmation does not name the selected runtime");
+  assert(context.confirmations.at(-1).includes("HyperFrames"), "confirmation does not name the selected runtime");
   assert(context.confirmations.at(-1).includes("locked"), "confirmation does not explain the runtime lock");
   context.confirmResponse = true;
-  button("Approve stage").dispatch("click");
+  approve().dispatch("click");
   await flush();
   await flush();
   await flush();
@@ -430,7 +458,7 @@ async function studioHarness() {
   assert.match(inactivePanel.textContent, /Translation, AI33 generation, ASR, and approval are inactive/);
   assert.deepEqual(inactivePanel.querySelectorAll("button").map((node) => node.textContent), ["Back to Workflow"], "source-only inactive panel exposes production or paid controls");
   assert.equal(inactivePanel.querySelectorAll("input, select, textarea, table, [contenteditable]").length, 0, "source-only inactive panel exposes narration workbench fields");
-  assert.doesNotMatch(elements.view.textContent, /Open production narration workbench|Select production narration|prepare lines|Record|Re-record|Generate AI33|AI33 clone voice|Approve stage|Request changes/);
+  assert.doesNotMatch(elements.view.textContent, /Open production narration workbench|Select production narration|prepare lines|Record|Re-record|Generate AI33|AI33 clone voice|Approve proposal|Approve stage|Request changes/);
   assert.equal(requests.filter((request) => String(request.url).includes("/narration")).length, narrationRequestsBeforeInactiveNavigation, "source-only Narration navigation requested narration data or a voice catalog");
   inactivePanel.querySelector("button").dispatch("click");
   assert.equal(api.getState().tab, "overview", "Back to Workflow did not return to Workflow");
@@ -469,11 +497,15 @@ async function boardHarness() {
     fetch: async () => ({ ok: true, json: async () => structuredClone(current) }),
     EventSource: class {},
   };
+  context.keydown = (extra) => {
+    const event = { key: "", preventDefault() {}, ...extra };
+    for (const callback of document.listeners.keydown || []) callback(event);
+  };
   context.globalThis = context;
   vm.createContext(context);
   const source = fs.readFileSync(path.join(root, "backlot/ui/board.js"), "utf8")
     .replace(/import\s*\{[\s\S]*?\}\s*from\s*"\/ui\/lib\.js";/, "");
-  vm.runInContext(`${libSource}\n${source}\n;globalThis.__boardTest = { renderApprovalReview, renderDrawer, render, renderSlate, renderRail, setState: (value, stage = value.stages[0]?.name || null) => { state = normalize(value); selectedStage = stage; }, getState: () => state, getSelection: () => selectedStage };`, context, { filename: "board.js" });
+  vm.runInContext(`${libSource}\n${source}\n;globalThis.__boardTest = { proposalApprovalState, renderApprovalReview, renderDecisions, renderDrawer, render, renderSlate, renderRail, toggleDrawer, setState: (value, stage = value.stages[0]?.name || null) => { state = normalize(value); selectedStage = stage; }, getState: () => state, getSelection: () => selectedStage };`, context, { filename: "board.js" });
   await flush();
   const api = context.__boardTest;
   current = {
@@ -491,18 +523,28 @@ async function boardHarness() {
   assert.doesNotMatch(review.querySelector(".approval-review-foot").textContent, /unlocks narration/i, "board promises an unselected optional stage");
   const drawer = api.renderDrawer(current);
   assert(drawer, "stage drawer missing");
+  assert.equal(drawer.classList.contains("drawer-wide"), false, "ordinary stage drawer inherited decision_log layout");
+  assert.equal(drawer.querySelector(".drawer-scroll-region"), null, "ordinary stage drawer inherited bounded decision scrolling");
+  assert.equal(drawer.querySelector(".drawer-actions"), null, "ordinary stage drawer gained a duplicate action footer");
   assert.equal(drawer.querySelector(".drawer-raw-artifact"), null, "Board drawer still exposes raw JSON outside advanced Apply");
   assert.doesNotMatch(drawer.textContent, /"sections"\s*:/, "Board drawer renders raw canonical JSON");
   assert(drawer.querySelector(".drawer-artifact-summary"), "readable artifact summary missing");
-  assert.match(drawer.textContent, /open studio/i, "artifact drawer lacks a readable next action");
+  assert.match(drawer.textContent, /review in studio/i, "artifact drawer lacks a readable next action");
   const proposal = { ...current, stages: [
     { name: "proposal", status: "awaiting_human", gated: true, produces: ["proposal_packet"] },
     { name: "script", status: "pending", gated: true, produces: ["script"] },
   ], artifacts: { proposal_packet: { selected_concept: {}, production_plan: {}, concept_options: [] } } };
   api.setState(proposal);
   const proposalReview = api.renderApprovalReview(api.getState());
-  assert.match(proposalReview.textContent, /open Studio to review and approve the proposal/i, "proposal next step is not surfaced");
+  assert.match(proposalReview.textContent, /Review the proposal here, then open Studio to record the decision/i, "proposal next step is not surfaced");
+  assert.match(proposalReview.querySelector(".approval-review-foot").textContent, /Complete the proposal review in Studio/i, "proposal completion guidance is not surfaced once");
   assert.doesNotMatch(proposalReview.textContent, /choose (a )?render runtime|one more confirmation/i, "Board invents runtime controls absent from its payload");
+  const proposalOnlyDrawer = api.renderDrawer(api.getState());
+  assert.equal(proposalOnlyDrawer.classList.contains("drawer-wide"), false, "proposal-only drawer changed layout without decision_log");
+  assert.equal(proposalOnlyDrawer.querySelector(".drawer-actions"), null, "proposal-only drawer gained decision_log actions");
+  const proposalOnlyLink = proposalOnlyDrawer.querySelector(".drawer-studio-link");
+  assert.equal(proposalOnlyLink?.textContent, "Review in Studio", "proposal-only drawer lost its existing Studio action");
+  assert.equal(proposalOnlyLink?.parentNode, proposalOnlyDrawer.querySelector(".drawer-body"), "proposal-only Studio action moved into decision_log footer");
 
   const automatic = { ...current, stages: [
     { name: "assets", status: "completed", gated: true, human_approved: true, produces: ["asset_manifest"] },
@@ -612,6 +654,316 @@ async function boardHarness() {
   assert.equal(prompt.selected, true, "clipboard failure did not select the prompt text");
   assert.equal(prompt.getAttribute("readonly"), "", "prompt fallback is not selectable text");
   assert.equal(document.activeElement, prompt, "clipboard failure did not focus the prompt");
+
+  const fullVisualApproach = "Open on an original acre grid filling with one inch of rain, then divide the water into conceptual paths: some infiltrates, some runs across roofs and pavement, and some reaches inlets and storm sewers. Use animated brackets and a restrained water-level accent; never route the full acre-inch through one drain. Keep every label readable on a narrow phone and preserve the complete explanatory sequence through the final receiving-water shot without truncating the planned visual approach.";
+  const decisionSubjects = [
+    "Proposal concept direction",
+    "Composition render runtime",
+    "Composition authoring mode",
+    "Creative renderer family",
+    "Visual playbook starting point",
+    "Music source for silent source-only film",
+    "Production narration",
+    "Zero-paid-spend production path",
+  ];
+  const decisions = decisionSubjects.map((subject, index) => ({
+    decision_id: `d-proposal-${String(index + 1).padStart(3, "0")}`,
+    stage: "proposal",
+    category: ["concept_selection", "render_runtime_selection", "composition_mode", "renderer_family_selection", "playbook_selection", "music_source", "voice_selection", "budget_tradeoff"][index],
+    subject,
+    options_considered: [
+      { option_id: `option-${index}-a`, label: `${subject} recommended label`, score: 0.9, reason: `${subject} option rationale remains complete and readable.` },
+      { option_id: `option-${index}-b`, label: `${subject} alternative label`, score: 0.4, reason: "Alternative tradeoff.", rejected_because: "Not the current recommendation." },
+    ],
+    selected: index < 3 ? "pending" : `option-${index}-a`,
+    reason: `${subject} decision reason is preserved without shortening.`,
+    user_visible: true,
+    user_approved: index === 7,
+    confidence: 0.9,
+  }));
+  const fullProposal = {
+    project_id: "one-storm-one-street",
+    title: "One Storm, One Street",
+    pipeline: { pipeline_type: "openmontage-studio", stages: [] },
+    stages: [
+      { name: "research", status: "completed", gated: false, produces: ["research_brief"] },
+      { name: "proposal", status: "awaiting_human", gated: true, human_approved: false, produces: ["proposal_packet", "decision_log"], versions: 2, timestamp: "2026-12-18T15:10:36Z" },
+      { name: "script", status: "pending", gated: true, produces: ["script"] },
+    ],
+    artifacts: {
+      proposal_packet: {
+        version: "1.0",
+        concept_options: [
+          { id: "c1", title: "27,154 Gallons: Where the Rain Goes", hook: "One inch of rain on one acre is 27,154 gallons. Where does it go?", visual_approach: fullVisualApproach, target_audience: "Curious YouTube viewers", target_duration_seconds: 60, key_points: ["USGS calculates 27,154 gallons per acre-inch.", "Impervious cover speeds runoff.", "Drainage capacity can be exceeded."], core_message: "Rainfall divides among several paths.", cta: "Check local drainage guidance.", tone: "calm and precise", grounded_in: ["USGS acre-inch calculation"], why_this_works: "The verified acre-inch calculation supplies a memorable scale." },
+          { id: "c2", title: "The Street Is a Fast Lane", hook: "Follow rain from roof to drain.", visual_approach: "Follow one conceptual street section from rooftop to receiving stream.", target_audience: "Local residents", target_duration_seconds: 60, key_points: ["Roofs reduce infiltration.", "Inlets connect streets to sewers."], core_message: "The street is connected infrastructure.", cta: "Trace the visible path near your home.", tone: "guided and practical", grounded_in: ["USGS infiltration factors"], why_this_works: "A continuous route makes the mechanism visible." },
+          { id: "c3", title: "Outside the Line on the Map", hook: "Flood risk does not stop at a map boundary.", visual_approach: "Replace the binary map boundary with three preparedness panels.", target_audience: "Residents outside mapped high-risk areas", target_duration_seconds: 60, key_points: ["Flood claims occur outside high-risk areas.", "Never enter floodwater."], core_message: "Preparedness matters beyond mapped zones.", cta: "Review local flood information.", tone: "direct and reassuring", grounded_in: ["FEMA claims guidance"], why_this_works: "The claims average challenges a specific misconception." },
+        ],
+        selected_concept: { concept_id: "c2", rationale: "Agent recommendation only; the person must approve, change, or replace it during Studio review." },
+        production_plan: {
+          pipeline: "openmontage-studio",
+          playbook: "minimalist-diagram",
+          decision_log_ref: "D:\\private\\projects\\one-storm-one-street\\decision_log.json",
+          composition_mode: "atelier",
+          renderer_family: "explainer-data",
+          stages: [{ stage: "compose", tools: [{ tool_name: "video_compose", role: "Raw provider tool details should not fill the review." }] }],
+          quality_tradeoffs: [{ tradeoff: "Atelier costs more iteration than templates.", recommendation: "Propose atelier; this is not approval.", quality_impact: "More bespoke design effort." }],
+          alternative_paths: [{ description: "Original local diagrams with the runtime chosen later.", total_cost_usd: 0, quality_level: "premium", what_changes: "More setup and validation responsibility." }],
+        },
+        cost_estimate: { total_estimated_usd: 0, budget_cap_usd: 0, budget_verdict: "within_budget", line_items: [{ tool: "local_authoring", operation: "Author original diagrams", estimated_usd: 0, notes: "No paid provider call." }] },
+        approval: { status: "pending", user_notes: "No approval or runtime selection has been recorded." },
+        metadata: {
+          proposal_revision: 3,
+          runtime_review: {
+            candidate_runtime: "hyperframes",
+            approved_runtime: null,
+            render_runtime_locked: false,
+            recommendation_is_not_selection: true,
+            presentation: {
+              hyperframes: { available: true, best_for: "Original map-like vector motion.", tradeoff: "Low memory can delay rendering.", recommendation: "Conditionally recommended, not selected." },
+              remotion: { available: false, best_for: "React components after setup.", tradeoff: "Dependencies are not installed.", rejected_because: "Runtime unavailable on this machine." },
+            },
+          },
+          preflight: { verdict: "degraded", runtime_warnings: ["HyperFrames has limited available memory.", "Chrome headless shell will download on first render."] },
+        },
+      },
+      decision_log: { version: "1.0", project_id: "one-storm-one-street", decisions },
+    },
+    media: { renders: [], snapshots: [], music: [] }, events: [],
+  };
+  api.setState(fullProposal, "proposal");
+  const fullDrawer = api.renderDrawer(api.getState());
+  const proposalSummary = fullDrawer.querySelector('[data-artifact="proposal_packet"]');
+  const decisionSummary = fullDrawer.querySelector('[data-artifact="decision_log"]');
+  assert(proposalSummary && decisionSummary, "proposal and decision_log both need readable full-artifact sections");
+  assert(fullDrawer.classList.contains("drawer-wide"), "decision_log full artifact still renders as a narrow stage drawer");
+  assert(fullDrawer.querySelector(".drawer-body.drawer-scroll-region"), "decision_log full artifact lacks a bounded internal scroll region");
+  assert(fullDrawer.querySelector(".drawer-actions"), "decision_log full artifact lacks a persistent action region");
+  assert.equal(decisionSummary.querySelectorAll(".approval-decision").length, 8, "full decision_log drawer does not render all eight saved decisions");
+  assert(decisionSummary.querySelector(".current-decisions"), "decision_log drawer lacks a compact current-decision grid");
+  assert.equal(proposalSummary.querySelectorAll(".approval-concept").length, 3, "full proposal drawer hides concept options");
+
+  for (const concept of fullProposal.artifacts.proposal_packet.concept_options) {
+    assert(proposalSummary.textContent.includes(concept.title), `concept title missing: ${concept.title}`);
+    assert(proposalSummary.textContent.includes(concept.visual_approach), `concept visual approach was truncated: ${concept.id}`);
+    assert(proposalSummary.textContent.includes(concept.why_this_works), `concept rationale was truncated: ${concept.id}`);
+    assert(proposalSummary.querySelectorAll("details").some((node) => node.textContent.includes(concept.core_message) && node.textContent.includes(concept.cta)), `concept supporting details are not expandable: ${concept.id}`);
+  }
+  for (const decision of decisions) {
+    const row = decisionSummary.querySelectorAll(".approval-decision").find((node) => node.textContent.includes(decision.subject));
+    assert(row, `saved decision missing: ${decision.subject}`);
+    assert(row.textContent.includes(decision.reason), `decision reason missing: ${decision.subject}`);
+    const disclosures = row.querySelectorAll("details");
+    assert(disclosures.every((node) => !node.open), `decision supporting details start expanded: ${decision.subject}`);
+    const optionDetails = disclosures[0];
+    assert(optionDetails?.textContent.includes(decision.options_considered[0].reason), `option rationale is not expandable: ${decision.subject}`);
+    assert.equal(optionDetails.open, false, `option rationale starts expanded: ${decision.subject}`);
+    if (decision.selected === "pending") assert.match(row.visibleTextContent, /No selection yet/, `pending decision invents a selected option: ${decision.subject}`);
+    else assert(row.visibleTextContent.includes(decision.options_considered[0].label), `selected option label missing from compact summary: ${decision.subject}`);
+    assert.match(row.querySelector(".approval-decision-state").textContent, decision.selected === "pending" ? /pending/i : decision.user_approved ? /approved/i : /selected/i, `decision state is misleading: ${decision.subject}`);
+  }
+  assert.match(proposalSummary.textContent, /recommendation.*pending|pending.*recommendation/i, "pending concept recommendation is presented as approved");
+  assert.match(proposalSummary.textContent, /HyperFrames/i, "runtime supporting information is missing");
+  assert.match(proposalSummary.textContent, /not selected|pending/i, "runtime candidate is presented as a confirmed selection");
+  assert.match(proposalSummary.textContent, /estimated cost/i, "cost supporting information is missing");
+  assert.match(proposalSummary.textContent, /revision 3/i, "actual proposal revision is missing");
+  assert.match(proposalSummary.textContent, /limited available memory/i, "relevant runtime warning is missing");
+  assert.doesNotMatch(fullDrawer.textContent, /Item \d+|D:\\private|decision_log_ref|tool_name|video_compose|provider_menu_summary|torch|shm\.dll|raw provider tool details/i, "full drawer exposes placeholders, raw paths, tool dumps, or unrelated warnings");
+  assert.doesNotMatch(proposalSummary.textContent, /\.\.\.|…$/, "full proposal drawer truncates recommendation text");
+  const revisedProposal = structuredClone(fullProposal);
+  revisedProposal.artifacts.decision_log.decisions.push({
+    ...structuredClone(decisions[0]),
+    decision_id: "d-proposal-009",
+    selected: "option-0-b",
+    reason: "The concept direction was revised after review.",
+  });
+  api.setState(revisedProposal, "proposal");
+  const revisedDrawer = api.renderDrawer(api.getState());
+  const currentDecisions = revisedDrawer.querySelector(".current-decisions");
+  const decisionHistory = revisedDrawer.querySelector(".decision-history");
+  assert(currentDecisions && decisionHistory, "revised decision history is not separated from current decisions");
+  assert.equal(currentDecisions.querySelectorAll(".approval-decision").length, 8, "current decision grid hides a current decision");
+  assert.equal(decisionHistory.querySelectorAll(".approval-decision").length, 1, "superseded decision revision is missing from history");
+  assert.equal(decisionHistory.open, false, "full decision history starts as one long stream");
+  assert.match(currentDecisions.textContent, /revised after review/i, "latest decision revision is not shown as current");
+  assert.doesNotMatch(decisionHistory.visibleTextContent, /Proposal concept direction/, "collapsed history exposes the long prior decision stream");
+  const railDecisions = api.renderDecisions(api.getState());
+  const railCards = railDecisions.querySelectorAll(".decision-rail-card");
+  assert.equal(railCards.length, 9, "right rail does not retain all current decisions plus earlier history");
+  assert.equal(railCards.filter((node) => !node.parentNode || node.parentNode.className !== "decision-rail-history-list").length, 8, "right rail hides a current decision");
+  assert(railCards.every((node) => !node.open), "right rail decision details start expanded");
+  assert.equal(railDecisions.querySelector("details.decision-rail-history")?.open, false, "right rail renders the full history stream by default");
+  assert.equal(railDecisions.querySelector("details.decision-rail-history").querySelectorAll(".decision").length, 1, "right rail history does not retain the superseded revision");
+  assert.equal(railDecisions.querySelector(".panel-head .meta").textContent, "8 current · 1 earlier", "right rail does not distinguish current decisions from earlier revisions");
+  api.setState(fullProposal, "proposal");
+  const drawerLinks = fullDrawer.querySelectorAll("a").filter((node) => node.getAttribute("href") === "/studio/one-storm-one-street");
+  assert.equal(drawerLinks.length, 1, "drawer duplicates Studio links instead of one Review in Studio action");
+  assert.equal(drawerLinks[0].textContent, "Review in Studio");
+  assert.equal(drawerLinks[0].parentNode, fullDrawer.querySelector(".drawer-actions"), "Review in Studio is outside the sticky action region");
+  assert.match(boardCssSource, /\.drawer\.drawer-wide\s*\{[^}]*width:\s*min\(1100px,\s*100%\)/s, "decision_log drawer has no 1100px responsive width contract");
+  assert.match(boardCssSource, /\.drawer\.drawer-wide\s+\.drawer-body\s*\{[^}]*max-height:\s*min\(70vh,\s*52rem\)[^}]*overflow-y:\s*auto/s, "decision_log drawer has no bounded internal scroll contract");
+  assert.match(boardCssSource, /\.drawer\.drawer-wide\s+\.drawer-head\s*\{[^}]*position:\s*sticky/s, "decision_log drawer header is not sticky");
+  assert.match(boardCssSource, /\.drawer\.drawer-wide\s+\.drawer-actions\s*\{[^}]*position:\s*sticky/s, "decision_log drawer actions are not sticky");
+  assert.match(boardCssSource, /@media\s*\(min-width:\s*760px\)\s*\{[\s\S]*?\.drawer-wide\s+\.approval-decisions\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/, "desktop decision cards do not use a compact two-column grid");
+  assert.match(boardCssSource, /@media\s*\(max-width:\s*520px\)\s*\{[\s\S]*?\.drawer-wide\s+\.approval-decisions\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/, "mobile decision cards do not stack without overflow");
+  assert.match(boardCssSource, /@media\s*\(min-width:\s*901px\)\s*\{[^}]*\.decision-rail-body\s*\{[^}]*max-height:[^}]*overflow-y:\s*auto/s, "desktop decisions rail has no bounded scrolling");
+  assert.match(boardCssSource, /\.decision-rail-summary\s*\{[^}]*min-height:\s*44px/s, "decision disclosures lack a 44px touch target");
+  const closeButton = fullDrawer.querySelector("button.drawer-close");
+  assert(closeButton, "drawer Close is not a labelled keyboard button");
+  assert.equal(closeButton.textContent, "Close");
+  assert.equal(closeButton.getAttribute("aria-label"), "Close proposal drawer");
+
+  const fullOverview = api.renderApprovalReview(api.getState());
+  const overviewProposal = fullOverview.querySelector('[data-artifact="proposal_packet"]');
+  assert.match(overviewProposal.textContent, /Recommended · pending/i, "overview presents the pending recommendation as selected or approved");
+  assert.match(overviewProposal.textContent, /The Street Is a Fast Lane/, "overview omits the readable recommended concept");
+  assert(overviewProposal.textContent.includes(fullProposal.artifacts.proposal_packet.selected_concept.rationale), "overview truncates the recommendation rationale");
+  assert.doesNotMatch(overviewProposal.textContent, /SELECTED|Item \d+/, "overview retains generic or confirmed recommendation labels");
+  assert.match(overviewProposal.textContent, /hyperframes · recommended, pending/i, "overview presents the runtime candidate as confirmed");
+
+  api.setState(fullProposal, null);
+  api.render();
+  const openFullArtifact = elements.app.querySelector('[data-drawer-open="proposal"]');
+  openFullArtifact.focus();
+  openFullArtifact.dispatch("click");
+  const renderedClose = elements.app.querySelector("button.drawer-close");
+  assert.equal(document.activeElement, renderedClose, "opening the full drawer did not move focus into it");
+  assert.equal(elements.app.querySelector(".drawer").scrolledIntoView, true, "opening the full drawer did not keep it in view");
+  renderedClose.dispatch("click");
+  assert.equal(api.getSelection(), null, "Close button did not close the drawer");
+  const proposalTrigger = elements.app.querySelector('[data-drawer-open="proposal"]');
+  assert.equal(document.activeElement, proposalTrigger, "closing the drawer did not restore focus to its trigger");
+  proposalTrigger.focus();
+  api.toggleDrawer("proposal");
+  context.keydown({ key: "Escape" });
+  assert.equal(api.getSelection(), null, "Escape did not close the full drawer");
+  assert.equal(document.activeElement, elements.app.querySelector('[data-drawer-open="proposal"]'), "Escape did not restore drawer focus");
+
+  api.toggleDrawer("proposal");
+  elements.modal.classList.add("open");
+  context.keydown({ key: "Escape" });
+  assert.equal(elements.modal.classList.contains("open"), false, "Escape did not close the script modal");
+  assert.equal(api.getSelection(), "proposal", "closing a modal also closed the underlying stage drawer");
+  context.keydown({ key: "Escape" });
+  assert.equal(api.getSelection(), null, "second Escape did not close the remaining drawer");
+
+  const approvedProposal = structuredClone(fullProposal);
+  approvedProposal.stages[1].status = "completed";
+  approvedProposal.stages[1].human_approved = true;
+  approvedProposal.stages[1].approved = true;
+  approvedProposal.artifacts.proposal_packet.approval.status = "approved";
+  approvedProposal.artifacts.proposal_packet.production_plan.render_runtime = "hyperframes";
+  approvedProposal.artifacts.proposal_packet.metadata.runtime_review.approved_runtime = "hyperframes";
+  approvedProposal.artifacts.proposal_packet.metadata.runtime_review.render_runtime_locked = true;
+  approvedProposal.artifacts.decision_log.decisions[0].options_considered[0].option_id = "c2";
+  approvedProposal.artifacts.decision_log.decisions[0].options_considered[0].label = "The Street Is a Fast Lane";
+  approvedProposal.artifacts.decision_log.decisions[0].selected = "c2";
+  approvedProposal.artifacts.decision_log.decisions[0].user_approved = true;
+  const receiptlessApprovedProposal = structuredClone(approvedProposal);
+  assert.equal(api.proposalApprovalState(receiptlessApprovedProposal.artifacts.proposal_packet, receiptlessApprovedProposal.stages[1]).approved, false, "receiptless completed proposal was treated as verified");
+  assert.equal(api.proposalApprovalState(receiptlessApprovedProposal.artifacts.proposal_packet, receiptlessApprovedProposal.stages[1]).label, "Proposal complete", "receiptless proposal did not use neutral completion copy");
+  api.setState(receiptlessApprovedProposal, "proposal");
+  const receiptlessDrawer = api.renderDrawer(api.getState());
+  assert.match(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"] .artifact-approval-state').textContent, /Proposal complete/, "receiptless drawer presented approval as verified");
+  assert.doesNotMatch(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"] .artifact-approval-state').textContent, /^Approved/, "receiptless drawer starts with Approved");
+  assert.match(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Check approval in Studio/, "receiptless drawer lacks neutral currency guidance");
+  assert.match(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Selected · currency unknown/, "recorded concept selection was mislabeled as a new pending recommendation");
+  assert.match(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Selected · hyperframes · currency unknown/i, "recorded runtime selection lost its distinct label");
+  assert.match(receiptlessDrawer.querySelector('[data-artifact="decision_log"]').querySelector(".approval-decision-state").textContent, /approved/i, "neutral proposal currency changed approved decision history");
+
+  approvedProposal.stages[1].approval_status = "approved";
+  approvedProposal.stages[1].approval_receipt = { receipt_id: "receipt-1", action: "approve", approved_fingerprint: "current" };
+  const verifiedApproval = api.proposalApprovalState(approvedProposal.artifacts.proposal_packet, approvedProposal.stages[1]);
+  assert.equal(verifiedApproval.approved, true, "verified aggregate and receipt were not acknowledged");
+  assert.equal(verifiedApproval.currency, "verified", "verified receipt did not establish approval currency");
+  assert.equal(verifiedApproval.label, "Approved", "verified proposal has incorrect approval copy");
+  delete approvedProposal.stages[1].human_approved;
+  api.setState(approvedProposal, "proposal");
+  const approvedDrawer = api.renderDrawer(api.getState());
+  assert.match(approvedDrawer.querySelector('[data-artifact="proposal_packet"] .artifact-approval-state').textContent, /^Approved/, "verified proposal is not distinguished from unknown currency");
+  assert.match(approvedDrawer.querySelector('[data-artifact="decision_log"]').querySelector(".approval-decision").textContent, /The Street Is a Fast Lane/, "approved decision does not resolve its selected option label");
+  assert.match(approvedDrawer.querySelector('[data-artifact="decision_log"]').querySelector(".approval-decision-state").textContent, /approved/i, "approved decision is still labelled pending");
+
+  for (const [name, approvalStatus, expectedLabel] of [
+    ["legacy", "legacy", "Proposal complete"],
+    ["stale", "stale", "Approval stale · Check approval in Studio"],
+  ]) {
+    const proposalWithStatus = structuredClone(receiptlessApprovedProposal);
+    proposalWithStatus.stages[1].approval_status = approvalStatus;
+    const approval = api.proposalApprovalState(proposalWithStatus.artifacts.proposal_packet, proposalWithStatus.stages[1]);
+    assert.equal(approval.approved, false, `${name} proposal was treated as verified`);
+    assert.equal(approval.label, expectedLabel, `${name} proposal has misleading approval copy`);
+    api.setState(proposalWithStatus, "proposal");
+    const drawer = api.renderDrawer(api.getState());
+    assert.doesNotMatch(drawer.querySelector('[data-artifact="proposal_packet"] .artifact-approval-state').textContent, /^Approved/, `${name} drawer starts with Approved`);
+    assert.match(drawer.querySelector('[data-artifact="decision_log"]').querySelector(".approval-decision-state").textContent, /approved/i, `${name} proposal currency changed approved decision history`);
+  }
+
+  const pendingApproval = api.proposalApprovalState(fullProposal.artifacts.proposal_packet, fullProposal.stages[1]);
+  assert.equal(pendingApproval.approved, false, "actual pending proposal was treated as approved");
+  assert.equal(pendingApproval.currency, "pending", "actual pending proposal currency changed");
+  assert.equal(pendingApproval.label, "Pending approval", "actual pending proposal label changed");
+  const completedPendingProposal = structuredClone(fullProposal);
+  completedPendingProposal.stages[1].status = "completed";
+  completedPendingProposal.stages[1].human_approved = false;
+  const completedPendingApproval = api.proposalApprovalState(completedPendingProposal.artifacts.proposal_packet, completedPendingProposal.stages[1]);
+  assert.equal(completedPendingApproval.label, "Proposal complete", "completed pending proposal lacked neutral completion copy");
+  api.setState(completedPendingProposal, "proposal");
+  const completedPendingDrawer = api.renderDrawer(api.getState());
+  assert.match(completedPendingDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Recommended · currency unknown/, "completed pending proposal recommendation was presented as selected");
+  assert.match(completedPendingDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Recommended · hyperframes · currency unknown/i, "runtime candidate was presented as a confirmed selection");
+
+  const statusOnlyApproval = structuredClone(receiptlessApprovedProposal);
+  statusOnlyApproval.stages[1].approval_status = "approved";
+  assert.equal(api.proposalApprovalState(statusOnlyApproval.artifacts.proposal_packet, statusOnlyApproval.stages[1]).approved, false, "approved status without receipt evidence was treated as verified");
+  const contradictoryApproval = structuredClone(approvedProposal);
+  contradictoryApproval.stages[1].human_approved = false;
+  assert.equal(api.proposalApprovalState(contradictoryApproval.artifacts.proposal_packet, contradictoryApproval.stages[1]).approved, false, "explicitly unapproved checkpoint was treated as verified");
+  const wrongActionReceipt = structuredClone(approvedProposal);
+  wrongActionReceipt.stages[1].approval_receipt.action = "request_changes";
+  assert.equal(api.proposalApprovalState(wrongActionReceipt.artifacts.proposal_packet, wrongActionReceipt.stages[1]).approved, false, "non-approval receipt was treated as verified");
+  const staleVerifiedReceipt = structuredClone(approvedProposal);
+  staleVerifiedReceipt.stages[1].approval_status = "stale";
+  assert.equal(api.proposalApprovalState(staleVerifiedReceipt.artifacts.proposal_packet, staleVerifiedReceipt.stages[1]).approved, false, "stale status with receipt was treated as verified");
+  const approvedWithChanges = structuredClone(approvedProposal);
+  approvedWithChanges.artifacts.proposal_packet.approval.status = "approved_with_changes";
+  assert.equal(api.proposalApprovalState(approvedWithChanges.artifacts.proposal_packet, approvedWithChanges.stages[1]).label, "Approved with changes", "verified feedback approval lost its label");
+
+  const nonStudioProposal = structuredClone(receiptlessApprovedProposal);
+  nonStudioProposal.pipeline.pipeline_type = "documentary-montage";
+  assert.equal(api.proposalApprovalState(nonStudioProposal.artifacts.proposal_packet, nonStudioProposal.stages[1], nonStudioProposal.pipeline.pipeline_type).approved, true, "non-Studio checkpoint approval regressed");
+  const nonStudioDrawerState = structuredClone(nonStudioProposal);
+  api.setState(nonStudioDrawerState, "proposal");
+  assert.match(api.renderDrawer(api.getState()).querySelector('[data-artifact="proposal_packet"] .artifact-approval-state').textContent, /^Approved/, "non-Studio drawer lost checkpoint approval");
+
+  const pendingSelectionMetadata = structuredClone(receiptlessApprovedProposal);
+  pendingSelectionMetadata.artifacts.proposal_packet.approval.status = "pending";
+  delete pendingSelectionMetadata.artifacts.proposal_packet.production_plan.render_runtime;
+  pendingSelectionMetadata.artifacts.proposal_packet.metadata.runtime_review.approved_runtime = null;
+  pendingSelectionMetadata.artifacts.proposal_packet.metadata.selection_state = {
+    concept: "schema_required_agent_recommendation_c2_not_locked_human_choice_pending",
+    render_runtime: "unselected_human_choice_required_during_studio_approval",
+  };
+  api.setState(pendingSelectionMetadata, "proposal");
+  const pendingSelectionDrawer = api.renderDrawer(api.getState());
+  assert.match(pendingSelectionDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Recommended · currency unknown/, "pending selection metadata was treated as a recorded concept selection");
+  assert.doesNotMatch(pendingSelectionDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Selected · hyperframes/i, "unselected runtime metadata was treated as a recorded runtime selection");
+
+  const railOpenedProposal = structuredClone(fullProposal);
+  api.setState(railOpenedProposal, null);
+  api.render();
+  const proposalRailStage = [...elements.app.querySelectorAll(".stage")].find((node) => node.getAttribute("data-stage-name") === "proposal");
+  proposalRailStage.focus();
+  proposalRailStage.dispatch("click");
+  elements.app.querySelector("button.drawer-close").dispatch("click");
+  assert.equal(document.activeElement, [...elements.app.querySelectorAll(".stage")].find((node) => node.getAttribute("data-stage-name") === "proposal"), "rail-opened drawer restored focus to the wrong trigger type");
+
+  const sparseLegacy = structuredClone(fullProposal);
+  sparseLegacy.artifacts.proposal_packet = { selected_concept: {}, production_plan: {}, cost_estimate: {}, approval: { status: "pending" }, concept_options: [] };
+  sparseLegacy.artifacts.decision_log = { decisions: [] };
+  api.setState(sparseLegacy, "proposal");
+  const sparseDrawer = api.renderDrawer(api.getState());
+  assert.equal(sparseDrawer.querySelectorAll("details").length, 0, "sparse legacy proposal renders empty disclosures");
+  assert.doesNotMatch(sparseDrawer.textContent, /Quality tradeoffs \(0\)|Alternative paths \(0\)|Cost items \(0\)|Render runtime/, "sparse legacy proposal invents empty supporting sections");
 
   api.setState(researchOnly, "research");
   api.render();

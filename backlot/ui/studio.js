@@ -74,11 +74,15 @@ async function api(path, options = {}) {
   });
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
+    let structuredDetail = false;
     try {
       const body = await res.json();
-      if (body && body.detail) detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+      if (body && typeof body.detail === "string") detail = body.detail;
+      else if (body && body.detail != null) structuredDetail = true;
     } catch { /* non-JSON error */ }
-    throw new Error(detail);
+    const error = new Error(detail);
+    error.structuredDetail = structuredDetail;
+    throw error;
   }
   return res.status === 204 ? null : res.json();
 }
@@ -247,7 +251,13 @@ function aggregateSignature(payload) {
   const competitors = (payload.competitors || []).map(
     (item) => [item.id, item.updated_at, (item.snapshots || []).length],
   );
-  const review = payload.pending_review ? payload.pending_review.review_fingerprint : "";
+  const pending = payload.pending_review || null;
+  const review = pending ? [
+    pending.review_fingerprint,
+    Object.hasOwn(pending, "render_runtime") ? pending.render_runtime : "absent",
+    pending.candidate_runtime,
+    pending.runtime_options,
+  ] : "";
   return JSON.stringify([stages, docs, channel.name, channel.updated_at, competitors, review]);
 }
 
@@ -688,11 +698,133 @@ function stepDocChip(ref) {
   }, `${ref.title || ref.doc_id} · v${ref.latest_version}`);
 }
 
-const RUNTIME_GUIDANCE = {
-  remotion: "Remotion renders React components and is best for the existing scene stack, charts, captions, and avatar scenes; tradeoff: it is less natural for HTML/CSS/GSAP-led designs.",
-  hyperframes: "HyperFrames renders HTML/CSS/GSAP and is best for kinetic typography, product promos, and design-led motion; tradeoff: it needs more setup and validation and does not reuse the Remotion scene stack.",
-  ffmpeg: "FFmpeg handles cuts, trims, and subtitles with the least setup; tradeoff: it provides no rich animated scenes.",
+const RUNTIME_LABELS = {
+  remotion: "Remotion",
+  hyperframes: "HyperFrames",
+  ffmpeg: "FFmpeg",
 };
+
+const RUNTIME_GUIDANCE = {
+  remotion: "Best for React scenes, charts, and captions; less suited to HTML/CSS-led designs.",
+  hyperframes: "Best for design-led motion and kinetic typography; needs more setup and validation.",
+  ffmpeg: "Best for simple cuts, trims, and subtitles; no rich animated scenes.",
+};
+
+const runtimeLabel = (runtime) => RUNTIME_LABELS[runtime] || String(runtime || "").replace(/_/g, " ");
+const recoveryGuidance = "This Studio server cannot safely approve this proposal. Open a compatible local Studio, then return to this review. Request changes below remains available.";
+
+function conciseError(error) {
+  const message = String(error && error.message || error || "").trim();
+  if (!message) return "The decision could not be recorded. Try again.";
+  if (error && error.structuredDetail || /render_runtime|production_plan|field required|validation|schema|payload|traceback|"loc"|"msg"/i.test(message)) {
+    return `Backlot could not record this decision with its current approval information. ${recoveryGuidance}`;
+  }
+  return message.length > 300 ? `${message.slice(0, 297)}…` : message;
+}
+
+function recoveryCommand(id = projectId) {
+  const valid = typeof id === "string" && /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(id);
+  return valid ? `Set-Location -LiteralPath "modules/openmontage"; python -m backlot studio -- '${id}'` : "";
+}
+
+function compatibilityRecovery() {
+  const command = recoveryCommand();
+  const fallback = el("textarea", {
+    class: "studio-input studio-recovery-command",
+    rows: "3",
+    readonly: "",
+    spellcheck: "false",
+    "aria-label": "PowerShell recovery command",
+  });
+  fallback.value = command;
+  const copyStatus = el("p", { class: "studio-copy-status", role: "status", "aria-live": "polite" });
+  const copyButton = el("button", { type: "button", class: "studio-btn" }, "Copy PowerShell command");
+  copyButton.addEventListener("click", async () => {
+    try {
+      if (!command || !navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(command);
+      copyButton.textContent = "Copied";
+      copyStatus.textContent = "Command copied. Paste it into Windows PowerShell at the repository root.";
+    } catch {
+      copyButton.textContent = "Copy PowerShell command";
+      copyStatus.textContent = command
+        ? "Copy failed. Select the command below and press Ctrl+C."
+        : "Copy unavailable. Open this project from the Backlot library in a compatible local Studio.";
+      if (command) {
+        fallback.focus();
+        fallback.select();
+      }
+    }
+  });
+  return el("section", { class: "studio-compatibility-recovery", "aria-label": "Compatible Studio recovery" },
+    el("h3", {}, "Open a compatible local Studio"),
+    el("p", {}, recoveryGuidance),
+    command ? el("p", {}, "In Windows PowerShell, change to this repository's root directory (the directory containing modules), then run:") : el("p", {}, "Open this project from the Backlot library in a compatible local Studio; this project id cannot be used safely in a generated command."),
+    command ? el("div", { class: "studio-recovery-actions" }, copyButton, fallback) : null,
+    copyStatus);
+}
+
+function readableMarkdown(markdown) {
+  const lines = String(markdown || "").replace(/\r\n?/g, "\n").split("\n");
+  const content = el("div", { class: "studio-readable-projection" });
+  const inline = (value) => String(value).replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1");
+  let list = null;
+  let paragraph = [];
+  const flushParagraph = () => {
+    if (paragraph.length) content.append(el("p", {}, inline(paragraph.join(" "))));
+    paragraph = [];
+  };
+  const flushList = () => { if (list) content.append(list); list = null; };
+  const flushText = () => { flushParagraph(); flushList(); };
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) { flushText(); continue; }
+    const bullet = line.match(/^[-*]\s+(.+)$/);
+    if (bullet) {
+      flushParagraph();
+      if (!list) list = el("ul", {});
+      list.append(el("li", {}, inline(bullet[1])));
+      continue;
+    }
+    const heading = line.match(/^(#{1,6})\s+(.+)$/);
+    if (heading) {
+      flushText();
+      const level = Math.min(6, heading[1].length + 2);
+      content.append(el(`h${level}`, {}, inline(heading[2])));
+      continue;
+    }
+    const field = line.match(/^\*\*([^*]+):?\*\*\s*(.*)$/);
+    if (field) {
+      flushText();
+      content.append(el("p", {}, el("span", {},
+        el("strong", {}, `${field[1].replace(/:$/, "")}:`), field[2] ? ` ${inline(field[2])}` : "")));
+      continue;
+    }
+    flushList();
+    paragraph.push(line);
+  }
+  flushText();
+  return content;
+}
+
+function proposalReviewSummary(st) {
+  if (st.name !== "proposal" || !isStudioPipeline()) return null;
+  const artifact = (st.artifacts || []).find((item) => item.available && item.name === "proposal_packet")
+    || (st.artifacts || []).find((item) => item.available);
+  const documents = (st.documents || []).filter((doc) => doc.available !== false && doc.doc_id);
+  if (!artifact && !documents.length) return null;
+  return el("section", { class: "studio-proposal-summary", "aria-label": "Proposal review summary" },
+    el("h3", {}, artifact?.title || documents[0]?.title || "Proposal"),
+    artifact?.summary && !/^Selected runtime:/i.test(artifact.summary) ? el("p", { class: "studio-proposal-concept" },
+      el("strong", {}, "Recommended concept: "), artifact.summary) : null,
+    Number.isFinite(artifact?.estimated_usd) ? el("p", {}, `Estimated cost: ${fmtMoney(artifact.estimated_usd)}`) : null,
+    documents.length ? el("div", { class: "studio-review-documents" },
+      el("span", { class: "studio-chip-label" }, "Review document"),
+      ...documents.map((doc) => stepDocChip(doc))) : null,
+    artifact?.markdown ? el("details", { class: "studio-review-details" },
+      el("summary", {}, "Review details"), readableMarkdown(artifact.markdown)) : artifact?.summary ? null
+        : el("p", { class: "studio-muted" }, "Open the proposal document for the complete review details."));
+}
 
 const AUTOMATIC_STAGE_NAMES = new Set(["research", "edit", "compose"]);
 const PRODUCTION_STAGE_NAMES = new Set(["scene_plan", "assets", "edit", "compose", "publish"]);
@@ -712,10 +844,17 @@ function automaticStage(step) {
 
 function decisionPanel(st) {
   const review = (snapshot && snapshot.pending_review) || null;
-  const runtimeMissing = Boolean(review && review.stage === "proposal" && st.name === "proposal" && review.render_runtime === null);
-  const runtimeOptions = runtimeMissing && Array.isArray(review.runtime_options)
-    ? review.runtime_options.filter((runtime) => typeof runtime === "string" && runtime.length > 0)
+  const studioProposal = Boolean(review && review.stage === "proposal" && st.name === "proposal" && isStudioPipeline());
+  const hasRuntimeKey = studioProposal && Object.hasOwn(review, "render_runtime");
+  const legacyContract = studioProposal && !hasRuntimeKey;
+  const runtimeMissing = hasRuntimeKey && review.render_runtime === null;
+  const invalidRuntime = hasRuntimeKey && !runtimeMissing && (typeof review.render_runtime !== "string" || !review.render_runtime);
+  const runtimeContractComplete = hasRuntimeKey && Object.hasOwn(review, "candidate_runtime") && Array.isArray(review.runtime_options);
+  const runtimeOptions = runtimeMissing && runtimeContractComplete
+    ? [...new Set(review.runtime_options.filter((runtime) => typeof runtime === "string" && runtime.length > 0))]
     : [];
+  const noUsableRuntime = runtimeMissing && runtimeContractComplete && !runtimeOptions.length;
+  const incompatibleContract = studioProposal && (legacyContract || invalidRuntime || runtimeMissing && (!runtimeContractComplete || noUsableRuntime));
   const notes = el("textarea", {
     class: "studio-input studio-notes",
     rows: "3",
@@ -724,14 +863,52 @@ function decisionPanel(st) {
   });
   notes.value = decisionNotes.get(st.name) || "";
   notes.addEventListener("input", () => decisionNotes.set(st.name, notes.value));
-  const runtimePicker = runtimeMissing ? el("select", {
+  const runtimePicker = runtimeMissing && runtimeOptions.length ? el("select", {
+    id: `runtime-choice-${st.name}`,
     class: "studio-input studio-runtime-picker",
-    "aria-label": "Render runtime for proposal approval",
+    "aria-label": "Renderer for proposal approval",
   },
-    el("option", { value: "" }, "Choose a render runtime"),
-    ...runtimeOptions.map((runtime) => el("option", { value: runtime }, runtime))) : null;
-  if (runtimePicker) runtimePicker.value = "";
-  const status = el("span", { class: "studio-inline-status" });
+    el("option", { value: "" }, "Choose a renderer"),
+    ...runtimeOptions.map((runtime) => el("option", { value: runtime }, runtimeLabel(runtime)))) : null;
+  if (runtimePicker) {
+    runtimePicker.value = "";
+    runtimePicker.addEventListener("change", () => {
+      if (runtimeOptions.includes(runtimePicker.value)) status.textContent = `${runtimeLabel(runtimePicker.value)} selected. Approval will lock this choice.`;
+      else status.textContent = "Choose a renderer before approving this proposal.";
+      syncButtons();
+    });
+  }
+  const status = el("span", { class: "studio-inline-status", role: "status", "aria-live": "polite" });
+  if (runtimeMissing && runtimeContractComplete) status.textContent = "Choose a renderer before approving this proposal.";
+  const approveButton = incompatibleContract ? null : el("button", {
+    type: "button",
+    class: "studio-btn primary",
+    onclick: () => act("approve"),
+  }, st.name === "proposal" && isStudioPipeline() ? "Approve proposal" : "Approve stage");
+  const changesButton = el("button", {
+    type: "button",
+    class: "studio-btn",
+    onclick: () => act("request_changes"),
+  }, "Request changes");
+  function syncButtons() {
+    const selected = runtimePicker ? runtimePicker.value : "";
+    const blocked = runtimeMissing && !runtimeOptions.includes(selected);
+    if (approveButton) {
+      approveButton.disabled = busy || blocked;
+      if (approveButton.disabled) approveButton.setAttribute("disabled", "");
+      else approveButton.removeAttribute("disabled");
+      approveButton.textContent = st.name === "proposal" && isStudioPipeline() ? "Approve proposal" : "Approve stage";
+      approveButton.setAttribute("aria-label", busy ? `Recording ${st.label || st.name} decision` : approveButton.textContent);
+      approveButton.setAttribute("aria-busy", busy ? "true" : "false");
+    }
+    changesButton.disabled = busy;
+    if (busy) changesButton.setAttribute("disabled", "");
+    else changesButton.removeAttribute("disabled");
+    notes.disabled = busy;
+    if (runtimePicker) runtimePicker.disabled = busy;
+    changesButton.textContent = "Request changes";
+  }
+  syncButtons();
   const act = async (action) => {
     if (busy) return;
     const feedback = notes.value.trim();
@@ -740,27 +917,31 @@ function decisionPanel(st) {
       return;
     }
     if (!review || review.stage !== st.name) {
-      status.textContent = "This review is out of date — reload Studio.";
+      status.textContent = "This review is out of date — refresh Studio.";
+      return;
+    }
+    if (action === "approve" && incompatibleContract) {
+      status.textContent = recoveryGuidance;
       return;
     }
     const selectedRuntime = runtimePicker ? runtimePicker.value : "";
     const runtimeRequired = action === "approve" && runtimeMissing;
     if (runtimeRequired && !runtimeOptions.includes(selectedRuntime)) {
-      status.textContent = runtimeOptions.length
-        ? "Choose a render runtime before approving this proposal."
-        : "No allowed render runtime is available; ask the agent to prepare one before approval.";
+      status.textContent = "Choose a renderer before approving this proposal.";
+      syncButtons();
       return;
     }
     if (runtimeRequired && !window.confirm(
-      `Approve this proposal with ${selectedRuntime} as the render runtime?\n\n` +
-      "This is one more confirmation because the runtime is locked into the approved proposal. " +
-      "Later changes require a new proposal revision and explicit re-approval.",
+      `Approve this proposal with ${runtimeLabel(selectedRuntime)}?\n\n` +
+      "This renderer is locked into the approved proposal. Later changes require a new proposal revision and explicit re-approval.",
     )) {
-      status.textContent = "Approval cancelled. No runtime was selected or changed.";
+      status.textContent = "Approval cancelled. No renderer was selected or changed.";
       return;
     }
     busy = true;
-    status.textContent = "Recording decision…";
+    let recorded = false;
+    status.textContent = action === "approve" ? `Approving ${st.label || st.name}…` : "Recording requested changes…";
+    syncButtons();
     try {
       const body = {
         action,
@@ -776,34 +957,39 @@ function decisionPanel(st) {
       else snapshot.narration = narration;
       lastAggregateSignature = aggregateSignature(snapshot);
       newActivity = false;
-      flash(action === "approve" ? "Gate approved" : "Changes requested", "ok");
-      render();
+      recorded = true;
     } catch (err) {
-      status.textContent = String(err.message || err);
+      status.textContent = conciseError(err);
     } finally {
       busy = false;
+      syncButtons();
+    }
+    if (recorded) {
+      flash(action === "approve" ? `${st.label || st.name} approved` : "Changes requested", "ok");
+      render();
     }
   };
-  return el("div", { class: "studio-decision" },
-    el("div", { class: "studio-decision-title" }, `Review gate · ${st.label || st.name}`),
-    el("p", { class: "studio-muted" },
-      `Artifact ${Array.isArray(st.produces) && st.produces.length ? st.produces.join(", ") : "not declared"}. `,
-      "Approval writes a validated completed checkpoint via lib.checkpoint, bound to this exact revision ",
-      review ? `(${String(review.review_fingerprint).slice(0, 12)}…).` : "(reload to refresh the revision)."),
-    runtimeMissing ? el("div", { class: "studio-runtime-choice" },
-      el("p", { class: "studio-muted" },
-        "Choose the engine that will render this film. Approval asks for one more confirmation because this choice is locked into the approved proposal; requesting changes does not require it."),
+  return el("div", { class: "studio-decision studio-next" },
+    el("div", { class: "studio-decision-title" }, `Review · ${st.label || st.name}`),
+    incompatibleContract ? compatibilityRecovery() : el("p", { class: "studio-muted" }, "Approval records your decision for the exact revision currently shown. Refresh if the proposal changes."),
+    hasRuntimeKey && !runtimeMissing && typeof review.render_runtime === "string" && review.render_runtime
+      ? el("p", { class: "studio-muted" }, `Renderer: ${runtimeLabel(review.render_runtime)}. This choice is already set and will be preserved.`)
+      : null,
+    runtimeMissing && runtimeContractComplete ? el("div", { class: "studio-runtime-choice" },
+      el("p", { class: "studio-muted" }, "Choose the renderer for this film. Approval locks your choice; requesting changes does not require one."),
       typeof review.candidate_runtime === "string" && review.candidate_runtime
-        ? el("p", {}, `Recommended: ${review.candidate_runtime}. This is a recommendation, not a selection.`)
+        ? runtimeOptions.includes(review.candidate_runtime)
+          ? el("p", {}, `Recommended: ${runtimeLabel(review.candidate_runtime)}. This is a recommendation, not a selection.`)
+          : el("p", {}, `${runtimeLabel(review.candidate_runtime)} was recommended, but it is unavailable now. Choose an available renderer or ask the agent to revise the plan.`)
         : null,
-      runtimePicker,
+      runtimePicker ? el("label", { class: "studio-field", for: runtimePicker.id }, "Renderer", runtimePicker) : null,
+      el("p", { class: "studio-muted" }, "Only available renderers are listed. Unavailable renderers are not listed; ask the agent if you expected another choice."),
       el("div", { class: "studio-muted" }, runtimeOptions.map((runtime) =>
-        el("p", {}, `${runtime}: ${RUNTIME_GUIDANCE[runtime] || "No specific guidance is available for this runtime; review its purpose and tradeoffs with the agent before choosing."}`)))) : null,
+        el("p", {}, `${runtimeLabel(runtime)}: ${RUNTIME_GUIDANCE[runtime] || "Ask the agent about this renderer's purpose and tradeoffs before choosing."}`)))) : null,
+    proposalReviewSummary(st),
     notes,
-    el("div", { class: "studio-row" },
-      el("button", { type: "button", class: "studio-btn primary", onclick: () => act("approve") }, "Approve stage"),
-      el("button", { type: "button", class: "studio-btn", onclick: () => act("request_changes") }, "Request changes"),
-      status),
+    el("div", { class: "studio-row" }, approveButton, changesButton),
+    status,
   );
 }
 
@@ -834,7 +1020,7 @@ function artifactProjection(artifact) {
   const body = el("div", { class: "studio-artifact-projection" },
     el("div", { class: "studio-pane-head" }, `${artifact.label || artifact.name} · canonical JSON projection`),
     artifact.markdown
-      ? el("pre", { class: "studio-artifact-markdown" }, artifact.markdown)
+      ? readableMarkdown(artifact.markdown)
       : el("p", { class: "studio-muted" }, artifact.summary || "Structured artifact available; no readable projection is defined for this artifact yet."),
     artifact.sha256 ? el("span", { class: "sd-meta" }, `artifact sha256 ${artifact.sha256}`) : null);
   return el("details", { class: "studio-artifact-details" },
@@ -1050,7 +1236,7 @@ function renderOverview() {
         el("span", { class: "chip" },
           `updated ${boardState && boardState.last_activity ? new Date(boardState.last_activity * 1000).toLocaleString() : "—"}`)),
     ),
-    nextAction ? el("p", { class: "studio-next", role: "status" }, nextAction) : null,
+    nextAction && !awaiting ? el("p", { class: "studio-next", role: "status" }, nextAction) : null,
     awaiting ? decisionPanel(awaiting) : el("p", { class: "studio-muted" },
       recovery
         ? "No human approval is required for this automatic stage. Recovery guidance is shown above."

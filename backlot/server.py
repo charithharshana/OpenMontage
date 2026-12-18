@@ -13,13 +13,15 @@ raw file writes.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -42,6 +44,13 @@ THUMB_WIDTHS = (320, 640, 960)
 _IGNORE_PARTS = {"node_modules", ".git", "__pycache__", ".cache"}
 
 SSE_HEARTBEAT_SECONDS = 15
+STUDIO_CAPABILITY = "renderer-approval-v1"
+
+
+def studio_scope() -> str:
+    install = os.path.normcase(str(REPO_ROOT.resolve()))
+    projects = os.path.normcase(str(PROJECTS_DIR.resolve()))
+    return hashlib.sha256(f"{install}\0{projects}".encode("utf-8")).hexdigest()
 
 
 def _ui_html(name: str, assets: tuple[str, ...]) -> HTMLResponse:
@@ -183,7 +192,9 @@ def create_app() -> FastAPI:
     # ---- API ----------------------------------------------------------
 
     @app.get("/api/health")
-    async def health() -> dict:
+    async def health(response: Response) -> dict:
+        response.headers["X-Backlot-Studio"] = STUDIO_CAPABILITY
+        response.headers["X-Backlot-Scope"] = studio_scope()
         return {"ok": True, "app": "backlot"}
 
     @app.get("/api/projects")

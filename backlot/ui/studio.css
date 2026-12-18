@@ -500,6 +500,29 @@ textarea.studio-input { resize: vertical; width: 100%; }
 .studio-runtime-choice { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .studio-runtime-choice p { margin: 0; max-width: 75ch; overflow-wrap: anywhere; }
 .studio-runtime-picker { width: 100%; max-width: 32rem; min-height: 44px; }
+.studio-proposal-summary,
+.studio-compatibility-recovery,
+.studio-recovery-actions,
+.studio-readable-projection { display: flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%; }
+.studio-proposal-summary,
+.studio-compatibility-recovery { padding: 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+.studio-proposal-summary h3,
+.studio-compatibility-recovery h3,
+.studio-proposal-summary p,
+.studio-compatibility-recovery p,
+.studio-readable-projection p { margin: 0; max-width: 75ch; overflow-wrap: anywhere; }
+.studio-proposal-concept { color: var(--text); line-height: 1.5; }
+.studio-review-documents { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.studio-review-details > summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--text-2); }
+.studio-readable-projection { color: var(--text-2); font-size: calc(12.5px * var(--fs-scale)); line-height: 1.55; }
+.studio-readable-projection h3,
+.studio-readable-projection h4,
+.studio-readable-projection h5,
+.studio-readable-projection h6 { margin: 8px 0 0; color: var(--text); font-size: calc(13px * var(--fs-scale)); overflow-wrap: anywhere; }
+.studio-readable-projection ul { margin: 0; padding-left: 20px; }
+.studio-recovery-actions { align-items: stretch; }
+.studio-recovery-command { width: 100%; min-width: 0; min-height: 76px; font-family: var(--mono); font-size: calc(11px * var(--fs-scale)); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.studio-copy-status { min-height: 1.4em; color: var(--text-2); font-size: calc(12px * var(--fs-scale)); }
 .studio-log { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
 .studio-log-row {
   display: flex;
