@@ -77,6 +77,7 @@ MAX_CANONICAL_ARTIFACT_FILES = 50
 
 NARRATION_STAGE = "narration_lines"
 NARRATION_ARTIFACT_FILENAME = "narration_lines.json"
+RENDER_RUNTIMES = ("remotion", "hyperframes", "ffmpeg")
 FINGERPRINT_VERSION = "3"
 MATERIALIZED_TAKES_DIRNAME = "backlot-takes"
 
@@ -118,6 +119,9 @@ MAX_PROGRESS_DOC_SCAN = 60
 MAX_PARTIAL_FIELDS = 6
 MAX_PARTIAL_VALUE_CHARS = 120
 MAX_ARTIFACT_MARKDOWN_CHARS = 20000
+MAX_EXPORT_MEDIA_FILES = 12
+MAX_EXPORT_MEDIA_SCAN = 200
+EXPORT_VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov"}
 
 STAGE_LABELS = {
     "research": "Research",
@@ -1603,6 +1607,7 @@ def _line_takes(index: dict, project_dir: Path, line_id: str) -> list[dict]:
 
 
 def list_line_takes(project_dir: Path, line_id: str) -> dict:
+    _reject_source_only_narration(project_dir)
     line_id = _require_line_id(line_id)
     index = _load_line_index(project_dir, line_id)
     return {
@@ -1649,6 +1654,7 @@ def save_take(
         provenance["generation_language"] = raw_provenance["generation_language"][:40]
 
     with _LOCK:
+        _reject_source_only_narration(project_dir)
         index = _load_line_index(project_dir, line_id)
         folder = _takes_root(project_dir) / line_storage_id(line_id)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -1690,9 +1696,11 @@ def save_take(
 
 
 def select_take(project_dir: Path, line_id: str, take_id: str) -> dict:
+    _reject_source_only_narration(project_dir)
     line_id = _require_line_id(line_id)
     take_id = _require_id(take_id, "take id")
     with _LOCK:
+        _reject_source_only_narration(project_dir)
         index = _load_line_index(project_dir, line_id)
         if not any(t.get("take_id") == take_id for t in index["takes"]):
             raise StudioError(404, f"unknown take: {take_id}")
@@ -1703,9 +1711,11 @@ def select_take(project_dir: Path, line_id: str, take_id: str) -> dict:
 
 
 def delete_take(project_dir: Path, line_id: str, take_id: str) -> dict:
+    _reject_source_only_narration(project_dir)
     line_id = _require_line_id(line_id)
     take_id = _require_id(take_id, "take id")
     with _LOCK:
+        _reject_source_only_narration(project_dir)
         index = _load_line_index(project_dir, line_id)
         target = next((t for t in index["takes"] if t.get("take_id") == take_id), None)
         if target is None:
@@ -1765,6 +1775,7 @@ def save_take_transcript(project_dir: Path, line_id: str, take_id: str, transcri
     if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > 1024 * 1024:
         raise StudioError(413, "transcript exceeds 1 MiB")
     with _LOCK:
+        _reject_source_only_narration(project_dir)
         index = _load_line_index(project_dir, line_id)
         take = next((item for item in index["takes"] if item.get("take_id") == take_id), None)
         if take is None:
@@ -2060,7 +2071,37 @@ def _narration_line_key(raw: dict, position: int) -> str:
     return line_id or f"line-{position + 1:03d}"
 
 
+def _source_only_narration_selected(project_dir: Path) -> bool:
+    """True only when the narration checkpoint explicitly marks the branch not_selected."""
+    checkpoint = _load_checkpoint_file(Path(project_dir), NARRATION_STAGE)
+    if not isinstance(checkpoint, dict):
+        return False
+    metadata = checkpoint.get("metadata")
+    return isinstance(metadata, dict) and metadata.get("optional_branch") == "not_selected"
+
+
+def _reject_source_only_narration(project_dir: Path) -> None:
+    if _source_only_narration_selected(project_dir):
+        raise StudioError(409, "production narration is not selected for this source-only film")
+
+
 def get_narration(project_dir: Path) -> dict:
+    if _source_only_narration_selected(project_dir):
+        return {
+            "found": False,
+            "title": "",
+            "source_language": "",
+            "target_language": "",
+            "updated_at": None,
+            "line_count": 0,
+            "lines": [],
+            "artifact_path": f"artifacts/{NARRATION_ARTIFACT_FILENAME}",
+            "artifact_present": False,
+            "artifact_digest": "",
+            "artifact_revision": "",
+            "editable": False,
+            "edit_blocked_reason": "production narration is not selected for this source-only film",
+        }
     artifact = _find_narration_artifact(project_dir)
     canonical = _narration_artifact_state(project_dir)
     meta = {
@@ -2139,6 +2180,7 @@ def prepare_narration_from_script(project_dir: Path) -> dict:
     """Create the canonical editable line artifact from an approved script."""
     project_dir = Path(project_dir)
     with _LOCK:
+        _reject_source_only_narration(project_dir)
         existing = _narration_artifact_state(project_dir)
         if existing["present"]:
             raise StudioError(409, "narration_lines already exists; reload it instead")
@@ -2315,6 +2357,7 @@ def save_narration_translations(project_dir: Path, payload: dict) -> dict:
 
     path = _narration_artifact_path(project_dir)
     with _LOCK:
+        _reject_source_only_narration(project_dir)
         state = _narration_artifact_state(project_dir)
         if not state["present"]:
             raise StudioError(409, state["reason"] or "canonical narration artifact is missing")
@@ -2573,6 +2616,7 @@ def review_take_transcript(project_dir: Path, line_id: str, take_id: str, *, rev
     line_id = _require_line_id(line_id)
     take_id = _require_id(take_id, "take id")
     with _LOCK:
+        _reject_source_only_narration(project_dir)
         index = _load_line_index(Path(project_dir), line_id)
         take = next((item for item in index["takes"] if item.get("take_id") == take_id), None)
         if take is None:
@@ -2909,6 +2953,31 @@ def checkpoint_fingerprint(checkpoint: Optional[dict], project_dir: Optional[Pat
     return _sha256(encoded.encode("utf-8"))
 
 
+def _proposal_runtime_review(proposal: Any) -> dict:
+    if not isinstance(proposal, dict):
+        return {"render_runtime": None, "candidate_runtime": None, "runtime_options": []}
+    plan = proposal.get("production_plan")
+    plan = plan if isinstance(plan, dict) else {}
+    runtime = plan.get("render_runtime")
+    metadata = proposal.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    review = metadata.get("runtime_review")
+    review = review if isinstance(review, dict) else {}
+    candidate = review.get("candidate_runtime")
+    presentation = review.get("presentation")
+    presentation = presentation if isinstance(presentation, dict) else {}
+    options = [
+        runtime_name for runtime_name in RENDER_RUNTIMES
+        if isinstance(presentation.get(runtime_name), dict)
+        and presentation[runtime_name].get("available") is True
+    ]
+    return {
+        "render_runtime": runtime if isinstance(runtime, str) and runtime else None,
+        "candidate_runtime": candidate if isinstance(candidate, str) and candidate else None,
+        "runtime_options": options,
+    }
+
+
 def pending_review(project_dir: Path, stage: Optional[str] = None) -> Optional[dict]:
     """The gate awaiting human review, with the fingerprint of that revision.
 
@@ -2923,10 +2992,13 @@ def pending_review(project_dir: Path, stage: Optional[str] = None) -> Optional[d
         checkpoint_stage = checkpoint.get("stage") or path.stem[len("checkpoint_"):]
         if stage and checkpoint_stage != stage:
             continue
+        metadata = checkpoint.get("metadata") if isinstance(checkpoint.get("metadata"), dict) else {}
+        if metadata.get("optional_branch") == "not_selected":
+            continue
         if not _manifest_stage_gated(checkpoint.get("pipeline_type"), checkpoint_stage):
             continue
         artifacts = checkpoint.get("artifacts") if isinstance(checkpoint.get("artifacts"), dict) else {}
-        return {
+        review = {
             "stage": checkpoint_stage,
             "pipeline_type": checkpoint.get("pipeline_type"),
             "timestamp": checkpoint.get("timestamp"),
@@ -2935,6 +3007,9 @@ def pending_review(project_dir: Path, stage: Optional[str] = None) -> Optional[d
             "fingerprint_version": FINGERPRINT_VERSION,
             "review_fingerprint": checkpoint_fingerprint(checkpoint, project_dir),
         }
+        if checkpoint_stage == "proposal":
+            review.update(_proposal_runtime_review(artifacts.get("proposal_packet")))
+        return review
     return None
 
 
@@ -2992,10 +3067,13 @@ def record_gate_decision(
     expected_fingerprint: Optional[str] = None,
     *,
     actor: str = "local-user",
+    render_runtime: Any = None,
 ) -> dict:
     stage = _require_stage(stage)
     if action not in ("approve", "request_changes"):
         raise StudioError(422, "action must be 'approve' or 'request_changes'")
+    if render_runtime is not None and not (stage == "proposal" and action == "approve"):
+        raise StudioError(422, "render_runtime is accepted only when approving a proposal")
     feedback = _clean_text(feedback, "feedback", MAX_NOTE_CHARS)
     if action == "request_changes" and not feedback:
         raise StudioError(422, "feedback is required when requesting changes")
@@ -3093,6 +3171,35 @@ def record_gate_decision(
             if not isinstance(proposal, dict):
                 raise StudioError(409, "proposal packet is not inline JSON; approve it in chat")
             proposal = json.loads(json.dumps(proposal))
+            runtime_review = _proposal_runtime_review(proposal)
+            existing_runtime = runtime_review["render_runtime"]
+            if existing_runtime:
+                if render_runtime is not None:
+                    raise StudioError(422, "render_runtime is accepted only when the proposal has no render_runtime")
+                selected_runtime = existing_runtime
+            else:
+                if not isinstance(render_runtime, str) or not render_runtime:
+                    raise StudioError(422, "render_runtime is required when approving a proposal without one")
+                options = runtime_review["runtime_options"]
+                if render_runtime not in options:
+                    choices = ", ".join(options) if options else "none recorded as applicable"
+                    raise StudioError(422, f"render_runtime must be one of: {choices}")
+                selected_runtime = render_runtime
+                plan = proposal.get("production_plan")
+                if not isinstance(plan, dict):
+                    raise StudioError(409, "proposal packet has no production_plan")
+                plan["render_runtime"] = selected_runtime
+            artifact_metadata = proposal.get("metadata")
+            artifact_metadata = dict(artifact_metadata) if isinstance(artifact_metadata, dict) else {}
+            recorded_review = artifact_metadata.get("runtime_review")
+            if isinstance(recorded_review, dict):
+                recorded_review = dict(recorded_review)
+                recorded_review["approved_runtime"] = selected_runtime
+                recorded_review["render_runtime_locked"] = True
+                recorded_review["status"] = "approved_backlot_studio"
+                recorded_review["approved_value_statement"] = f"Approved runtime: {selected_runtime}; locked by Backlot Studio proposal approval."
+                artifact_metadata["runtime_review"] = recorded_review
+                proposal["metadata"] = artifact_metadata
             approval = proposal.get("approval")
             if not isinstance(approval, dict):
                 approval = {}
@@ -3105,6 +3212,16 @@ def record_gate_decision(
         from lib.checkpoint import CheckpointValidationError, write_checkpoint
         metadata = checkpoint.get("metadata")
         metadata = dict(metadata) if isinstance(metadata, dict) else {}
+        if stage == "proposal":
+            proposal_metadata = updated["proposal_packet"].get("metadata") or {}
+            recorded_review = proposal_metadata.get("runtime_review")
+            if isinstance(recorded_review, dict):
+                metadata["runtime_review"] = dict(recorded_review)
+                metadata["candidate_runtime"] = recorded_review.get("candidate_runtime")
+                metadata["approved_runtime"] = selected_runtime
+                metadata["render_runtime_unset"] = False
+                metadata["approval_status"] = updated["proposal_packet"]["approval"]["status"]
+                metadata.pop("known_approval_route_conflict", None)
         metadata["approval_recorded_via"] = "backlot-studio gate decision"
         for key in ("stale", "stale_reason", "stale_cause", "stale_document"):
             metadata.pop(key, None)
@@ -3537,7 +3654,66 @@ def _artifact_markdown(name: str, artifact: dict) -> str:
     return projection
 
 
-def _artifact_preview(name: str, artifact: Any) -> dict:
+def _export_media(project_dir: Path, artifact: dict) -> list[dict]:
+    """Discover playable files only inside export paths recorded by publish_log."""
+    project_root = Path(project_dir).resolve()
+    entries = artifact.get("entries")
+    if not isinstance(entries, list):
+        return []
+    media: dict[str, dict] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("status") != "exported":
+            continue
+        export_path = entry.get("export_path")
+        if not isinstance(export_path, str) or not export_path.strip():
+            continue
+        candidate = Path(export_path).expanduser()
+        if not candidate.is_absolute():
+            candidate = project_root / candidate
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(project_root)
+        except (ValueError, OSError):
+            continue
+        if resolved.is_file():
+            files = [resolved] if resolved.suffix.lower() in EXPORT_VIDEO_EXTENSIONS else []
+        elif resolved.is_dir():
+            try:
+                files = []
+                scanned = 0
+                for path in resolved.rglob("*"):
+                    scanned += 1
+                    if scanned > MAX_EXPORT_MEDIA_SCAN:
+                        break
+                    try:
+                        if path.is_file() and path.suffix.lower() in EXPORT_VIDEO_EXTENSIONS:
+                            files.append(path)
+                    except OSError:
+                        continue
+                    if len(files) >= MAX_EXPORT_MEDIA_FILES:
+                        break
+                files.sort(key=lambda path: path.as_posix())
+            except OSError:
+                continue
+        else:
+            continue
+        for path in files:
+            try:
+                relative = path.resolve().relative_to(project_root).as_posix()
+                stat = path.stat()
+            except (ValueError, OSError):
+                continue
+            if relative not in media and len(media) < MAX_EXPORT_MEDIA_FILES:
+                media[relative] = {
+                    "path": relative,
+                    "name": path.name,
+                    "size": stat.st_size,
+                    "mtime": stat.st_mtime,
+                }
+    return sorted(media.values(), key=lambda item: item["path"])
+
+
+def _artifact_preview(name: str, artifact: Any, project_dir: Optional[Path] = None) -> dict:
     """A bounded title/summary/counts/readable view of one artifact."""
     preview: dict[str, Any] = {"name": name, "label": _artifact_label(name)}
     if isinstance(artifact, str):
@@ -3658,6 +3834,8 @@ def _artifact_preview(name: str, artifact: Any) -> dict:
     markdown = _artifact_markdown(name, artifact)
     if markdown:
         preview["markdown"] = markdown
+    if name == "publish_log" and project_dir is not None:
+        preview["export_media"] = _export_media(Path(project_dir), artifact)
     preview["sha256"] = _canonical_json_digest(artifact)
     return preview
 
@@ -3790,20 +3968,39 @@ def _bounded_partial_progress(partial: Any) -> Optional[dict]:
     return out or None
 
 
+def _first_applicable_incomplete_stage(stages: list[dict]) -> Optional[dict]:
+    return next((
+        stage for index, stage in enumerate(stages)
+        if stage["status"] != "completed"
+        and stage.get("optional_branch") != "not_selected"
+        and stage.get("approval_status") != "not_selected"
+        and not (
+            stage["name"] == NARRATION_STAGE
+            and stage["status"] == "pending"
+            and stage.get("optional")
+            and any(later["status"] != "pending" for later in stages[index + 1:])
+        )
+    ), None)
+
+
 def _next_action_text(stages: list[dict], awaiting: Optional[dict]) -> str:
-    if awaiting is not None:
+    if (awaiting is not None
+            and awaiting.get("optional_branch") != "not_selected"
+            and awaiting.get("approval_status") != "not_selected"):
         label = _stage_label(awaiting["name"])
         return (
             f"Waiting for you: review the {label.lower()} checkpoint in "
             "the panel above, then approve it or request changes."
         )
     for stage in stages:
-        if stage["status"] == "failed":
+        if (stage["status"] == "failed"
+                and stage.get("optional_branch") != "not_selected"
+                and stage.get("approval_status") != "not_selected"):
             return (
                 f"The {_stage_label(stage['name']).lower()} stage failed. "
                 "Check the error, then ask your agent to retry the stage."
             )
-    active = next((s for s in stages if s["status"] != "completed"), None)
+    active = _first_applicable_incomplete_stage(stages)
     if active is None:
         return "Every stage is complete. Review the published export."
     name = active["name"]
@@ -3915,7 +4112,6 @@ def get_progress(project_dir: Path) -> dict:
     standalone = _load_standalone_artifacts(project_dir)
     document_index = _document_index(project_dir)
 
-    active_stage: Optional[str] = None
     awaiting_stage: Optional[str] = None
     stage_views: list[dict] = []
 
@@ -3953,7 +4149,7 @@ def get_progress(project_dir: Path) -> dict:
             if pipeline_type == "openmontage-studio"
             else bool(isinstance(checkpoint, dict) and checkpoint.get("human_approved"))
         )
-        optional_not_selected = checkpoint_metadata.get("optional_branch") == "not_selected" and completed
+        optional_not_selected = checkpoint_metadata.get("optional_branch") == "not_selected"
         if optional_not_selected:
             approval_status = "not_selected"
         elif completed and not stage_gated:
@@ -3972,24 +4168,24 @@ def get_progress(project_dir: Path) -> dict:
         ))
         if awaiting_review and awaiting_stage is None:
             awaiting_stage = name
-        if status != "completed" and not optional_not_selected and active_stage is None:
-            active_stage = name
-
         artifact_previews: list[dict] = []
         for artifact_name in produces:
             if len(artifact_previews) >= MAX_STAGE_ARTIFACTS:
                 break
             resolved = None
-            if artifact_name in standalone:
+            if optional_not_selected and name == NARRATION_STAGE:
+                pass
+            elif artifact_name in standalone:
                 resolved = standalone[artifact_name]
             elif artifact_name in artifacts_map:
                 raw = artifacts_map[artifact_name]
                 resolved, _ = _resolve_checkpoint_artifact(project_dir, raw)
             if isinstance(resolved, dict):
-                preview = _artifact_preview(artifact_name, resolved)
+                preview = _artifact_preview(artifact_name, resolved, project_dir)
                 preview["available"] = True
                 preview["source"] = "standalone" if artifact_name in standalone else "checkpoint"
-            elif artifact_name in artifacts_map and isinstance(artifacts_map[artifact_name], str):
+            elif (not (optional_not_selected and name == NARRATION_STAGE)
+                  and artifact_name in artifacts_map and isinstance(artifacts_map[artifact_name], str)):
                 preview = {
                     "name": artifact_name,
                     "label": _artifact_label(artifact_name),
@@ -3997,7 +4193,7 @@ def get_progress(project_dir: Path) -> dict:
                     "available": False,
                 }
             else:
-                preview = _artifact_preview(artifact_name, resolved)
+                preview = _artifact_preview(artifact_name, resolved, project_dir)
                 preview["available"] = False
             artifact_previews.append(preview)
 
@@ -4011,14 +4207,17 @@ def get_progress(project_dir: Path) -> dict:
             "gated": stage_gated,
             "status": status,
             "completed": completed,
+            "optional": bool(stage_def.get("optional")),
+            "optional_branch": checkpoint_metadata.get("optional_branch"),
             "approved": approved,
             "approval_status": approval_status,
             "approval_receipt": receipt,
             "awaiting_review": awaiting_review,
-            "awaiting_human": status == "awaiting_human",
+            "awaiting_human": status == "awaiting_human" and not optional_not_selected,
             "produces": produces,
             "artifacts": artifact_previews,
-            "documents": _documents_for_stage(name, checkpoint, document_index),
+            "documents": ([] if optional_not_selected and name == NARRATION_STAGE
+                          else _documents_for_stage(name, checkpoint, document_index)),
             "timestamp": checkpoint.get("timestamp") if isinstance(checkpoint, dict) else None,
         }
         if isinstance(checkpoint, dict):
@@ -4069,7 +4268,9 @@ def get_progress(project_dir: Path) -> dict:
     for name in standalone:
         if name in assigned_names:
             continue
-        preview = _artifact_preview(name, standalone[name])
+        if name == NARRATION_STAGE and _source_only_narration_selected(project_dir):
+            continue
+        preview = _artifact_preview(name, standalone[name], project_dir)
         preview["available"] = True
         unassigned_artifacts.append(preview)
         if len(unassigned_artifacts) >= MAX_UNASSIGNED_ARTIFACTS:
@@ -4079,6 +4280,8 @@ def get_progress(project_dir: Path) -> dict:
         (stage for stage in stage_views if stage["name"] == awaiting_stage),
         None,
     )
+    active_view = _first_applicable_incomplete_stage(stage_views)
+    active_stage = active_view["name"] if active_view else None
     return {
         "pipeline_type": pipeline_type,
         "pipeline_label": _pipeline_label(pipeline_type),

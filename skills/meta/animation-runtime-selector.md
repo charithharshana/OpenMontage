@@ -46,10 +46,13 @@ Concretely, at the proposal stage:
 2. If both Remotion and HyperFrames are available, present both to the
    user with: one-line description tailored to the brief, one-line
    honest tradeoff, agent's recommendation with reason.
-3. Wait for explicit user approval.
+3. Ask for an explicit runtime choice.
 4. Log the decision in `decision_log` with category
    `render_runtime_selection` and both runtimes in `options_considered`.
-5. Only then write `render_runtime` into `proposal_packet.production_plan`.
+5. Write the chosen `render_runtime` into `proposal_packet.production_plan` before
+   the proposal gate. For OpenMontage Studio, Studio approval locks that reviewed
+   choice; an older pending packet without one uses Studio's explicit approval-time
+   selector from the applicable options.
 
 A `render_runtime_selection` decision with only one option considered
 when both were available is a CRITICAL reviewer finding.

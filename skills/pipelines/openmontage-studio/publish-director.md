@@ -71,7 +71,9 @@ Only Studio approval completes the gate and appends an immutable receipt binding
 the project, stage, actor, timestamp, projection version/digest, canonical artifact
 digest, final-picture digest, and review fingerprint. Approval binds to this exact
 package; a re-export, replacement file, or explicitly applied revision is a new
-version, invalidates affected downstream review, and reopens the gate.
+version, invalidates affected downstream review, and reopens the gate. Once the
+current receipt exists, the local pipeline is complete: do not reopen publish or
+apply the approved log again.
 
 ## Quality Checklist
 

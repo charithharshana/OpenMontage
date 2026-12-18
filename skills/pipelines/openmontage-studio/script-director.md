@@ -74,7 +74,9 @@ Run the reviewer against this stage's `review_focus`. Write
 artifact, present the projection, summary, findings, and digests in Backlot
 Studio, provide the review link, then end the turn. Only Studio approval creates
 the immutable receipt; chat does not approve. An applied revision invalidates this
-receipt and all affected downstream reviews.
+receipt and all affected downstream reviews. After approval, read current state once
+and resume at `narration_lines` when selected, otherwise hand off to production at
+`scene_plan`; do not reopen the script gate or apply an unchanged projection.
 
 ## Quality Checklist
 

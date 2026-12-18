@@ -153,7 +153,8 @@ Studio approval appends an immutable receipt binding the project, stage, actor,
 timestamp, projection version/digest, canonical artifact digest, and review
 fingerprint. The assets handoff ledger binds to this digest, so a later explicitly
 applied edit reopens the narration gate and invalidates the handoff and every
-affected downstream stage.
+affected downstream stage. After approval, read current state once and hand off to
+production at `scene_plan`; do not repeat narration or apply an unchanged projection.
 
 ## Paid Voice Boundary
 

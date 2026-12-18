@@ -71,6 +71,7 @@ def _load_pipeline_meta(pipeline_type: Optional[str]) -> dict[str, Any]:
                 {
                     "name": s["name"],
                     "gated": bool(s.get("human_approval_default", False)),
+                    "optional": bool(s.get("optional", False)),
                     "produces": [
                         str(name) for name in (s.get("produces") or [])
                         if isinstance(name, str) and name
@@ -158,6 +159,7 @@ def _build_stage_rail(
         entry: dict[str, Any] = {
             "name": name,
             "gated": stage_def["gated"],
+            "optional": bool(stage_def.get("optional")),
             "produces": list(stage_def.get("produces") or []),
             "status": status or "pending",
             "timestamp": cp.get("timestamp") if cp else None,
@@ -165,6 +167,7 @@ def _build_stage_rail(
             "cost_snapshot": cp.get("cost_snapshot") if cp else None,
             "error": cp.get("error") if cp else None,
             "human_approved": cp.get("human_approved") if cp else None,
+            "optional_branch": (cp.get("metadata") or {}).get("optional_branch") if cp else None,
             "partial_progress": (cp.get("metadata") or {}).get("partial_progress") if cp else None,
             "versions": len(versions) + (1 if cp else 0),
             # Chronological status trail (history + current) — powers replay.
@@ -195,6 +198,7 @@ def _build_stage_rail(
         entry = {
             "name": name,
             "gated": False,
+            "optional": False,
             "produces": [
                 str(artifact_name)
                 for artifact_name in (cp.get("artifacts") or {})
@@ -206,6 +210,7 @@ def _build_stage_rail(
             "cost_snapshot": cp.get("cost_snapshot"),
             "error": cp.get("error"),
             "human_approved": cp.get("human_approved"),
+            "optional_branch": (cp.get("metadata") or {}).get("optional_branch"),
             "partial_progress": None,
             "versions": 1 + len(history.get(name, [])),
             "undeclared": True,
@@ -686,7 +691,9 @@ def series_from_disk(project_dir: Path) -> Optional[str]:
 def summarize_project(project_dir: Path) -> dict[str, Any]:
     """Cheap library-card summary (no full artifact parse of big files)."""
     state = load_board_state(project_dir)
-    active = next((s for s in state["stages"] if s["status"] in ("in_progress", "awaiting_human")), None)
+    active = next((s for s in state["stages"]
+                   if s["status"] in ("in_progress", "awaiting_human")
+                   and s.get("optional_branch") != "not_selected"), None)
     done = [s for s in state["stages"] if s["status"] == "completed"]
     return {
         "project_id": state["project_id"],

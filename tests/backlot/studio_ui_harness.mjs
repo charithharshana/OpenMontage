@@ -111,6 +111,14 @@ class Node {
   }
   querySelector(selector) {
     if (selector.startsWith("#")) return this.querySelectorAll(`[id="${selector.slice(1)}"]`)[0] || null;
+    const ancestor = selector.match(/^(\S+)\s+(\S+)$/);
+    if (ancestor) {
+      for (const node of this.querySelectorAll(ancestor[1])) {
+        const match = node.querySelector(ancestor[2]);
+        if (match) return match;
+      }
+      return null;
+    }
     return this.querySelectorAll(selector)[0] || null;
   }
   remove() {
@@ -191,11 +199,15 @@ class MockAudio {
   }
 }
 let mockNarrationResponse = null;
+let mockDecisionResponse = null;
 const context = {
   console,
   document,
   location: { pathname: "/studio/film", search: "", hash: "", assign() {} },
-  history: { pushState() {}, replaceState() {} },
+  history: {
+    pushState(_state, _title, url) { context.location.hash = String(url).includes("#") ? `#${String(url).split("#")[1]}` : ""; },
+    replaceState(_state, _title, url) { context.location.hash = String(url).includes("#") ? `#${String(url).split("#")[1]}` : ""; },
+  },
   localStorage: { getItem() { return null; }, setItem() {} },
   sessionStorage: { getItem() { return null; }, setItem() {} },
   window: { addEventListener() {}, confirm() { return context.confirmResponse !== false; } },
@@ -209,6 +221,7 @@ const context = {
     requests.push({ url, options });
     let payload = snapshot;
     if (String(url).includes("/api/project/")) payload = board;
+    if (String(url).match(/^\/api\/studio\/[^/]+$/) && (!options.method || options.method === "GET")) payload = context.__studioTest ? context.__studioTest.getState().snapshot : snapshot;
     if (String(url).includes("/documents/script") && (!options.method || options.method === "GET") && !String(url).endsWith("/translate")) payload = {
       doc_id: "script", title: "Script", kind: "script", version: 1, source: "# Script\n\nA readable source line.",
       preview_html: "<h1>Script</h1>", sha256: "a".repeat(64), projection_status: "synchronized", versions: [{ version: 1, created_at: new Date().toISOString() }],
@@ -224,6 +237,10 @@ const context = {
       const response = typeof mockNarrationResponse === "function" ? mockNarrationResponse(url, options) : mockNarrationResponse;
       if (response) payload = response;
     }
+    if (mockDecisionResponse && String(url).endsWith("/decision")) {
+      const response = typeof mockDecisionResponse === "function" ? mockDecisionResponse(url, options) : mockDecisionResponse;
+      if (response) payload = response;
+    }
     if (/\/api\/studio\/[^/]+\/takes\/[^/]+\/[^/]+$/.test(String(url))) return { ok: true, status: 200, statusText: "OK", blob: async () => ({ mockAudio: true }) };
     if (String(url).endsWith("/documents/preview")) payload = { preview_html: "<p>Live preview</p>" };
     return { ok: true, status: 200, statusText: "OK", json: async () => structuredClone(payload) };
@@ -236,7 +253,7 @@ const root = path.resolve(here, "../..");
 const libSource = fs.readFileSync(path.join(root, "backlot/ui/lib.js"), "utf8").replace(/export\s+/g, "");
 const studioSource = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
   .replace('import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";', "");
-vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, openStudioDoc, loadDoc, openNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, scriptTranslation, scriptTranslationBusy, scriptTranslationError }) };`, context, { filename: "studio.js" });
+vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, scriptTranslation, scriptTranslationBusy, scriptTranslationError }) };`, context, { filename: "studio.js" });
 await new Promise((resolve) => setImmediate(resolve));
 
 const api = context.__studioTest;
@@ -454,4 +471,154 @@ await new Promise((resolve) => setImmediate(resolve));
 context.confirmResponse = true;
 assert(JSON.stringify([...api.getState().voiceBatchSelection]) === JSON.stringify(selectionBeforeSingle), "Per-line Re-record changed the global paid batch selection");
 
-console.log(JSON.stringify({ ok: true, requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, workflowStateUnchanged: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, exactAsrHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, consentIsolation: true }));
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const decisionRequests = () => requests.filter((request) => String(request.url).includes("/decision"));
+const showOverview = async (review) => {
+  const next = structuredClone(snapshot);
+  for (const stage of next.stages) {
+    if (["proposal", "script"].includes(stage.name)) {
+      stage.status = "awaiting_human";
+      stage.awaiting_human = true;
+      stage.awaiting_review = true;
+    }
+  }
+  next.pending_review = review;
+  next.progress.active_stage = review.stage;
+  mockDecisionResponse = (url, options) => {
+    if (options.method !== "POST") return null;
+    const body = JSON.parse(options.body);
+    return { stage: review.stage, action: body.action, status: body.action === "approve" ? "completed" : "awaiting_human", review_fingerprint: body.review_fingerprint };
+  };
+  api.applyAggregate(next);
+  api.switchTab("overview", { push: false });
+  api.render();
+  await flush();
+};
+const findDecisionButton = (label) => elements.view.querySelector(".studio-decision").querySelectorAll("button").find((button) => button.textContent === label);
+
+await showOverview({
+  stage: "proposal",
+  review_fingerprint: "proposal-review",
+  render_runtime: null,
+  candidate_runtime: "hyperframes",
+  runtime_options: ["remotion", "hyperframes", "ffmpeg"],
+});
+const runtimePicker = elements.view.querySelector(".studio-decision").querySelector('[aria-label="Render runtime for proposal approval"]');
+assert(runtimePicker, "Missing-runtime proposal approval has no explicit render-runtime selector");
+assert(runtimePicker.value === "", "Candidate runtime was silently selected before explicit approval");
+assert(elements.view.querySelector(".studio-decision").textContent.includes("Recommended: hyperframes"), "Candidate runtime recommendation is not visible");
+const runtimeGuidance = elements.view.querySelector(".studio-decision").textContent;
+assert(runtimeGuidance.includes("React components") && runtimeGuidance.includes("existing scene stack"), "Remotion purpose/tradeoff guidance is missing");
+assert(runtimeGuidance.includes("HTML/CSS/GSAP") && runtimeGuidance.includes("more setup and validation"), "HyperFrames purpose/tradeoff guidance is missing");
+assert(runtimeGuidance.includes("cuts, trims, and subtitles") && runtimeGuidance.includes("no rich animated scenes"), "FFmpeg purpose/tradeoff guidance is missing");
+const proposalDecisionCount = decisionRequests().length;
+await findDecisionButton("Approve stage").dispatch("click");
+await flush();
+assert(decisionRequests().length === proposalDecisionCount, "Missing-runtime proposal approved without an explicit runtime selection");
+assert(elements.view.querySelector(".studio-inline-status").textContent.includes("Choose a render runtime"), "Missing runtime selection has no user-visible explanation");
+runtimePicker.value = "hyperframes";
+runtimePicker.dispatch("change");
+await findDecisionButton("Approve stage").dispatch("click");
+await flush();
+await flush();
+const runtimeApproval = decisionRequests().at(-1);
+assert(runtimeApproval, "Explicitly selected proposal runtime did not submit approval");
+const runtimeApprovalBody = JSON.parse(runtimeApproval.options.body);
+assert(runtimeApprovalBody.render_runtime === "hyperframes", "Chosen render_runtime was not sent in the approval decision body");
+assert(runtimeApprovalBody.action === "approve" && runtimeApprovalBody.review_fingerprint === "proposal-review", "Runtime approval changed the existing decision contract");
+
+await showOverview({
+  stage: "proposal",
+  review_fingerprint: "proposal-changes-review",
+  render_runtime: null,
+  candidate_runtime: "hyperframes",
+  runtime_options: ["remotion", "hyperframes", "ffmpeg"],
+});
+const changesDecisionCount = decisionRequests().length;
+const changesNote = elements.view.querySelector(".studio-notes");
+changesNote.value = "Revise the delivery plan.";
+changesNote.dispatch("input");
+await findDecisionButton("Request changes").dispatch("click");
+await flush();
+await flush();
+assert(decisionRequests().length === changesDecisionCount + 1, "Requesting changes did not submit without a runtime selection");
+const changesBody = JSON.parse(decisionRequests().at(-1).options.body);
+assert(changesBody.action === "request_changes" && !Object.hasOwn(changesBody, "render_runtime"), "Requesting changes incorrectly required or sent render_runtime");
+
+await showOverview({
+  stage: "script",
+  review_fingerprint: "script-review",
+  render_runtime: null,
+  candidate_runtime: "hyperframes",
+  runtime_options: ["remotion", "hyperframes", "ffmpeg"],
+});
+assert(!elements.view.querySelector(".studio-decision").querySelector('[aria-label="Render runtime for proposal approval"]'), "Nonproposal approval exposed proposal runtime selection");
+const scriptDecisionCount = decisionRequests().length;
+await findDecisionButton("Approve stage").dispatch("click");
+await flush();
+await flush();
+assert(decisionRequests().length === scriptDecisionCount + 1, "Nonproposal approval was blocked by proposal runtime metadata");
+const scriptBody = JSON.parse(decisionRequests().at(-1).options.body);
+assert(!Object.hasOwn(scriptBody, "render_runtime"), "Nonproposal approval unexpectedly sent render_runtime");
+
+await showOverview({ stage: "proposal", review_fingerprint: "legacy-proposal-review" });
+assert(!elements.view.querySelector(".studio-decision").querySelector('[aria-label="Render runtime for proposal approval"]'), "Legacy proposal payload exposed the new runtime selector");
+const legacyDecisionCount = decisionRequests().length;
+await findDecisionButton("Approve stage").dispatch("click");
+await flush();
+await flush();
+assert(decisionRequests().length === legacyDecisionCount + 1, "Legacy proposal approval regressed");
+const legacyBody = JSON.parse(decisionRequests().at(-1).options.body);
+assert(!Object.hasOwn(legacyBody, "render_runtime"), "Legacy proposal approval unexpectedly sent render_runtime");
+
+await showOverview({
+  stage: "proposal",
+  review_fingerprint: "locked-proposal-review",
+  render_runtime: "remotion",
+  candidate_runtime: "hyperframes",
+  runtime_options: ["remotion", "hyperframes", "ffmpeg"],
+});
+assert(!elements.view.querySelector(".studio-decision").querySelector('[aria-label="Render runtime for proposal approval"]'), "Existing proposal runtime was made editable again");
+const lockedDecisionCount = decisionRequests().length;
+await findDecisionButton("Approve stage").dispatch("click");
+await flush();
+await flush();
+assert(decisionRequests().length === lockedDecisionCount + 1, "Proposal with an existing runtime was blocked");
+const lockedBody = JSON.parse(decisionRequests().at(-1).options.body);
+assert(!Object.hasOwn(lockedBody, "render_runtime"), "Existing locked runtime was resent or changed");
+
+const sourceOnlyMismatch = structuredClone(snapshot);
+const sourceOnlyStage = sourceOnlyMismatch.stages.find((stage) => stage.name === "narration_lines");
+sourceOnlyStage.status = "completed";
+sourceOnlyStage.optional_branch = "not_selected";
+sourceOnlyStage.approval_status = "not_selected";
+sourceOnlyMismatch.narration = {
+  found: true, editable: true, title: "Orphaned narration", source_language: "en", target_language: "",
+  artifact_digest: "e".repeat(64), line_count: 1,
+  lines: [{ line_id: "s01-l001", scene_id: "s01", source_text: "A readable source line.", translated_text: "", source_language: "en", target_language: "", takes: [], selected_take_id: null }],
+};
+api.applyAggregate(sourceOnlyMismatch);
+api.switchTab("overview", { push: false });
+const narrationRequestsBeforeSourceOnly = requests.filter((request) => String(request.url).includes("/narration")).length;
+await api.openNarrationStudio();
+await flush();
+assert(!elements.modal.classList.contains("narration-open"), "Source-only mismatch opened the narration workbench");
+api.switchTab("narration", { push: false });
+await flush();
+assert(api.getState().tab === "narration", "Source-only mismatch redirected the visible inactive Narration tab");
+assert(context.location.hash === "#narration", "Source-only inactive Narration navigation lost its hash");
+const sourceOnlyInactiveTab = elements.tabs.querySelectorAll("button").find((button) => button.textContent === "Narration");
+assert(sourceOnlyInactiveTab && sourceOnlyInactiveTab.getAttribute("data-inactive") === "true", "Source-only mismatch hid or activated the Narration tab");
+const sourceOnlyInactivePanel = elements.view.querySelector("[data-narration-inactive]");
+assert(sourceOnlyInactivePanel, "Source-only mismatch did not render the inactive explanation");
+assert(sourceOnlyInactivePanel.textContent.includes("Production narration was not selected for this film"), "Source-only inactive explanation is missing");
+assert(sourceOnlyInactivePanel.textContent.includes("Translation, AI33 generation, ASR, and approval are inactive"), "Source-only inactive capabilities are not explained");
+assert(sourceOnlyInactivePanel.querySelectorAll("button").length === 1 && sourceOnlyInactivePanel.querySelector("button").textContent === "Back to Workflow", "Source-only inactive panel exposes controls other than Back to Workflow");
+assert(!elements.view.textContent.includes("Open production narration workbench"), "Source-only mismatch exposed narration controls");
+assert(!elements.view.textContent.match(/Select production narration|prepare lines|Record|Re-record|Generate AI33|AI33 clone voice|Approve stage|Request changes/), "Source-only mismatch exposed production or paid controls");
+assert(requests.filter((request) => String(request.url).includes("/narration")).length === narrationRequestsBeforeSourceOnly, "Source-only inactive navigation requested narration data or the AI33 voice catalog");
+
+api.applyAggregate(structuredClone(snapshot));
+api.switchTab("overview", { push: false });
+api.render();
+console.log(JSON.stringify({ ok: true, requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, workflowStateUnchanged: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, exactAsrHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, consentIsolation: true, explicitProposalRuntime: true, changesSkipRuntime: true, legacyAndNonproposalDecisionsPreserved: true, sourceOnlyOrphanGuard: true }));

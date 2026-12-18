@@ -122,7 +122,7 @@ Editing only a downstream artifact (the `asset_manifest`, a prop) while leaving 
 
 ### Present Both Composition Runtimes (HARD RULE)
 
-When both Remotion and HyperFrames are available on the machine (check `video_compose.get_info()["render_engines"]`), the agent **MUST present both options to the user** before locking `render_runtime` at the proposal stage. The agent MAY recommend one with rationale — but silently picking a "default" is forbidden even when the pipeline manifest or a director skill suggests one.
+When both Remotion and HyperFrames are available on the machine (check `video_compose.get_info()["render_engines"]`), the agent **MUST present both options to the user** before locking `render_runtime` at the proposal stage. The agent MAY recommend one with rationale — but silently picking a "default" is forbidden even when the pipeline manifest or a director skill suggests one. For `openmontage-studio`, record the person's explicit choice in `proposal_packet.production_plan.render_runtime` before presenting the proposal for Studio approval; approval locks that choice. An older pending proposal with no runtime uses Studio's explicit approval-time runtime selector, not an agent-written approval or an unnecessary apply of an unchanged packet.
 
 The presentation MUST include, for each runtime:
 
@@ -189,12 +189,29 @@ The `openmontage-studio` pipeline inserts optional production `narration_lines` 
 The agent:
 
 1. Reads the pipeline manifest (`pipeline_defs/*.yaml`) to know the process
-2. Calls `checkpoint.get_next_stage()` to find where to resume
+2. Reads the current checkpoints and Studio aggregate once, then calls `checkpoint.get_next_stage()` with the pipeline type to find where to resume
 3. Reads the stage's director skill (`skills/pipelines/<pipeline>/<stage>-director.md`) to know HOW
 4. Uses tools (`tools/`) for concrete capabilities
 5. Self-reviews using the reviewer meta skill (`skills/meta/reviewer.md`)
 6. Checkpoints via the checkpoint protocol (`skills/meta/checkpoint-protocol.md`)
 7. Presents to human for approval when `human_approval_default: true`
+
+Resume means continuing the current pipeline, not restarting it. Completed stages
+keep their artifacts and current approvals. Skip optional branches that were not
+selected. A current `awaiting_human` checkpoint is already waiting for Studio:
+present that review and end the turn rather than regenerating the stage or polling
+for a decision. After Studio approval, read the updated state once and continue at
+the next applicable incomplete stage. Never write `in_progress` over a completed
+or awaiting checkpoint.
+
+Canonical apply is for an actual projection edit that must change production data.
+Do not apply an unchanged or already synchronized artifact to satisfy a resume,
+save, status check, or approval. For an ungated stage such as OpenMontage Studio
+`edit` or `compose`, complete the stage directly after review; do not send it
+through `awaiting_human` or request a Studio approval the manifest does not define.
+If an implementation route forces an automatic stage into `awaiting_human`, report
+that contract mismatch and use the normal checkpoint API to record the verified
+automatic result rather than inventing a human gate.
 
 Infrastructure files:
 
@@ -609,7 +626,10 @@ The checkpoint protocol meta skill (`skills/meta/checkpoint-protocol.md`) teache
 - Typical gated stages: `idea`/`proposal`, `script`, optional `narration_lines` (OpenMontage Studio), `scene_plan`, **`assets`** (review the generated assets scene-by-scene — the Backlot board's filmstrip — before compose locks them in), and `publish` where the pipeline has one. Most pipelines auto-proceed on `edit` and `compose`, but not all (documentary-montage gates `edit`) — the manifest you loaded is the stage authority, subject to the settled OpenMontage Studio optional-branch contract.
 - When approval is required: write the checkpoint as `awaiting_human`, present the readable projection, canonical digest, artifact summary, review findings, and cost snapshot — then **END YOUR TURN**. Doing further pipeline work in the same response is a gate violation.
 - **Approval is per-gate.** An early "go ahead" never covers later gates. For `openmontage-studio`, only Backlot Studio records human approval and an immutable receipt bound to the exact projection/artifact revisions; chat and broad pre-authorization do not approve Studio gates. A changed canonical revision invalidates affected downstream approvals.
-- Wait for human to approve, request revision, or abort.
+- Wait for human to approve, request revision, or abort. For `openmontage-studio`,
+  Backlot Studio records the decision and completes the checkpoint; the agent does
+  not rewrite approval itself. On the next turn, read current state once and resume
+  at the next applicable incomplete stage.
 
 ## Communication Protocol
 
@@ -634,7 +654,7 @@ Checkpoint rules:
 - Write an `in_progress` checkpoint on entering each stage; during `assets`/`compose`, refresh `metadata.partial_progress` after each completed scene/asset unit — this powers live progress on the board.
 - `completed` and `awaiting_human` checkpoints must include the canonical artifact.
 - A gated stage (`human_approval_default: true`) can only be written `completed` with `human_approved=True` — the writer raises a GATE VIOLATION otherwise.
-- A `proposal` checkpoint can only be written `completed` when its `proposal_packet.approval.status` is `approved` or `approved_with_changes`; `human_approved=True` alone is not enough. Keep a pending proposal `awaiting_human` and leave `render_runtime` unset until the user approves and chooses a runtime.
+- A `proposal` checkpoint can only be written `completed` when its `proposal_packet.approval.status` is `approved` or `approved_with_changes`; `human_approved=True` alone is not enough. Present the explicit `render_runtime` choice with the pending proposal so Studio can approve that exact plan. For an older pending packet without a runtime, Studio requires an explicit allowed choice during approval; do not rewrite an unchanged packet or approve in chat.
 - Superseded checkpoints are archived automatically to `projects/<project_id>/history/` — stage re-runs never destroy run history.
 - Invalid checkpoints or invalid canonical artifacts are contract violations and should fail fast.
 

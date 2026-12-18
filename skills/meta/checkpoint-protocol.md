@@ -135,11 +135,16 @@ When `human_approval_default: true`:
    be caused by the user's reply.
 
 4. **On the user's response:**
-   - **Approved** → re-write the checkpoint with `status="completed"`,
-     `human_approved=True`, then proceed to the next stage
+   - **Approved** → for a non-Studio pipeline, re-write the checkpoint with
+     `status="completed"`, `human_approved=True`, then proceed to the next stage.
+     For `openmontage-studio`, Backlot Studio records the decision, receipt, and
+     completed checkpoint; read that state once and proceed without writing
+     approval yourself.
    - **Revision requested** → go back to the stage director skill with the
      human's feedback, produce revised artifacts, re-review, re-checkpoint
-     (the superseded checkpoint is preserved automatically in `history/`)
+     (the superseded checkpoint is preserved automatically in `history/`).
+     For Studio documents, apply only the actual projection edit through explicit
+     canonical apply; never apply an unchanged artifact.
    - **Abort** → stop the pipeline
 
 5. **Approval is per-gate.** A prior approval, however broad ("looks great,
@@ -197,7 +202,15 @@ If `next_stage` is not the first stage:
 If a checkpoint exists with status `"awaiting_human"`:
 1. Inform the human: "Stage [name] is awaiting your approval"
 2. Present the checkpoint data for review
-3. Wait for approval before proceeding
+3. Wait for approval before proceeding; do not regenerate the stage, rewrite its
+   checkpoint, or poll repeatedly. After the decision, read current state once and
+   resume at the first applicable incomplete stage.
+
+A completed checkpoint stays satisfied. Skip optional branches that were not
+selected, and never write `in_progress` over a `completed` or `awaiting_human`
+checkpoint. For a stage whose manifest sets `human_approval_default: false`, write
+`completed` after its work passes review; do not create an `awaiting_human` state
+or request an approval the manifest does not define.
 
 ### Sample Checkpoint (Reference-Driven Productions)
 

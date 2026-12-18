@@ -72,7 +72,11 @@ state. Run the reviewer, then write `checkpoint_edit.json` with `status:
 "completed"` and the artifact. Edit does not gate, so no `awaiting_human` here.
 Any projection edit requires explicit canonical apply and re-validation; changed
 upstream revisions invalidate this edit and compose/export rather than allowing a
-silent update.
+silent update. Do not apply an unchanged projection. The current Studio canonical
+Apply route writes `awaiting_human` even though edit is automatic; treat that as an
+implementation contract mismatch, not a new approval gate. Verify the exact artifact,
+then record edit's verified `completed` result through the normal checkpoint API
+and report the Apply limitation rather than requesting Edit approval.
 
 ## Quality Checklist
 

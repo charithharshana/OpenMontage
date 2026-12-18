@@ -75,8 +75,14 @@ evidence. A `revise` or `fail` status means the output is not presented as
 complete — fix and re-render, which creates a new final-picture identity.
 
 Maintain readable, editable, versioned Studio projections for the render report
-and final review. Explicit canonical apply is required for edits; compose does not
-silently absorb changed upstream artifacts.
+and final review. Explicit canonical apply is required for actual projection edits;
+compose does not silently absorb changed upstream artifacts or need an apply for an
+unchanged result. The current Studio Apply route writes `awaiting_human` even though
+compose is automatic and can route a final-review document to `render_report`.
+Treat both as implementation limitations: do not request Compose approval or apply
+the final review to the wrong artifact. Verify both exact artifacts, record compose's
+`completed` result through the normal checkpoint API, and report the routing and
+automatic-stage Apply limitations.
 
 ### Step 6: Checkpoint
 

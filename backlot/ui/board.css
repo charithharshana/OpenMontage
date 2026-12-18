@@ -725,6 +725,8 @@ aside .panel:nth-of-type(1) { animation-delay: .32s } aside .panel:nth-of-type(2
   cursor: pointer;
 }
 .approval-review-foot button:hover, .approval-review-foot button:focus-visible { color: var(--amber); border-color: var(--amber); outline: none; }
+.approval-review-foot > span { max-width: 75ch; line-height: 1.5; overflow-wrap: anywhere; }
+.board-recovery .approval-review-head { border-bottom: 0; }
 
 /* ---------- right rail: decisions & activity ---------- */
 .decision { padding: 11px 0; border-bottom: 1px solid var(--border-soft); }
@@ -1005,7 +1007,20 @@ a.backlink:hover { color: var(--text-2); }
   font-family: var(--mono); font-size: calc(11px * var(--fs-scale)); line-height: 1.55; color: var(--text-2);
   background: var(--surface-2); border: 1px solid var(--border-soft); border-radius: 8px;
   padding: 12px 14px; overflow: auto; max-height: 420px; white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
+.drawer-artifact-summary { min-width: 0; display: grid; gap: 8px; }
+.drawer-artifact-summary h4 { margin: 0; color: var(--text); font-size: calc(14px * var(--fs-scale)); overflow-wrap: anywhere; }
+.drawer-artifact-summary .approval-fact { min-width: min(112px, 100%); }
+.drawer-artifact-summary .approval-item-title { flex-wrap: wrap; }
+.drawer-studio-link {
+  display: inline-flex; align-items: center; min-height: 40px;
+  cursor: pointer; color: var(--text-2); font-size: calc(11px * var(--fs-scale));
+}
+.drawer-studio-link:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.board-guidance { max-width: 75ch; color: var(--text-2); font-size: calc(12px * var(--fs-scale)); line-height: 1.5; overflow-wrap: anywhere; }
+.stage.skipped .node { border-style: dashed; color: var(--text-3); }
+.stage.recovery .node { border-style: dashed; }
 .gate-chip {
   font-family: var(--mono); font-size: calc(9.5px * var(--fs-scale)); letter-spacing: .08em;
   padding: 2px 8px; border-radius: 99px; border: 1px solid rgba(229,84,75,.45);
@@ -1035,18 +1050,20 @@ a.backlink:hover { color: var(--text-2); }
 
 /* replay bar (phase 3) */
 .replay-bar {
-  display: flex; align-items: center; gap: 14px;
+  display: flex; align-items: center; gap: 14px; min-width: 0; max-width: 100%;
   border: 1px solid var(--border-soft); background: var(--surface);
   border-radius: 10px; padding: 10px 16px; margin: 14px 0;
 }
-.replay-bar input[type=range] { flex: 1; accent-color: var(--amber); }
+.replay-bar input[type=range] { flex: 1; min-width: 0; min-height: 44px; accent-color: var(--amber); }
 .replay-bar .rp-btn {
-  font-family: var(--mono); font-size: calc(11px * var(--fs-scale)); letter-spacing: .08em; cursor: pointer;
-  border: 1px solid var(--border); border-radius: 99px; padding: 4px 12px; color: var(--text-2);
-  background: var(--surface-2);
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 44px; max-width: 100%; font-family: var(--mono); font-size: calc(11px * var(--fs-scale)); letter-spacing: .08em; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 99px; padding: 7px 12px; color: var(--text-2);
+  background: var(--surface-2); white-space: normal; overflow-wrap: anywhere;
 }
 .replay-bar .rp-btn:hover { color: var(--amber); border-color: rgba(240,168,60,.4); }
-.replay-bar .rp-time { font-family: var(--mono); font-size: calc(10.5px * var(--fs-scale)); color: var(--text-3); min-width: 130px; text-align: right; }
+.replay-bar .rp-btn:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.replay-bar .rp-time { font-family: var(--mono); font-size: calc(10.5px * var(--fs-scale)); color: var(--text-3); min-width: 130px; text-align: right; overflow-wrap: anywhere; }
 body.replaying .live .dot { background: var(--blue); animation: none; }
 
 /* filmstrip thumbs at fixed height (duration drives width) */
@@ -1164,6 +1181,13 @@ body:not(.first) .approval-review { animation: none; }
   .approval-review-head, .approval-artifacts, .approval-review-foot { padding-left: 16px; padding-right: 16px; }
   .approval-review-note { margin-left: 16px; margin-right: 16px; }
   .approval-review-foot { align-items: flex-start; flex-direction: column; }
-  .approval-review-foot button { width: 100%; }
+  .approval-review-foot button { width: 100%; min-height: 44px; }
+  .approval-review-actions, .approval-review-actions .chip { max-width: 100%; }
+  .drawer .drawer-head .close { min-height: 44px; display: inline-flex; align-items: center; }
+  .drawer-studio-link { min-height: 44px; }
   .approval-status { white-space: normal; }
+}
+
+@media (pointer: coarse) {
+  .approval-review-foot button, .stage { min-height: 44px; }
 }

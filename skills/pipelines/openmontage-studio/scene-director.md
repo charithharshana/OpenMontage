@@ -86,6 +86,8 @@ Run the reviewer against this stage's `review_focus`, fix critical findings,
 write `checkpoint_scene_plan.json` with `status: "awaiting_human"`, present the
 plan and current digests in Backlot Studio, provide the review link, and end the
 turn. Only Studio approval creates the immutable receipt; chat does not approve.
+After approval, read current state once and resume at `assets`; do not reopen scene
+planning or apply an unchanged projection.
 
 ## Quality Checklist
 

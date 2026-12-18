@@ -237,7 +237,9 @@ versioned asset projection beside the canonical manifest; explicit canonical app
 is required for edits and invalidates affected downstream reviews. Present the
 asset list, filmstrip, optional narration handoff count, current digests, and spend
 in Backlot Studio, provide the review link, then end the turn. Only Studio approval
-creates the immutable receipt; chat does not approve.
+creates the immutable receipt; chat does not approve. After approval, read current
+state once and resume at `edit` if it is incomplete, otherwise at `compose`; do not
+reopen assets or apply an unchanged manifest. Edit then completes automatically.
 
 ## Quality Checklist
 

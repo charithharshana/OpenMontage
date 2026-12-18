@@ -33,9 +33,12 @@ Proposals must lock both a `renderer_family` (creative grammar) and a
 2. If both `remotion` and `hyperframes` are available, present both in plain
    language for this brief: what each is best at, its honest tradeoff, and your
    recommendation with the reason.
-3. If only one is available, say so explicitly and proceed with it.
-4. Wait for explicit user approval. Do not write `render_runtime` into
-   `proposal_packet.production_plan` before approval.
+3. If only one is available, say so explicitly and record that constraint.
+4. Ask the person to choose explicitly. Write that choice into
+   `proposal_packet.production_plan.render_runtime` before presenting the proposal
+   for Studio approval; approval locks the choice. For an older pending packet with
+   no runtime, use Studio's explicit approval-time selector from its applicable
+   options rather than applying an unchanged packet.
 5. Log a `render_runtime_selection` decision in `decision_log` with both
    runtimes in `options_considered` (plus `ffmpeg` when it was realistic), the
    user's pick as `selected`, and the rationale as `reason`. An unavailable
@@ -108,8 +111,11 @@ re-derivation. The new revision reopens this gate and marks every downstream sta
 stale while preserving prior versions and receipts.
 
 The proposal checkpoint can only complete from the current Studio decision with
-`approval.status` set to `approved` or `approved_with_changes`, and only then may
-`render_runtime` be written. A pending proposal keeps the runtime unset.
+`approval.status` set to `approved` or `approved_with_changes`. The reviewed packet
+names `render_runtime`, or Studio records the person's explicit choice from the
+applicable options while approving an older packet that omitted it. After approval,
+read the completed checkpoint and receipt once and resume at `script`; do not apply
+or approve the proposal again.
 
 ## Quality Checklist
 
@@ -118,6 +124,7 @@ The proposal checkpoint can only complete from the current Studio decision with
 - [ ] Production plan matches the preflight envelope
 - [ ] Cost itemized; budget verdict stated
 - [ ] Both runtimes presented and the choice logged
+- [ ] Reviewed proposal names `render_runtime`, or Studio's explicit approval-time selector supplies it for an older pending packet
 - [ ] Composition mode presented and logged
 - [ ] Music plan resolved, not deferred
 - [ ] Voice selection names delivery style and pacing policy

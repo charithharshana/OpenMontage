@@ -48,6 +48,36 @@ applyTheme(currentTheme);
 // header slate
 // ---------------------------------------------------------------------------
 
+const AUTOMATIC_STAGE_NAMES = new Set(["research", "edit", "compose"]);
+
+function automaticStage(stage, s) {
+  if (!stage || !s || s.pipeline?.pipeline_type !== "openmontage-studio") return false;
+  if (typeof stage.gated === "boolean") return !stage.gated;
+  if (typeof stage.gate === "boolean") return !stage.gate;
+  return AUTOMATIC_STAGE_NAMES.has(stage.name);
+}
+
+function automaticRecovery(stage, s) {
+  return Boolean(automaticStage(stage, s) && stage.status === "awaiting_human");
+}
+
+function sourceOnlyNarration(stage, s) {
+  if (!stage || !s || s.pipeline?.pipeline_type !== "openmontage-studio"
+    || stage.name !== "narration_lines") return false;
+  return stage.optional_branch === "not_selected" || stage.approval_status === "not_selected";
+}
+
+function needsHumanReview(stage, s) {
+  return Boolean(stage && !sourceOnlyNarration(stage, s) && !automaticRecovery(stage, s)
+    && stage.status === "awaiting_human");
+}
+
+function nextApplicableStage(s, stageName) {
+  const index = s.stages.findIndex((stage) => stage.name === stageName);
+  if (index < 0) return null;
+  return s.stages.slice(index + 1).find((stage) => !sourceOnlyNarration(stage, s)) || null;
+}
+
 function renderSlate(s) {
   const board = s.storyboard;
   const chips = [
@@ -58,12 +88,15 @@ function renderSlate(s) {
     s.style_playbook ? el("span", { class: "chip" }, s.style_playbook) : null,
   ];
 
-  const awaiting = s.stages.find((x) => x.status === "awaiting_human");
-  const inProgress = s.stages.find((x) => x.status === "in_progress");
-  const stalled = s.stages.find((x) => x.stalled);
+  const awaiting = s.stages.find((x) => needsHumanReview(x, s));
+  const recovery = s.stages.find((stage) => automaticRecovery(stage, s));
+  const inProgress = s.stages.find((x) => x.status === "in_progress" && !sourceOnlyNarration(x, s));
+  const stalled = s.stages.find((x) => x.stalled && !sourceOnlyNarration(x, s));
   let liveEl;
   if (awaiting) {
     liveEl = el("span", { class: "live" }, el("span", { class: "dot" }), "◈ AWAITING YOU");
+  } else if (recovery) {
+    liveEl = el("span", { class: "live" }, el("span", { class: "dot" }), "AGENT RECOVERY");
   } else if (stalled) {
     liveEl = el("span", { class: "live", style: "color:var(--red)" },
       el("span", { class: "dot", style: "background:var(--red);animation:none" }), "⚠ STALLED?");
@@ -117,7 +150,11 @@ function renderProjectNav(s) {
 // ---------------------------------------------------------------------------
 
 function stageSub(st, s) {
-  if (st.status === "awaiting_human") {
+  if (automaticRecovery(st, s)) {
+    return "automatic stage\nask agent to restore checkpoint";
+  }
+  if (sourceOnlyNarration(st, s)) return "source-only · skipped";
+  if (needsHumanReview(st, s)) {
     return s.pipeline?.pipeline_type === "openmontage-studio"
       ? "awaiting your review\nopen Studio to decide"
       : "awaiting your approval\nreply in chat to continue";
@@ -131,7 +168,7 @@ function stageSub(st, s) {
     return "in progress";
   }
   if (st.status === "in_progress") return "in progress";
-  if (st.status === "failed") return st.error ? String(st.error).slice(0, 60) : "failed";
+  if (st.status === "failed" && !sourceOnlyNarration(st, s)) return st.error ? String(st.error).slice(0, 60) : "failed";
   if (st.timestamp) {
     const approved = st.gated && st.human_approved ? " · approved" : "";
     return fmtClock(st.timestamp) + approved;
@@ -142,18 +179,22 @@ function stageSub(st, s) {
 function renderRail(s) {
   const rail = el("nav", { class: "rail" });
   for (const [index, st] of s.stages.entries()) {
-    const cls = st.status === "completed" ? "done"
+    const cls = sourceOnlyNarration(st, s) ? "done skipped"
+      : automaticRecovery(st, s) ? "active recovery"
+      : st.status === "completed" ? "done"
       : st.status === "in_progress" ? (st.stalled ? "active stalled" : "active")
-      : st.status === "awaiting_human" ? "await"
-      : st.status === "failed" ? "failed" : "";
-    const icon = STAGE_ICONS[st.status] || String(index + 1);
+      : needsHumanReview(st, s) ? "await"
+      : st.status === "failed" && !sourceOnlyNarration(st, s) ? "failed" : "";
+    const icon = sourceOnlyNarration(st, s) ? "—"
+      : automaticRecovery(st, s) ? "◉"
+      : STAGE_ICONS[st.status] || String(index + 1);
     const node = el("div", {
       class: `stage ${cls}${selectedStage === st.name ? " selected" : ""}${st.undeclared ? " undeclared" : ""}`,
       title: st.undeclared ? `"${humanize(st.name)}" ran but isn't declared by this pipeline's manifest` : null,
       role: "button",
       tabindex: "0",
       "aria-pressed": selectedStage === st.name ? "true" : "false",
-      "aria-label": `${humanize(st.name)} stage${st.status ? `, ${humanize(st.status)}` : ""}`,
+      "aria-label": `${humanize(st.name)} stage, ${sourceOnlyNarration(st, s) ? "source only, skipped" : automaticRecovery(st, s) ? "automatic, agent recovery needed" : humanize(st.status)}`,
       onclick: () => toggleDrawer(st.name),
       onkeydown: (event) => {
         if (event.key === "Enter" || event.key === " ") {
@@ -227,6 +268,13 @@ function renderDrawer(s) {
 
   const body = el("div", { class: "drawer-body" });
 
+  if (automaticRecovery(st, s)) {
+    body.append(el("p", { class: "board-guidance", role: "status" },
+      "This OpenMontage Studio stage is automatic. Its checkpoint is awaiting review after an advanced Apply, but there is no human approval route. Ask the agent to verify the artifact and restore the automatic checkpoint before continuing."));
+  } else if (sourceOnlyNarration(st, s)) {
+    body.append(el("p", { class: "board-guidance" }, "Source-only film: narration was explicitly not selected. Continue at the next applicable production stage."));
+  }
+
   if (st.review) {
     const metrics = reviewMetrics(st.review);
     const summary = reviewSummaryText(st.review);
@@ -244,9 +292,15 @@ function renderDrawer(s) {
     const artifact = s.artifacts[name];
     if (!artifact) continue;
     shown = true;
+    const summary = artifactReviewContent(name, artifact);
     body.append(
       el("div", { class: "d-cat", style: "font-family:var(--mono);font-size:calc(9.5px * var(--fs-scale));color:var(--text-3);letter-spacing:.1em;text-transform:uppercase;margin:6px 0 4px" }, name),
-      el("pre", {}, JSON.stringify(artifact, null, 2)),
+      el("div", { class: "drawer-artifact-summary" },
+        el("h4", {}, artifactReviewTitle(name, artifact, s)),
+        ...summary),
+      s.pipeline?.pipeline_type === "openmontage-studio"
+        ? el("a", { class: "chip drawer-studio-link", href: `/studio/${encodedProjectId}` }, "Open Studio for the readable document →")
+        : null,
     );
   }
   if (!shown) {
@@ -496,7 +550,19 @@ function artifactReviewTitle(name, artifact, s) {
 }
 
 function renderApprovalReview(s) {
-  const awaiting = s.stages.find((item) => item.status === "awaiting_human");
+  const recovery = s.stages.find((stage) => automaticRecovery(stage, s));
+  if (recovery) {
+    return el("section", { class: "approval-review board-recovery", "data-stage": recovery.name },
+      el("div", { class: "approval-review-head" },
+        el("div", {},
+          el("h2", {}, `${humanize(recovery.name)} needs agent recovery`),
+          el("p", {}, "This stage is automatic. Its checkpoint is awaiting review, but Studio has no approval route for it.")),
+        el("a", { class: "chip", href: `/studio/${encodedProjectId}` }, "OPEN STUDIO →")),
+      el("div", { class: "approval-review-foot" },
+        el("span", {}, "Next step: ask the agent to verify the exact artifact and restore the automatic checkpoint, then continue production."),
+        el("button", { type: "button", onclick: () => toggleDrawer(recovery.name) }, "OPEN FULL ARTIFACT")));
+  }
+  const awaiting = s.stages.find((item) => needsHumanReview(item, s));
   if (!awaiting) return null;
 
   const names = artifactNamesForStage(awaiting);
@@ -504,11 +570,11 @@ function renderApprovalReview(s) {
     .filter((name) => name !== "decision_log")
     .map((name) => [name, s.artifacts[name]])
     .filter(([, artifact]) => artifact && typeof artifact === "object");
-  const stageIndex = s.stages.findIndex((item) => item.name === awaiting.name);
-  const nextStage = stageIndex >= 0 ? s.stages[stageIndex + 1] : null;
+  const nextStage = nextApplicableStage(s, awaiting.name);
   const review = awaiting.review || {};
   const reviewSummary = reviewSummaryText(review);
   const studioPipeline = s.pipeline?.pipeline_type === "openmontage-studio";
+  const proposalNeedsReview = Boolean(studioPipeline && awaiting.name === "proposal");
 
   const artifacts = entries.map(([name, artifact]) => el("article", {
     class: "approval-artifact",
@@ -533,9 +599,11 @@ function renderApprovalReview(s) {
       el("div", {},
         el("div", { class: "approval-eyebrow" }, "REVIEW GATE"),
         el("h2", {}, `${humanize(awaiting.name)} is ready for your review`),
-        el("p", {}, studioPipeline
-          ? "Review the artifact here, then open Studio to record your decision."
-          : "Review the artifact here, then reply in chat or open Studio to record the decision."),
+        el("p", {}, proposalNeedsReview
+          ? "Review the proposal here, then open Studio to record the decision and complete any runtime setup shown there."
+          : studioPipeline
+            ? "Review the artifact here, then open Studio to record your decision."
+            : "Review the artifact here, then reply in chat or open Studio to record the decision."),
       ),
       el("div", { class: "approval-review-actions" },
         el("span", { class: "approval-status" }, "PENDING APPROVAL"),
@@ -543,11 +611,15 @@ function renderApprovalReview(s) {
     ),
     reviewSummary ? el("div", { class: "approval-review-note" },
       el("b", {}, "SELF-REVIEW  "), shortText(reviewSummary, 260)) : null,
+    proposalNeedsReview ? el("p", { class: "approval-guidance", role: "status" },
+      "Next step: open Studio to review and approve the proposal. Follow any runtime setup shown there before continuing.") : null,
     el("div", { class: "approval-artifacts" }, artifacts),
     el("div", { class: "approval-review-foot" },
-      el("span", {}, nextStage
-        ? `Approval unlocks ${humanize(nextStage.name)}.`
-        : "This is the final approval gate."),
+      el("span", {}, proposalNeedsReview
+        ? "Complete the proposal review in Studio; the next step appears after approval."
+        : nextStage
+          ? `After approval, continue at ${humanize(nextStage.name)}.${s.stages.some((stage) => sourceOnlyNarration(stage, s)) ? " Source-only narration is skipped." : ""}`
+          : "This is the final approval gate."),
       el("button", { type: "button", onclick: () => toggleDrawer(awaiting.name) }, "OPEN FULL ARTIFACT"),
     ),
   );
@@ -904,7 +976,7 @@ function renderNoState(s) {
 }
 
 function renderAwaitingNotice(s) {
-  const awaiting = s.stages.find((x) => x.status === "awaiting_human");
+  const awaiting = s.stages.find((x) => needsHumanReview(x, s));
   if (!awaiting) return null;
   if (s.pipeline?.pipeline_type === "openmontage-studio") return null;
   return el("div", { class: "notice" },
@@ -1009,7 +1081,7 @@ function renderReplayBar(s) {
     // collapsed: just the entry button
     return el("div", { class: "replay-bar", style: "justify-content:flex-end" },
       el("span", { class: "rp-time" }, "scrub the whole run"),
-      el("span", { class: "rp-btn", onclick: startReplay }, "▶ REPLAY RUN"));
+      el("button", { type: "button", class: "rp-btn", onclick: startReplay, "aria-label": "Replay run" }, "▶ REPLAY RUN"));
   }
   const pos = (replay.t - replay.t0) / Math.max(1, replay.t1 - replay.t0);
   const timeLabel = el("span", { class: "rp-time" },
@@ -1020,9 +1092,13 @@ function renderReplayBar(s) {
       .toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   };
   return el("div", { class: "replay-bar" },
-    el("span", { class: "rp-btn", onclick: toggleReplayPlay }, replay.playing ? "❚❚" : "▶"),
+    el("button", {
+      type: "button", class: "rp-btn", onclick: toggleReplayPlay,
+      "aria-label": replay.playing ? "Pause replay" : "Resume replay",
+    }, replay.playing ? "❚❚" : "▶"),
     el("input", {
       type: "range", min: "0", max: "1000", value: String(Math.round(pos * 1000)),
+      "aria-label": "Replay position",
       // A full render() would destroy this slider mid-drag: while dragging,
       // only pause + track the time label; re-render the board on release.
       onpointerdown: () => { replay.playing = false; },
@@ -1030,7 +1106,7 @@ function renderReplayBar(s) {
       onchange: (e) => { setT(e.target.value); render(); },
     }),
     timeLabel,
-    el("span", { class: "rp-btn", onclick: stopReplay }, "✕ LIVE"),
+    el("button", { type: "button", class: "rp-btn", onclick: stopReplay, "aria-label": "Exit replay and return to live" }, "✕ LIVE"),
   );
 }
 

@@ -41,8 +41,12 @@ drift; do not silently generate mandatory narration or accept chat approval.
   `checkpoint_<stage>.json`, `artifacts/`, `assets/`, and `renders/`.
 - Initialize with
   `python -c "from lib.checkpoint import init_project; init_project('<id>', title='<Title>', pipeline_type='openmontage-studio')"`.
-- Resume with `lib.checkpoint.get_next_stage()`; never rewrite a completed
-  checkpoint.
+- Resume with `lib.checkpoint.get_next_stage()` using the pipeline type after one
+  read of current checkpoints and the Studio aggregate; never rewrite a completed
+  checkpoint. Skip an unselected optional branch. A current `awaiting_human`
+  checkpoint stays pending: present its review and stop rather than regenerating or
+  polling it. After Studio approval, continue at the next applicable incomplete
+  stage without repeating satisfied work.
 - Backlot Studio is the human document, review, and approval authority. It reads
   canonical artifacts through readable, editable, versioned document projections,
   plus channel profile, competitors, optional narration lines, takes, and the
@@ -82,6 +86,10 @@ drift; do not silently generate mandatory narration or accept chat approval.
 9. Revision requests re-run the stage through explicit canonical apply; the previous
    projection, artifact, checkpoint, and receipt remain immutable history, and all
    affected downstream approvals become stale.
+10. Apply a projection only when its actual edit must change canonical production
+    data. Saves, status reads, approvals, and resumes do not justify applying an
+    unchanged or synchronized artifact. Automatic `edit` and `compose` stages write
+    `completed` directly and never receive a human approval request.
 
 ## Cross-Stage Rules
 

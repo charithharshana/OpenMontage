@@ -871,7 +871,9 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
 async def narration_voices(project_id: str, request: Request) -> dict:
     """List the live AI33 clone catalog without generating paid audio."""
     _guard(request)
-    _project_dir(project_id)
+    project_dir = _project_dir(project_id)
+    if studio._source_only_narration_selected(project_dir):
+        raise HTTPException(status_code=409, detail="production narration is not selected for this source-only film")
     from tools.audio.ai33_tts import AI33TTS
 
     result = await asyncio.to_thread(AI33TTS().execute, {"operation": "list_voices"})
@@ -887,6 +889,8 @@ async def narration_voices(project_id: str, request: Request) -> dict:
 
 async def _transcribe_take(project_dir: Path, line_id: str, take_id: str, language: str | None) -> dict:
     """Transcribe one existing take locally; failure never discards its audio."""
+    if studio._source_only_narration_selected(project_dir):
+        raise HTTPException(status_code=409, detail="production narration is not selected for this source-only film")
     line_id = studio._require_line_id(line_id)
     take_id = studio._require_id(take_id, "take id")
     with studio._LOCK:
@@ -1023,6 +1027,7 @@ async def stage_decision(project_id: str, stage: str, request: Request) -> dict:
             payload.get("action"),
             payload.get("feedback") or "",
             payload.get("review_fingerprint"),
+            render_runtime=payload.get("render_runtime"),
         )
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
