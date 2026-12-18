@@ -549,6 +549,173 @@ function artifactReviewTitle(name, artifact, s) {
   return artifact.title || artifact.name || s.title;
 }
 
+function proposalPrompt(s) {
+  const id = String(s.project_id || projectId).replace(/[^a-zA-Z0-9._-]/g, "-") || "project";
+  const step = s.stages.find((stage) => stage.name === "research")?.partial_progress?.step;
+  const runtimeNote = step && /render[- ]runtime/i.test(step)
+    ? " Project notes say the proposal is waiting for a render runtime choice; check the current project state and available runtimes before recommending one."
+    : " Check which render runtimes are available before making a recommendation.";
+  return `/openmontage-video-setup Resume project ${id} at the proposal stage only, using the existing research brief and research. Do not repeat completed research or advance to script or later stages. Prepare the proposal and present both Remotion and HyperFrames when available, with tradeoffs and a recommendation when no runtime is decided; do not select or lock a runtime for the person.${runtimeNote} Stop at Studio review for the person to choose any runtime and review the proposal. Do not run paid actions or approve any stage.`;
+}
+
+async function copyProposalPrompt(button, status, prompt, disclosure) {
+  const text = prompt.value;
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+    await navigator.clipboard.writeText(text);
+    button.textContent = "Copied";
+    status.textContent = "Proposal prompt copied. Paste it into Kilo chat.";
+    status.dataset.state = "success";
+  } catch {
+    button.textContent = "Copy proposal prompt";
+    disclosure.open = true;
+    status.textContent = "Copy failed. The prompt is open below. Select the text and copy it manually.";
+    status.dataset.state = "error";
+    prompt.focus();
+    prompt.select();
+  }
+}
+
+function researchCount(label, value) {
+  return el("div", { class: "research-count" },
+    el("strong", {}, String(value)),
+    el("span", {}, `${value === 1 ? label.replace(/s$/, "") : label}`),
+  );
+}
+
+function researchItems(title, items, detailKey) {
+  const rows = (Array.isArray(items) ? items : []).map((item, index) => {
+    const value = item && typeof item === "object" ? item : { title: String(item || "") };
+    const heading = value.name || value.title || value.claim || value.angle || `Item ${index + 1}`;
+    const detail = value[detailKey] || value.hook || value.description || value.summary || value.used_for || value.source_name || "";
+    return el("li", {},
+      el("h3", {}, String(heading)),
+      detail && detail !== heading ? el("p", {}, String(detail)) : null,
+    );
+  });
+  if (!rows.length) return null;
+  return el("details", { class: "research-disclosure" },
+    el("summary", {}, `${title} (${rows.length})`),
+    el("ul", { class: "research-detail-list" }, rows),
+  );
+}
+
+function proposalState(s, stage) {
+  if (!stage) return null;
+  const label = humanize(stage.name);
+  const title = `${label.charAt(0).toUpperCase()}${label.slice(1)} ${stage.status === "failed" ? "needs attention" : "in progress"}`;
+  const description = stage.status === "failed"
+    ? `The ${humanize(stage.name)} stage did not complete. Ask the agent to review the recorded error and resume this project without repeating completed work.`
+    : `The agent is working on ${humanize(stage.name)}. No handoff is needed while this stage is active.`;
+  return el("section", { class: `proposal-state${stage.status === "failed" ? " failed" : ""}`, role: "status" },
+    el("h2", {}, title),
+    el("p", {}, description),
+    stage.status === "failed" && stage.error ? el("p", { class: "proposal-state-detail" }, String(stage.error)) : null,
+    el("a", { class: "research-secondary-action", href: `/studio/${encodedProjectId}` }, "Open Studio workflow"),
+  );
+}
+
+function renderResearchLanding(s) {
+  if (selectedStage || replay || s.pipeline?.pipeline_type !== "openmontage-studio") return null;
+  const research = s.stages.find((stage) => stage.name === "research");
+  const proposal = s.stages.find((stage) => stage.name === "proposal");
+  const brief = s.artifacts.research_brief;
+  if (!research || research.status !== "completed" || !proposal || !brief) return null;
+
+  const proposalIndex = s.stages.indexOf(proposal);
+  const laterStages = s.stages.slice(proposalIndex + 1).filter((stage) => !sourceOnlyNarration(stage, s));
+  if (s.stages.some((stage) => needsHumanReview(stage, s) || automaticRecovery(stage, s))) return null;
+  const laterStage = laterStages.find((stage) => ["in_progress", "failed"].includes(stage.status));
+  if (laterStage) return proposalState(s, laterStage);
+  if (proposal.status === "in_progress" || proposal.status === "failed") return proposalState(s, proposal);
+  if (needsHumanReview(proposal, s) || automaticRecovery(proposal, s)) return null;
+  if (proposal.status === "completed") {
+    if (laterStages.some((stage) => stage.status !== "pending")) return null;
+    const receipt = proposal.approval_receipt || proposal.receipt;
+    const approved = proposal.approved === true && proposal.approval_status === "approved"
+      && typeof receipt?.receipt_id === "string" && receipt.receipt_id.length > 0
+      && (!("action" in receipt) || receipt.action === "approve");
+    return el("section", { class: "proposal-state", role: "status" },
+      el("h2", {}, approved ? "Proposal approved" : "Proposal complete"),
+      el("p", {}, approved
+        ? "The proposal has a recorded Studio approval. Continue in Kilo chat or Studio workflow when you are ready to prepare the script."
+        : "The proposal checkpoint is complete. Continue in Kilo chat or Studio workflow when you are ready to prepare the script; no earlier handoff is needed."),
+      el("a", { class: "research-secondary-action", href: `/studio/${encodedProjectId}` }, "Open Studio workflow"),
+    );
+  }
+  if (proposal.status !== "pending" || needsHumanReview(proposal, s) || automaticRecovery(proposal, s)
+    || laterStages.some((stage) => stage.status !== "pending" || needsHumanReview(stage, s) || automaticRecovery(stage, s))) return null;
+
+  const angles = Array.isArray(brief.angles_discovered) ? brief.angles_discovered : [];
+  const facts = Array.isArray(brief.data_points) ? brief.data_points : [];
+  const sources = Array.isArray(brief.sources) ? brief.sources : [];
+  const promptText = proposalPrompt(s);
+  const copyStatus = el("p", { class: "research-copy-status", role: "status", "aria-live": "polite" });
+  const prompt = el("textarea", {
+    id: "research-proposal-prompt",
+    class: "research-prompt", readonly: "", rows: "7",
+    "aria-label": "Proposal prompt for Kilo chat", spellcheck: "false",
+  });
+  prompt.value = promptText;
+  const copyButton = el("button", {
+    class: "research-primary-action", type: "button",
+  }, "Copy proposal prompt");
+  const promptDisclosure = el("details", { class: "research-prompt-disclosure" },
+    el("summary", {}, "Show prompt"),
+    el("label", { class: "research-prompt-label", for: "research-proposal-prompt" }, "Proposal prompt"),
+    prompt,
+  );
+  copyButton.addEventListener("click", () => copyProposalPrompt(copyButton, copyStatus, prompt, promptDisclosure));
+  const summary = typeof brief.research_summary === "string" ? brief.research_summary.trim() : "";
+
+  return el("section", { class: "research-landing", "aria-labelledby": "research-complete-title" },
+    el("div", { class: "research-heading" },
+      el("h2", { id: "research-complete-title" }, "Research complete"),
+      el("div", { class: "research-counts", "aria-label": "Research contents" },
+        researchCount("data points", facts.length),
+        researchCount("story angles", angles.length),
+        researchCount("sources", sources.length),
+      ),
+    ),
+    el("div", { class: "research-layout" },
+      el("div", { class: "research-next" },
+        el("h2", {}, "Next: prepare the proposal"),
+        copyButton,
+        copyStatus,
+        el("p", {}, "Paste it into Kilo chat to prepare only the proposal from the existing research, then stop at Studio review."),
+        promptDisclosure,
+        el("a", { class: "research-secondary-action", href: `/studio/${encodedProjectId}` }, "Open Studio workflow"),
+      ),
+      el("div", { class: "research-evidence" },
+        el("details", { class: "research-disclosure research-summary-disclosure" },
+          el("summary", {}, "Read research summary"),
+          el("p", { class: "research-summary" }, summary || "The research brief is ready. Open the supporting detail to review the collected evidence before preparing the proposal."),
+        ),
+        angles.length ? el("div", { class: "research-angles" },
+          el("h3", {}, "Story angles"),
+          el("ul", {}, angles.slice(0, 4).map((angle, index) => {
+            const item = angle && typeof angle === "object" ? angle : { name: String(angle) };
+            return el("li", {},
+              el("h4", {}, item.name || item.title || `Story angle ${index + 1}`),
+              item.hook || item.description ? el("p", {}, item.hook || item.description) : null,
+            );
+          })),
+        ) : null,
+        researchItems("Supporting facts", facts, "claim"),
+        researchItems("Sources", sources, "used_for"),
+        research.partial_progress?.step ? el("details", { class: "research-disclosure" },
+          el("summary", {}, "Project notes"),
+          el("p", {}, String(research.partial_progress.step)),
+        ) : null,
+        research.review ? el("details", { class: "research-disclosure" },
+          el("summary", {}, "Research review"),
+          el("p", {}, reviewSummaryText(research.review) || "Research review recorded."),
+        ) : null,
+      ),
+    ),
+  );
+}
+
 function renderApprovalReview(s) {
   const recovery = s.stages.find((stage) => automaticRecovery(stage, s));
   if (recovery) {
@@ -1178,6 +1345,8 @@ function render() {
   const main = el("div", { class: "main-col" });
   const approvalReview = renderApprovalReview(s);
   if (approvalReview) main.append(approvalReview);
+  const researchLanding = renderResearchLanding(s);
+  if (researchLanding) main.append(researchLanding);
   const script = renderScriptCard(s);
   if (script) main.append(script);
   const aside = el("aside", {});
@@ -1192,7 +1361,7 @@ function render() {
   const found = renderFoundMedia(s);
   const renders = renderRenders(s);
 
-  if (approvalReview || script || decisions || activity) {
+  if (approvalReview || researchLanding || script || decisions || activity) {
     for (const section of [storyboard, found, renders]) {
       if (section) main.append(section);
     }

@@ -4,6 +4,8 @@ import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
+let document;
+
 class ClassList {
   constructor(node) { this.node = node; }
   values() { return String(this.node.className || "").split(/\s+/).filter(Boolean); }
@@ -25,12 +27,13 @@ class Node {
     this.childNodes = [];
     this.parentNode = null;
     this.attributes = {};
+    this.open = false;
     this.listeners = {};
     this.className = "";
     this.classList = new ClassList(this);
     this.style = {};
     this.dataset = {};
-    this.value = "";
+    this._value = "";
     this.disabled = false;
     this._innerHTML = "";
   }
@@ -48,6 +51,7 @@ class Node {
     if (key.startsWith("data-")) this.dataset[key.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = String(value);
     if (key === "disabled") this.disabled = true;
     if (key === "id") this.id = String(value);
+    if (key === "open") this.open = true;
   }
   getAttribute(key) { return this.attributes[key] ?? null; }
   hasAttribute(key) { return Object.hasOwn(this.attributes, key); }
@@ -58,8 +62,21 @@ class Node {
   }
   focus() { document.activeElement = this; }
   scrollIntoView() {}
-  get textContent() { return this.nodeType === 3 ? this.textValue : this.childNodes.map((child) => child.textContent).join(""); }
-  set textContent(value) { this.childNodes = []; if (value) this.append(new Node("", String(value))); }
+  select() { this.selected = true; }
+  get value() { return this._value; }
+  set value(value) { this._value = String(value); }
+  get textContent() {
+    if (this.nodeType === 3) return this.textValue;
+    if (this.tagName === "TEXTAREA") return this.value;
+    return this.childNodes.map((child) => child.textContent).join("");
+  }
+  get visibleTextContent() {
+    if (this.nodeType === 3) return this.textValue;
+    if (this.tagName === "TEXTAREA") return "";
+    if (this.tagName === "DETAILS" && !this.open) return this.childNodes[0]?.visibleTextContent || "";
+    return this.childNodes.map((child) => child.visibleTextContent).join("");
+  }
+  set textContent(value) { this.childNodes = []; if (this.tagName === "TEXTAREA") this.value = value; else if (value) this.append(new Node("", String(value))); }
   get innerHTML() { return this._innerHTML || this.textContent; }
   set innerHTML(value) { this._innerHTML = String(value); this.childNodes = []; }
   matches(selector) {
@@ -69,8 +86,11 @@ class Node {
       if (tag && this.tagName !== tag[0].toUpperCase()) return false;
       const classes = [...compound.matchAll(/\.([\w-]+)/g)].map((match) => match[1]);
       if (!classes.every((name) => this.classList.contains(name))) return false;
-      const attributes = [...compound.matchAll(/\[([\w-]+)(?:=["']?([^\]"']+)["']?)?\]/g)];
-      return attributes.every((match) => this.hasAttribute(match[1]) && (match[2] === undefined || this.getAttribute(match[1]) === match[2]));
+      const attributes = [...compound.matchAll(/\[([\w-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]"'\s]+)))?\]/g)];
+      return attributes.every((match) => {
+        const expected = match[2] ?? match[3] ?? match[4];
+        return this.hasAttribute(match[1]) && (expected === undefined || this.getAttribute(match[1]) === expected);
+      });
     });
   }
   querySelectorAll(selector) {
@@ -108,7 +128,7 @@ function makeDocument(ids) {
   for (const [id, node] of Object.entries(elements)) { node.id = id; node.setAttribute("id", id); }
   const token = new Node("meta");
   token.setAttribute("content", "test-token");
-  const document = {
+  document = {
     documentElement: new Node("html"),
     body: new Node("body"),
     activeElement: null,
@@ -442,9 +462,10 @@ async function boardHarness() {
   let current;
   const context = {
     console, document,
-    location: { pathname: "/p/film", search: "?static=1" },
+    location: { pathname: "/p/one-storm-one-street", search: "?static=1" },
     localStorage: { getItem() { return null; }, setItem() {} },
     URLSearchParams, Date, structuredClone,
+    navigator: { clipboard: { writeText: async () => {} } },
     fetch: async () => ({ ok: true, json: async () => structuredClone(current) }),
     EventSource: class {},
   };
@@ -452,7 +473,7 @@ async function boardHarness() {
   vm.createContext(context);
   const source = fs.readFileSync(path.join(root, "backlot/ui/board.js"), "utf8")
     .replace(/import\s*\{[\s\S]*?\}\s*from\s*"\/ui\/lib\.js";/, "");
-  vm.runInContext(`${libSource}\n${source}\n;globalThis.__boardTest = { renderApprovalReview, renderDrawer, render, renderSlate, renderRail, setState: (value) => { state = normalize(value); selectedStage = value.stages[0]?.name || null; }, getState: () => state };`, context, { filename: "board.js" });
+  vm.runInContext(`${libSource}\n${source}\n;globalThis.__boardTest = { renderApprovalReview, renderDrawer, render, renderSlate, renderRail, setState: (value, stage = value.stages[0]?.name || null) => { state = normalize(value); selectedStage = stage; }, getState: () => state, getSelection: () => selectedStage };`, context, { filename: "board.js" });
   await flush();
   const api = context.__boardTest;
   current = {
@@ -508,6 +529,157 @@ async function boardHarness() {
   api.setState(otherPipeline);
   assert.match(api.renderApprovalReview(api.getState()).textContent, /pending approval/i, "non-Studio gated edit was hidden");
   assert.match(api.renderSlate(api.getState()).textContent, /awaiting you/i, "non-Studio gate lost its awaiting status");
+
+  const summary = "Research confirms that one inch of rain over one acre is 27,154 gallons, and shows how runoff moves through a residential street.";
+  const researchOnly = {
+    project_id: "one-storm-one-street", title: "One Storm, One Street",
+    pipeline: { pipeline_type: "openmontage-studio", stages: [] },
+    stages: [
+      { name: "research", status: "completed", gated: false, produces: ["research_brief"], review: { decision: "PASS", critical: 0, suggestions: 0, nitpicks: 0 }, partial_progress: { step: "research reviewed and complete; proposal not started pending explicit render-runtime choice" } },
+      { name: "proposal", status: "pending", gated: true, produces: ["proposal_packet"] },
+      { name: "script", status: "pending", gated: true, produces: ["script"] },
+    ],
+    artifacts: { research_brief: {
+      topic: "How one storm moves across a residential street",
+      research_summary: summary,
+      data_points: [{ claim: "One acre-inch is 27,154 gallons." }, { claim: "Impervious cover speeds runoff." }],
+      sources: [{ title: "USGS", url: "https://example.test/usgs" }, { title: "EPA", url: "https://example.test/epa" }, { title: "FEMA", url: "https://example.test/fema" }],
+      angles_discovered: [
+        { name: "Follow One Inch Across One Acre", hook: "Make rainfall volume visible." },
+        { name: "The Street Is a Fast Lane", hook: "Follow runoff from roof to drain." },
+      ],
+    } },
+    media: { renders: [], snapshots: [], music: [] }, events: [], has_pipeline_state: true,
+  };
+  api.setState(researchOnly, null);
+  api.render();
+  assert.equal(api.getSelection(), null, "default Overview unexpectedly opened a stage drawer");
+  const landing = elements.app.querySelector(".research-landing");
+  assert(landing, "default post-research Overview has no research landing");
+  assert.match(landing.textContent, /Research complete/i);
+  assert(landing.textContent.includes(summary), "real research summary is missing");
+  assert.match(landing.textContent, /2data points/);
+  assert.match(landing.textContent, /3sources/);
+  assert.match(landing.textContent, /2story angles/);
+  assert.match(landing.textContent, /Follow One Inch Across One Acre/);
+  assert.match(landing.textContent, /Next: prepare the proposal/);
+  assert.match(landing.textContent, /paste it into Kilo chat/i);
+  assert.match(landing.textContent, /stop at Studio review/i);
+  const layoutChildren = landing.querySelector(".research-layout").childNodes;
+  assert.equal(layoutChildren[0].className, "research-next", "primary action is not first in mobile DOM order");
+  assert.equal(layoutChildren[1].className, "research-evidence", "research evidence should follow the action on mobile");
+  const actionChildren = landing.querySelector(".research-next").childNodes;
+  const copyIndex = actionChildren.findIndex((node) => node.textContent === "Copy proposal prompt");
+  const guidanceIndex = actionChildren.findIndex((node) => /paste it into Kilo chat/i.test(node.textContent));
+  assert(copyIndex >= 0 && guidanceIndex >= 0 && copyIndex < guidanceIndex, "copy action should precede longer guidance");
+  const nextText = landing.querySelector(".research-next").visibleTextContent;
+  assert(!nextText.includes("How one storm moves across a residential street"), "topic is duplicated in the action panel");
+  assert.doesNotMatch(nextText, /render runtime|Remotion|HyperFrames|recommend/i, "raw runtime guidance clutters the primary action");
+  assert.equal(landing.querySelector(".research-topic"), null, "research topic duplicates the project header");
+  assert.match(landing.querySelector(".research-evidence").textContent, /Remotion|story angles|data points/i, "research results are not discoverable");
+  const promptDisclosure = landing.querySelector(".research-prompt-disclosure");
+  assert(promptDisclosure, "long prompt is not collapsible");
+  assert.equal(promptDisclosure.open, false, "long prompt should start collapsed");
+  assert.equal(promptDisclosure.querySelector("summary").textContent, "Show prompt");
+  const prompt = landing.querySelector(".research-prompt");
+  assert(prompt, "selectable proposal prompt fallback is missing");
+  assert.match(prompt.textContent, /\/openmontage-video-setup/);
+  assert.match(prompt.textContent, /one-storm-one-street/);
+  assert.match(prompt.textContent, /proposal stage only/);
+  assert.match(prompt.textContent, /existing research brief and research/i);
+  assert.match(prompt.textContent, /Remotion and HyperFrames/);
+  assert.match(prompt.textContent, /recommendation/);
+  assert.match(prompt.textContent, /Do not run paid actions or approve any stage/);
+  const studioLink = landing.querySelectorAll("a").find((node) => node.getAttribute("href") === "/studio/one-storm-one-street");
+  assert(studioLink, "working Studio workflow link is missing");
+  assert.equal(studioLink.textContent, "Open Studio workflow");
+  const copyButton = landing.querySelectorAll("button").find((node) => node.textContent === "Copy proposal prompt");
+  assert(copyButton, "Copy proposal prompt action is missing");
+  const copied = [];
+  context.navigator.clipboard.writeText = async (text) => { copied.push(text); };
+  copyButton.dispatch("click");
+  await flush();
+  assert.deepEqual(copied, [prompt.textContent], "copy action did not copy the exact visible prompt");
+  assert.equal(copyButton.textContent, "Copied", "copy success was not visible");
+  assert.equal(promptDisclosure.open, false, "successful copy unexpectedly expanded the long prompt");
+  const copyStatus = landing.querySelector('[role="status"]');
+  assert(copyStatus && /copied/i.test(copyStatus.textContent), "copy success was not announced accessibly");
+  context.navigator.clipboard.writeText = async () => { throw new Error("denied"); };
+  copyButton.dispatch("click");
+  await flush();
+  assert.match(landing.textContent, /Copy failed. The prompt is open below. Select the text and copy it manually/i, "copy failure lacks a selectable-text recovery");
+  assert.equal(promptDisclosure.open, true, "clipboard failure did not auto-open the prompt");
+  assert.equal(prompt.selected, true, "clipboard failure did not select the prompt text");
+  assert.equal(prompt.getAttribute("readonly"), "", "prompt fallback is not selectable text");
+  assert.equal(document.activeElement, prompt, "clipboard failure did not focus the prompt");
+
+  api.setState(researchOnly, "research");
+  api.render();
+  assert(elements.app.querySelector(".drawer"), "selected research drawer regressed");
+  assert.equal(elements.app.querySelector(".research-landing"), null, "selected stage no longer shows the focused drawer");
+
+  for (const proposalStatus of ["in_progress", "failed", "awaiting_human", "completed"]) {
+    const later = structuredClone(researchOnly);
+    later.stages[1].status = proposalStatus;
+    if (proposalStatus === "awaiting_human" || proposalStatus === "completed") later.artifacts.proposal_packet = { production_plan: {} };
+    api.setState(later, null);
+    api.render();
+    assert.equal(elements.app.querySelector(".research-landing"), null, `stale research handoff leaked into ${proposalStatus} proposal`);
+    assert.doesNotMatch(elements.app.textContent, /Copy proposal prompt|\/openmontage-video-setup/, `stale proposal prompt leaked into ${proposalStatus} proposal`);
+    if (["in_progress", "failed"].includes(proposalStatus)) {
+      assert.match(elements.app.textContent, proposalStatus === "failed" ? /Proposal needs attention/i : /Proposal in progress/i, `${proposalStatus} proposal has no useful empty-state status`);
+    }
+    if (proposalStatus === "completed") {
+      assert.match(elements.app.textContent, /Proposal complete/);
+      assert.doesNotMatch(elements.app.querySelector(".proposal-state").textContent, /approved/i, "completed checkpoint without a receipt was presented as approved");
+    }
+  }
+
+  const activeScript = structuredClone(researchOnly);
+  activeScript.stages[1].status = "completed";
+  activeScript.stages[2].status = "in_progress";
+  api.setState(activeScript, null);
+  api.render();
+  assert.match(elements.app.textContent, /Script in progress/);
+  assert.doesNotMatch(elements.app.textContent, /Copy proposal prompt|\/openmontage-video-setup/, "active script retained the stale proposal handoff");
+
+  const readyScript = structuredClone(activeScript);
+  readyScript.stages[2].status = "awaiting_human";
+  api.setState(readyScript, null);
+  api.render();
+  assert.equal(elements.app.querySelector(".proposal-state"), null, "later review gate was duplicated by a status panel");
+  assert.match(elements.app.querySelector(".approval-review").textContent, /script is ready for your review/i);
+  assert.doesNotMatch(elements.app.textContent, /Copy proposal prompt|\/openmontage-video-setup/, "gated script retained the stale proposal handoff");
+
+  const completedScript = structuredClone(activeScript);
+  completedScript.stages[2].status = "completed";
+  completedScript.stages[2].human_approved = true;
+  api.setState(completedScript, null);
+  api.render();
+  assert.doesNotMatch(elements.app.textContent, /Proposal complete|Copy proposal prompt|\/openmontage-video-setup/, "advanced script retained an earlier proposal panel");
+
+  const receiptlessProposal = structuredClone(researchOnly);
+  receiptlessProposal.stages[1].status = "completed";
+  receiptlessProposal.stages[1].human_approved = true;
+  api.setState(receiptlessProposal, null);
+  api.render();
+  assert.match(elements.app.querySelector(".proposal-state").textContent, /Proposal complete/, "receiptless legacy approval was not described neutrally");
+  assert.doesNotMatch(elements.app.querySelector(".proposal-state").textContent, /approved/i, "receiptless legacy approval was presented as verified");
+
+  const statusOnlyProposal = structuredClone(receiptlessProposal);
+  statusOnlyProposal.stages[1].approval_status = "approved";
+  api.setState(statusOnlyProposal, null);
+  api.render();
+  assert.match(elements.app.querySelector(".proposal-state").textContent, /Proposal complete/, "approval status without a receipt was treated as verified");
+  assert.doesNotMatch(elements.app.querySelector(".proposal-state").textContent, /approved/i, "approval status without a receipt produced approval copy");
+
+  const verifiedProposal = structuredClone(receiptlessProposal);
+  verifiedProposal.stages[1].approved = true;
+  verifiedProposal.stages[1].approval_status = "approved";
+  verifiedProposal.stages[1].approval_receipt = { receipt_id: "receipt-1", action: "approve" };
+  api.setState(verifiedProposal, null);
+  api.render();
+  assert.match(elements.app.querySelector(".proposal-state").textContent, /Proposal approved/, "verified Studio receipt was not acknowledged");
   return { ok: true };
 }
 
