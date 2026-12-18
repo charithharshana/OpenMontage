@@ -37,6 +37,9 @@ let docSaving = false;
 let docPreviewTimer = null;
 let docPreviewSequence = 0;
 let docActionError = "";
+let scriptTranslation = null;
+let scriptTranslationError = "";
+let scriptTranslationBusy = false;
 let channelDraft = null;
 let channelDirty = false;
 let narration = null;
@@ -115,7 +118,7 @@ const TABS = [
   ["documents", "Documents", "Versioned project documents"],
   ["channel", "Channel", "Channel profile and reusable library"],
   ["competitors", "Competitors", "Competitor profiles and snapshots"],
-  ["narration", "Narration", "Per-line translations and local takes"],
+  ["narration", "Narration", "Optional production narration and local takes"],
 ];
 
 function tabFromHash() {
@@ -276,6 +279,14 @@ function showActivityNotice() {
 }
 
 function applyAggregate(fresh) {
+  if (scriptTranslation && activeDoc && activeDocId === "script") {
+    const currentScript = (fresh.stages || []).find((stage) => stage.name === "script");
+    const currentArtifact = (currentScript && currentScript.artifacts || []).find((artifact) => artifact.name === "script");
+    if (currentArtifact && currentArtifact.sha256 && currentArtifact.sha256 !== scriptTranslation.digest) {
+      scriptTranslation = null;
+      scriptTranslationError = "Source Script changed; the ephemeral reading preview was cleared. Reload the Script before requesting another.";
+    }
+  }
   if (!narrationDirty) {
     snapshot = fresh;
     narration = fresh.narration;
@@ -397,6 +408,8 @@ async function loadDoc(docId, version) {
   docDraft = activeDoc.source;
   docDirty = false;
   docActionError = "";
+  scriptTranslation = null;
+  scriptTranslationError = "";
 }
 
 async function loadLibrary(kind) {
@@ -520,7 +533,7 @@ const WORKSPACE_STAGES = [
   { key: "research", label: "Research", empty: "Research has not produced a readable brief yet." },
   { key: "proposal", label: "Proposal", empty: "No Proposal projection yet. The agent prepares concepts from the approved brief and research; chat cannot approve them." },
   { key: "script", label: "Script", empty: "No agent-authored source Script yet. Studio does not expose source-script AI generation." },
-  { key: "narration_lines", label: "Narration / Translation", optional: true, empty: "Optional branch not selected. English-only films can continue without narration; translation previews remain unsaved until explicit review and save." },
+  { key: "narration_lines", label: "Narration (optional)", optional: true, empty: "Optional production branch not selected. Source-only films continue without narration. Script reading translation is a separate ephemeral UI aid in the Script editor." },
   { key: "scene_plan", label: "Scene Plan", empty: "Blocked until Script and, when selected, Narration are approved. Scenes will reference stable narration line IDs." },
   { key: "assets", label: "Assets", empty: "Blocked until Scene Plan approval and an explicit validated narration handoff, when narration is used." },
   { key: "edit", label: "Edit", empty: "No edit decisions yet. Approved scene and asset work is required first." },
@@ -1232,6 +1245,79 @@ function scheduleDocumentPreview(preview, source) {
   }, 180);
 }
 
+function renderScriptTranslationPanel() {
+  if (activeDocId !== "script" || activeDoc.kind !== "script") return null;
+  const canonical = activeDoc.canonical_artifact || null;
+  const targetInput = el("input", {
+    class: "studio-input st-language-input",
+    "aria-label": "Reading preview language",
+    placeholder: "Language tag or name, e.g. si or Sinhala",
+    disabled: scriptTranslationBusy ? "disabled" : null,
+  });
+  targetInput.value = scriptTranslation ? scriptTranslation.targetLanguage : "";
+  const children = [
+    el("summary", {}, "Optional reading translation · ephemeral UI only"),
+    el("p", { class: "studio-muted" },
+      "Explicitly translate the canonical source Script for personal comprehension. This is not a workflow branch, narration selection, source revision, production artifact, checkpoint, approval, or handoff input. The result stays in this open page/session only and is never saved. A separately requested narrated-audio language is chosen only in the optional Narration workbench."),
+    el("div", { class: "studio-row" },
+      el("label", { class: "studio-field st-language-field" }, el("span", {}, "Read source Script in"), targetInput),
+      el("button", {
+        type: "button", class: "studio-btn primary",
+        disabled: scriptTranslationBusy || !canonical ? "disabled" : null,
+        onclick: () => translateSourceScript(targetInput.value),
+      }, scriptTranslationBusy ? "Requesting A6 preview…" : "Preview source Script translation")),
+    !canonical ? el("p", { class: "studio-muted" }, "A canonical source Script is required before an explicit reading preview can run.") : null,
+    scriptTranslationError ? el("p", { class: "studio-error", role: "alert" }, scriptTranslationError) : null,
+  ];
+  if (scriptTranslation) {
+    const result = el("div", { class: "studio-stack", "data-script-translation": "1" },
+      el("p", { class: "studio-inline-status", role: "status" },
+        `Ephemeral ${scriptTranslation.targetLanguage} reading preview · ${scriptTranslation.model || "A6"} · source digest ${String(scriptTranslation.digest).slice(0, 12)}… · not saved`));
+    for (const section of activeDoc.canonical_artifact.artifact.sections || []) {
+      result.append(el("section", { class: "studio-card" },
+        el("h4", {}, section.label || section.id),
+        el("p", {}, section.text || ""),
+        el("p", { class: "studio-muted" }, scriptTranslation.texts[section.id] || "No translation returned for this section.")));
+    }
+    children.push(result);
+    children.push(el("button", {
+      type: "button", class: "studio-btn", onclick: () => { scriptTranslation = null; scriptTranslationError = ""; render(); },
+    }, "Clear reading preview"));
+  }
+  return el("details", { class: "studio-card script-reading-preview", open: scriptTranslation ? "open" : null }, ...children);
+}
+
+async function translateSourceScript(selectedTarget) {
+  if (!activeDoc || activeDocId !== "script" || scriptTranslationBusy) return;
+  const targetLanguage = String(selectedTarget || "").trim();
+  if (!targetLanguage) { scriptTranslationError = "Enter a language only for this explicit reading preview."; render(); return; }
+  const canonical = activeDoc.canonical_artifact || null;
+  if (!canonical) { scriptTranslationError = "A canonical source Script is required."; render(); return; }
+  if (!window.confirm(`Send the canonical source Script to A6API for an ephemeral ${targetLanguage} reading preview? Pricing is not quoted here. Nothing will be saved or added to production; this does not select narration or another audio language.`)) return;
+  scriptTranslationBusy = true;
+  scriptTranslationError = "";
+  try {
+    const result = await sendJSON(`/api/studio/${pid}/documents/script/translate`, "POST", {
+      expected_artifact_digest: canonical.sha256,
+      target_language: targetLanguage,
+    });
+    const texts = {};
+    for (const section of result.sections || []) texts[section.section_id] = section.translated_text;
+    scriptTranslation = {
+      digest: result.expected_artifact_digest,
+      targetLanguage: result.target_language,
+      model: result.model,
+      texts,
+    };
+    flash("Ephemeral reading preview ready · not saved · workflow unchanged", "ok");
+  } catch (err) {
+    scriptTranslationError = String(err.message || err);
+  } finally {
+    scriptTranslationBusy = false;
+    render();
+  }
+}
+
 async function applyActiveDocumentArtifact(status) {
   if (!activeDoc || docSaving || !activeDoc.canonical_stage) return;
   // Finding 13: warn and preserve a dirty Markdown draft before apply
@@ -1370,6 +1456,7 @@ function renderDocumentEditor() {
         },
       }, docSaving ? "Saving…" : "Save projection")),
     actionStatus,
+    renderScriptTranslationPanel(),
     el("div", { class: "studio-docpanes" },
       el("div", { class: "studio-pane" },
         el("div", { class: "studio-pane-head" }, "READABLE MARKDOWN PROJECTION"),
@@ -1666,7 +1753,7 @@ function renderCompetitors() {
 }
 
 // ---------------------------------------------------------------------------
-// Narration: bilingual line table + AI33 clone-voice takes
+// Narration: independently selected production lines + AI33 clone-voice takes
 // ---------------------------------------------------------------------------
 
 function takeMediaPath(lineId, take) {
@@ -1678,8 +1765,9 @@ let playerAudio = null;
 let playerURL = null;
 let activeNarrationLine = null;
 let narrationStudioOpen = false;
-let translationBusy = false;
+let voiceBatchBusy = false;
 let voiceBatchSelection = null;
+let narrationAudioLanguage = "source";
 let narrationVoices = null;
 let selectedNarrationVoiceId = "";
 let narrationTrackLineIds = [];
@@ -1762,13 +1850,13 @@ function takeChips(line) {
   return wrap;
 }
 
-function narrationTargetCell(line) {
-  const editable = narration && narration.editable === true;
+function narrationTargetCell(line, allowEdit = false) {
+  const editable = allowEdit && narrationStudioOpen && narration && narration.editable === true;
   const input = el("textarea", {
     class: "studio-input st-target-input",
     rows: "2",
-    "aria-label": `Translated text for line ${line.line_id}`,
-    placeholder: editable ? "Add the translation" : "Translation editing unavailable",
+    "aria-label": `${allowEdit ? "Production narration translation" : "Read-only saved translation"} for line ${line.line_id}`,
+    placeholder: editable ? "Add production narration translation" : "Open the production workbench to edit narration translations",
     readonly: editable ? null : "readonly",
     oninput: (e) => {
       if (!narrationDraft) return;
@@ -1808,7 +1896,7 @@ function narrationChanges() {
 }
 
 async function saveNarration() {
-  if (!narrationDraft || narrationSaving) return;
+  if (!narrationStudioOpen || !narrationDraft || narrationSaving) return;
   const changes = narrationChanges();
   const targetLanguage = narrationDraft.targetLanguage.trim();
   const languageChanged = targetLanguage !== narrationDraft.baseTargetLanguage;
@@ -1866,74 +1954,44 @@ function renderNarration() {
     const stages = (boardState && boardState.stages) || [];
     const scriptStage = stages.find((stage) => stage.name === "script");
     return el("div", { class: "studio-empty" },
-      el("p", {}, "No narration_lines artifact yet."),
+      el("p", {}, "No production narration_lines artifact yet."),
       el("p", { class: "studio-muted" },
-        "Backlot reads projects/<id>/artifacts/narration_lines.json (or the narration_lines checkpoint artifact) when the pipeline produces it. " +
-        "AI33 generated takes are stored beside each stable line id after the approved script is prepared."),
+        "Backlot reads projects/<id>/artifacts/narration_lines.json (or the narration_lines checkpoint artifact) only after production narration is explicitly prepared. " +
+        "AI33 generated takes are stored beside each stable line id after the approved script is prepared. No translation question is part of source-only setup."),
       scriptStage && scriptStage.status === "completed"
         ? el("div", { class: "studio-row" },
-          el("button", { type: "button", class: "studio-btn primary", onclick: prepareNarration }, "Select narration · prepare lines from approved Script"),
-          el("button", { type: "button", class: "studio-btn", onclick: selectSourceOnlyBranch }, "Continue source-only · no narration"))
-        : el("p", { class: "studio-muted" }, "Approve the Script with a current Studio receipt before selecting narration or continuing source-only."));
+          el("button", { type: "button", class: "studio-btn primary", onclick: prepareNarration }, "Select production narration · prepare lines from approved Script"),
+          el("button", { type: "button", class: "studio-btn", onclick: selectSourceOnlyBranch }, "Continue source-only · no production narration"))
+        : el("p", { class: "studio-muted" }, "Approve the Script with a current Studio receipt before selecting production narration or continuing source-only."));
   }
   if (!narrationDraft) resetNarrationDraft();
-  const editable = narration.editable === true;
-  const languageInput = el("input", {
-    class: "studio-input st-language-input",
-    "aria-label": "Target language for this narration artifact",
-    placeholder: "e.g. es-MX",
-    readonly: editable ? null : "readonly",
-    oninput: (e) => {
-      narrationDraft.targetLanguage = e.target.value;
-      if (e.target.value.trim() !== narrationDraft.baseTargetLanguage) markNarrationDirty();
-    },
-  });
-  languageInput.value = narrationDraft.targetLanguage;
   const header = el("tr", {},
-    el("th", {}, "Line"), el("th", {}, "English"), el("th", {}, "Sinhala translation"),
+    el("th", {}, "Line"), el("th", {}, narration.source_language || "Source"), el("th", {}, "Saved translation · read-only here"),
     el("th", {}, "Direction"), el("th", {}, "AI33 takes"));
   const rows = (narration.lines || []).map(narrationRow);
   return el("div", { class: "studio-stack" },
     el("div", { class: "studio-row" },
-      el("h3", {}, narration.title || "Narration lines"),
+      el("h3", {}, narration.title || "Production narration lines"),
       el("span", { class: "chip" }, `${narration.line_count} lines`),
       narration.source_language ? el("span", { class: "chip" }, narration.source_language) : null,
-      el("label", { class: "studio-field st-language-field" }, el("span", {}, "Target language"), languageInput),
       el("div", { style: "flex:1" })),
     el("div", { class: "studio-row narration-launch-row" },
-      el("button", { type: "button", class: "studio-btn primary", onclick: openNarrationStudio }, "Open full-screen narration studio"),
-      el("span", { class: "studio-muted" }, "Translate · AI33 voice ID · generate · transcribe · follow along")),
-    editable ? null : el("p", { class: "studio-muted" },
-      `Translation editing is unavailable: ${narration.edit_blocked_reason || "the canonical narration_lines artifact is not editable"}.`),
-    narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null,
-    el("div", { class: "studio-row" },
-      el("button", {
-        type: "button",
-        class: "studio-btn primary",
-        disabled: !editable || narrationSaving ? "disabled" : null,
-        onclick: saveNarration,
-      }, narrationSaving ? "Saving…" : "Save translations"),
-      el("button", {
-        type: "button",
-        class: "studio-btn",
-        disabled: narrationSaving ? "disabled" : null,
-        onclick: reloadNarration,
-      }, "Reload from disk"),
-      narrationDirty ? el("span", { class: "studio-inline-status" }, "Unsaved translation edits") : null),
+      el("button", { type: "button", class: "studio-btn primary", onclick: openNarrationStudio }, "Open production narration workbench"),
+      el("span", { class: "studio-muted" }, "Optional production branch · choose audio language here · generate · transcribe · follow along")),
     el("p", { class: "studio-muted" },
-      "Translations save to projects/<id>/artifacts/narration_lines.json (the artifact's single target language), bound to the revision shown here. " +
-      "AI33 clone voice generation is the narration path. Each line take is saved under its stable line ID and transcribed locally after generation."),
+      "This tab does not create or select narration by opening it. Preparation is an explicit action below. Reading translation belongs only in the Script editor and never reaches this production state. Canonical translation edits and audio-language selection are available only inside the explicitly opened production workbench."),
+    narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null,
     el("div", { class: "studio-tablewrap" },
       el("table", { class: "studio-table" }, el("thead", {}, header), el("tbody", {}, rows))),
   );
 }
 
 async function selectSourceOnlyBranch() {
-  if (!window.confirm("Continue as a source-only film? Narration, translation, AI33 generation, and ASR will be explicitly not selected. This does not approve the Script or later stages.")) return;
+  if (!window.confirm("Continue as a source-only film? Production narration, AI33 generation, and ASR will be explicitly not selected. Script reading translation is unrelated and remains an ephemeral UI aid. This does not approve the Script or later stages.")) return;
   try {
     await sendJSON(`/api/studio/${pid}/narration/branch`, "POST", { branch: "not_selected", actor: "Studio reviewer" });
     await loadStudio();
-    flash("Source-only branch selected · no narration generated", "ok");
+    flash("Source-only production branch selected · no narration generated", "ok");
   } catch (err) { narrationError = String(err.message || err); flash(narrationError, "err"); }
   render();
 }
@@ -1993,6 +2051,10 @@ async function loadNarrationVoices() {
   narrationVoices = result.voices || [];
   if (!selectedNarrationVoiceId) selectedNarrationVoiceId = result.default_voice_id || "";
   return narrationVoices;
+}
+
+function selectedVoice() {
+  return (narrationVoices || []).find((voice) => voice.id === selectedNarrationVoiceId) || null;
 }
 
 function buildNarrationTrack() {
@@ -2067,25 +2129,33 @@ async function openNarrationStudio() {
   narrationStudioOpen = true;
   const close = el("button", { type: "button", class: "studio-btn", onclick: closeNarrationStudio, "aria-label": "Close narration studio" }, "Close ×");
   const target = el("input", {
-    class: "studio-input st-language-input", "aria-label": "Translation target language",
+    class: "studio-input st-language-input", "aria-label": "Production narration language",
     placeholder: "Language tag or name, e.g. si or Sinhala",
+    disabled: narrationAudioLanguage === "source" || !narration.editable ? "disabled" : null,
     oninput: (event) => {
       narrationDraft.targetLanguage = event.target.value;
       if (event.target.value.trim() !== narrationDraft.baseTargetLanguage) markNarrationDirty();
     },
   });
-  target.value = narrationDraft.targetLanguage || "Sinhala (si)";
+  target.value = narrationDraft.targetLanguage;
+  const audioLanguage = el("select", {
+    class: "studio-input", "aria-label": "Production narration audio language",
+    onchange: (event) => { narrationAudioLanguage = event.target.value; openNarrationStudio(); },
+  },
+    el("option", { value: "source" }, `Source audio · ${narration.source_language || "source language"}`),
+    el("option", { value: "translation" }, "Translated audio · separately selected production requirement"));
+  audioLanguage.value = narrationAudioLanguage;
   const voicePicker = el("select", { class: "studio-input narration-voice-select", "aria-label": "AI33 clone voice ID", onchange: (event) => { selectedNarrationVoiceId = event.target.value; } });
   voicePicker.append(el("option", { value: "" }, narrationVoices && narrationVoices.length ? "Choose AI33 clone voice" : "AI33 catalog unavailable"));
   for (const voice of narrationVoices || []) voicePicker.append(el("option", { value: voice.id }, `${voice.name} (${voice.id})`));
   if (selectedNarrationVoiceId) voicePicker.value = selectedNarrationVoiceId;
   const totalDuration = buildNarrationTrack();
   const toolbar = el("div", { class: "studio-row narration-modal-toolbar" },
-    el("label", { class: "studio-field st-language-field" }, el("span", {}, "Translate into"), target),
-    el("button", { type: "button", class: "studio-btn primary", disabled: translationBusy || !narration.editable ? "disabled" : null, onclick: () => translateNarration() }, translationBusy ? "Requesting A6 preview…" : "Preview translation (unsaved)"),
+    el("label", { class: "studio-field" }, el("span", {}, "Audio language"), audioLanguage),
+    el("label", { class: "studio-field st-language-field" }, el("span", {}, "Production translation language"), target),
     el("label", { class: "studio-field narration-voice-field" }, el("span", {}, "AI33 voice ID"), voicePicker),
-    el("button", { type: "button", class: "studio-btn", disabled: translationBusy || !narration.editable ? "disabled" : null, onclick: generateVoiceBatch }, "Generate AI33 selected lines…"),
-    el("button", { type: "button", class: "studio-btn", disabled: narrationSaving ? "disabled" : null, onclick: saveNarration }, "Save reviewed translation separately"),
+    el("button", { type: "button", class: "studio-btn", disabled: voiceBatchBusy || !narration.editable ? "disabled" : null, onclick: generateVoiceBatch }, "Generate AI33 selected lines…"),
+    narrationAudioLanguage === "translation" ? el("button", { type: "button", class: "studio-btn", disabled: narrationSaving || !narration.editable ? "disabled" : null, onclick: saveNarration }, narrationSaving ? "Saving…" : "Save production narration translation") : null,
     el("button", { type: "button", class: "studio-btn", onclick: () => {
       const line = (narration.lines || []).find((item) => item.selected_take_id && (item.takes || []).some((take) => take.take_id === item.selected_take_id));
       if (line) playTake(line.line_id, line.takes.find((take) => take.take_id === line.selected_take_id));
@@ -2109,7 +2179,7 @@ async function openNarrationStudio() {
     const transcript = line.followTranscript || (selected && selected.transcript);
     const sourceText = el("textarea", { class: "studio-input narration-source-input", rows: "2", readonly: "readonly", "aria-label": `Read-only source narration for ${line.line_id}` });
     sourceText.value = narrationDraft.sources[line.line_id] || line.source_text || "";
-    const translated = narrationTargetCell(line);
+    const translated = narrationTargetCell(line, narrationAudioLanguage === "translation");
     const actions = el("div", { class: "studio-row narration-line-actions" }, takeChips(line));
     const follow = el("div", { class: "narration-follow" });
     if (transcript && transcript.segments && transcript.segments.length) transcript.segments.forEach((segment, segmentIndex) => {
@@ -2139,7 +2209,7 @@ async function openNarrationStudio() {
       el("div", { class: "narration-columns" },
          el("label", {}, el("span", { class: "studio-subtitle" }, `Source · read-only · ${line.source_language || narration.source_language || "en"}`), sourceText,
            el("p", { class: "narration-follow-text", "data-narration-display": "source" }, narrationWordNodes(narrationDraft.sources[line.line_id] || line.source_text || "", "source"))),
-         el("label", {}, el("span", { class: "studio-subtitle" }, `Translation · ${line.target_language || narrationDraft.targetLanguage || "si"}`), translated,
+         el("label", {}, el("span", { class: "studio-subtitle" }, `Production translation · ${line.target_language || narrationDraft.targetLanguage || "not set"}`), translated,
            el("p", { class: "narration-follow-text", "data-narration-display": "target" }, narrationWordNodes(narrationDraft.texts[line.line_id] || line.translated_text || "", "target")))),
       actions,
     el("div", { class: "narration-transcript" }, el("span", { class: "studio-subtitle" }, "AI33 speech · local ASR word follow-along"), follow,
@@ -2147,10 +2217,10 @@ async function openNarrationStudio() {
   }
   const panel = el("section", { class: "modal-page narration-studio-dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "narrationStudioTitle" },
     el("div", { class: "narration-studio-heading" },
-     el("div", {}, el("span", { class: "studio-eyebrow" }, "BACKLOT · AI33 NARRATION WORKBENCH"), el("h2", { id: "narrationStudioTitle" }, narration.title || "Narration studio"), el("p", { class: "studio-muted" }, `${narration.line_count} lines · translate, generate, preview, transcribe`)), close),
+     el("div", {}, el("span", { class: "studio-eyebrow" }, "BACKLOT · OPTIONAL PRODUCTION NARRATION"), el("h2", { id: "narrationStudioTitle" }, narration.title || "Production narration workbench"), el("p", { class: "studio-muted" }, `${narration.line_count} lines · independent audio-language choice · generate · preview · transcribe`)), close),
     narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null,
     toolbar, playback,
-     el("p", { class: "studio-muted" }, "Source text and stable line IDs are read-only. A6 translation is an unsaved preview until you explicitly save the reviewed translation; it never alters the source Script. AI33 generation is paid and requires exact per-batch consent. Local transcripts are review evidence, never replacement narration text."),
+     el("p", { class: "studio-muted" }, "Source text and stable line IDs are read-only. Source audio is the default. Translated audio is a separate production choice made here, never inferred from Script reading previews. Saving canonical production translations changes the narration revision and requires review; it is not narration approval. AI33 generation is paid and requires exact per-batch consent. Local transcripts are review evidence, never replacement narration text."),
     list);
   modalHost.replaceChildren(panel);
   modalHost.classList.add("open");
@@ -2254,27 +2324,6 @@ function narrationWordNodes(text, language) {
   return fragment;
 }
 
-async function translateNarration(selectedTarget = null) {
-  if (!narration || translationBusy || !narrationDraft) return;
-  const targetLanguage = String(selectedTarget ?? narrationDraft.targetLanguage).trim();
-  if (!targetLanguage) { flash("Choose a target language first", "warn"); return; }
-  if (!narration.editable) { flash("Reload the canonical narration artifact before translating", "warn"); return; }
-  if (!window.confirm(`Send ${narration.lines.length} narration lines to A6API for ${targetLanguage} translation? Account/model pricing is not quoted here. The result is only a preview; it will not alter the approved text until you review and save it.`)) return;
-  narrationDraft.targetLanguage = targetLanguage;
-  translationBusy = true;
-  try {
-    const result = await sendJSON(`/api/studio/${pid}/narration/translate`, "POST", {
-      expected_digest: narrationDraft.digest, target_language: targetLanguage,
-    });
-    result.lines.forEach((line) => { narrationDraft.texts[line.line_id] = line.translated_text; });
-    markNarrationDirty();
-    flash(`A6 ${result.model || "translation"} preview ready · review before saving`, "ok");
-  } catch (err) { narrationError = String(err.message || err); }
-  translationBusy = false;
-  if (narrationStudioOpen) openNarrationStudio();
-  else render();
-}
-
 async function transcribeTake(line, take) {
   if (!window.confirm(`Transcribe take ${take.take_id} locally with faster-whisper? Audio stays on this machine. The transcript is review evidence and will not replace the script.`)) return;
   try {
@@ -2304,9 +2353,10 @@ async function transcribeTake(line, take) {
 }
 
 async function generateVoiceBatch() {
-  if (!narration || !narrationDraft || narrationSaving || translationBusy) return;
-  const generationLanguage = (narrationDraft.targetLanguage.trim() || narration.target_language) ? "translation" : "source";
-  if (narrationDirty && generationLanguage === "translation") { flash("Save the reviewed translation before generating paid audio", "warn"); return; }
+  if (!narrationStudioOpen || !narration || !narrationDraft || narrationSaving || voiceBatchBusy) return;
+  const generationLanguage = narrationAudioLanguage;
+  if (generationLanguage === "translation" && !narrationDraft.targetLanguage.trim()) { flash("Choose the production narration language for translated audio", "warn"); return; }
+  if (narrationDirty && generationLanguage === "translation") { flash("Save the production translation before generating paid audio", "warn"); return; }
   const settings = { speed: 1.0 };
   const outputLocations = { takes_root: "narration_takes", format: "mp3" };
   const voice = selectedVoice();
@@ -2328,7 +2378,7 @@ async function generateVoiceBatch() {
     `Paid AI33 voice generation approval\n\nProvider: AI33 via OpenMontage tts_selector\nVoice: ${voice.name} (${voice.id})\nNarration revision: ${narrationDraft.digest}\nLanguage: ${generationLanguage}\nSettings: ${JSON.stringify(settings)}\nOutput: ${JSON.stringify(outputLocations)}\n${sampleReviewed ? "Batch line IDs" : "Performance sample line ID"} (${lineIds.length} requests): ${lineIds.join(", ")}\nSpend: unquoted by provider; account pricing applies.\n\n${sampleReviewed ? `Approved sample: ${narrationVoiceSample.takeId} (${narrationVoiceSample.sha256}). Generate these remaining lines?` : "Generate this one sample first. Review its audio before authorizing the remaining lines."} Each completed take will be transcribed locally. Failure or timeout stops the batch; no automatic retry.`
   );
   if (!approved) return;
-  translationBusy = true;
+  voiceBatchBusy = true;
   openNarrationStudio();
   try {
     const result = await sendJSON(`/api/studio/${pid}/narration/voice-batch`, "POST", {
@@ -2356,7 +2406,7 @@ async function generateVoiceBatch() {
     const asrFailures = (result.generated || []).filter((item) => item.take && item.take.transcript_error).length;
     flash(`Generated ${result.generated.length} AI33 line${result.generated.length === 1 ? "" : "s"}${asrFailures ? ` · ${asrFailures} transcription failure(s)` : ""}${result.failure ? ` · stopped at ${result.failure.line_id}` : ""}`, result.failure || asrFailures ? "warn" : "ok");
   } catch (err) { narrationError = String(err.message || err); }
-  translationBusy = false;
+  voiceBatchBusy = false;
   openNarrationStudio();
 }
 

@@ -4,8 +4,10 @@ description: >
   OpenMontage Studio film pipeline. Plans one film from a channel profile and
   competitor research, gates the proposal, script, scene plan, narration lines
   when selected, and assets, then edits, composes, and exports locally. The
-  agent authors the source script without a text provider. Translation and AI33
-  narration are optional branches with stable source-line identities.
+  agent authors the source script without a text provider. Production AI33 narration
+  is an independent optional branch with stable source-line identities. Script reading
+  translation is explicit, ephemeral UI only: setup asks source language only and reading
+  previews never affect narration, artifacts, checkpoints, gates, or handoff.
 category: custom
 stability: beta
 
@@ -124,7 +126,7 @@ stages:
       - Narrative arc holds from hook to landing
       - Speaker directions and delivery cues are present for voicing
       - Every factual claim carries a source_ref
-      - Script stays monolingual; translations belong to narration_lines
+      - Script stays monolingual; independently selected production translations belong to narration_lines, while reading previews remain ephemeral UI only
     success_criteria:
       - Schema-valid script with enhancement_cues per section
       - Total duration matches the selected concept target within 10%
@@ -142,22 +144,22 @@ stages:
     produces:
       - narration_lines
     tools_available:
-      - llm_selector
       - tts_selector
       - transcriber
     checkpoint_required: true
     human_approval_default: true
     review_focus:
-      - One stable source-line ID is shared by source text, optional translations, takes, scenes, and exports
+      - One stable source-line ID is shared by source text, optional production translations, takes, scenes, and exports
       - Source text matches the approved script revision
-      - Reviewed translations are saved separately and never alter source text
+      - Source audio is the default; translated audio and production language are independently and explicitly selected
+      - Reviewed production translations are saved separately and never alter source text or originate from reading previews
       - Every selected narrated line has a selected AI33 clone-voice take
       - AI33 voice IDs resolve from the live clone catalog
       - Every selected take has local word-timed transcription evidence
-      - Backlot full-track playback highlights the spoken words and optional translation
+      - Backlot full-track playback highlights the spoken words and optional independently selected production translation
       - Paid voice batches have exact revision, voice ID, line IDs, sample, settings, outputs, and consent
     success_criteria:
-      - Schema-valid narration_lines artifact with source_language and optional target_language
+      - Schema-valid narration_lines artifact with source_language and optional independently selected production target_language
       - No duplicate stable line_id
       - Every selected narrated line has a selected AI33 take and timed transcript
       - Narration lines document is versioned in Backlot when the branch is selected

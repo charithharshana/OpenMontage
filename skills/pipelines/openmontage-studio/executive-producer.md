@@ -56,12 +56,16 @@ drift; do not silently generate mandatory narration or accept chat approval.
 - Canonical JSON is the production source of truth. Document projections are for
   reading and editing; an explicit canonical apply validates and re-derives JSON.
   Projection edits never synchronize silently.
-- Backlot's Narration Studio is the intended compose-style voice workbench for the
-  optional narration branch: editable translation, per-line AI33 clone-voice
-  generation, automatic local ASR word timings, and full-track playback with line
-  controls, seek, auto-advance, and synchronized source and target text highlight.
-  A source-only film skips translation, narration generation, ASR, and narration
-  approval.
+- Backlot's production narration workbench serves the independently selected optional
+  narration branch: source audio by default, separately chosen production translation
+  only for translated audio, per-line AI33 clone-voice generation, automatic local ASR
+  word timings, and full-track playback with line controls, seek, auto-advance, and
+  synchronized source and optional production-target text highlight. A source-only film
+  skips production translation, narration generation, ASR, and narration approval.
+- Backlot's Script editor may separately provide an explicit A6 reading translation for
+  personal comprehension. It is read-only and page/session-local by default, never saves
+  to canonical artifacts, and never creates/selects narration, changes stages/checkpoints/
+  gates/approvals, or enters handoff. Setup asks source language only, never target language.
 
 ## Orchestration Rules
 
@@ -71,7 +75,8 @@ drift; do not silently generate mandatory narration or accept chat approval.
 3. Present both composition runtimes before `render_runtime` is locked.
 4. Author the source script directly from the approved brief, research, and
    proposal. Do not call `llm_selector` or `a6_llm` for Studio source-script
-   authorship; A6 is an optional translation-preview route only.
+   authorship. A6 reading preview is initiated only by an explicit Script-editor UI
+   action, outside production orchestration; setup never asks for a target language.
 5. Checkpoint `in_progress` on entering a stage; refresh
    `metadata.partial_progress` during `assets` and `compose`.
 6. Maintain each canonical artifact and its readable, editable, versioned Studio
@@ -99,17 +104,19 @@ drift; do not silently generate mandatory narration or accept chat approval.
 - **No silent substitutions.** A provider, model, runtime, or voice change is a
   logged decision and, when material, a new Studio gate.
 - **The agent authors the source script.** It stays monolingual and uses no external
-  text-generation provider. Optional translation and per-line performance direction
-  live in `narration_lines`; A6 produces only an unsaved translation preview.
-- **Translation and narration are optional branches.** A source-only film proceeds
-  without a target language, AI33 take, ASR evidence, or narration approval. When
-  narration is selected, `narration_lines` follows `script` and receives Studio
-  approval before `scene_plan`, using exact AI33 clone voice IDs, per-line
-  generation, local ASR word timings, and reviewed full-track playback.
+  text-generation provider. Optional production translation and per-line performance
+  direction live in independently selected `narration_lines`; A6 Script reading previews
+  are ephemeral UI only and never become production content through that preview.
+- **Production narration is an independent optional branch.** A source-only film proceeds
+  without a target-language question, production translation, AI33 take, ASR evidence, or
+  narration approval. When narration is selected, `narration_lines` follows `script` and
+  receives Studio approval before `scene_plan`, using exact AI33 clone voice IDs, source
+  audio by default, per-line generation, local ASR word timings, and reviewed full-track
+  playback. Translated audio requires its own explicit production-language choice.
 - **Stable line identity crosses every stage.** One source-line ID joins source
-  revisions, optional translations, takes, ASR evidence, scenes, assets, and exports.
-  Source-text changes create a new narration revision and invalidate dependent
-  takes without renumbering the line.
+  revisions, optional production translations, takes, ASR evidence, scenes, assets, and
+  exports. Source-text changes create a new narration revision and invalidate dependent
+  takes without renumbering the line. Reading previews never attach to production lines.
 - **Narration owns speech; scenes own visuals.** Scene planning references approved
   line IDs and timings but does not rename lines or silently change spoken timing.
   Visual-only remapping invalidates scene plan and downstream work; narration content
@@ -133,8 +140,9 @@ drift; do not silently generate mandatory narration or accept chat approval.
 
 - Planning the scene plan before the applicable script gate and, when selected,
   the `narration_lines` Studio gate, so an upstream revision invalidates it.
-- Calling A6 to author the source script, or treating an A6 translation preview as
-  saved canonical content.
+- Calling A6 to author the source script, asking for a reading-preview language during
+  setup, or treating an ephemeral A6 reading preview as narration selection or saved
+  canonical content.
 - Generating paid narration from a draft that is not bound to the current
   `narration_lines` digest and exact Backlot Studio batch consent.
 - Treating a Backlot document version, checkpoint flag, or chat reply as the gate.
@@ -149,8 +157,9 @@ drift; do not silently generate mandatory narration or accept chat approval.
 Every applicable manifest stage has a checkpoint; every gated stage holds a current
 Backlot Studio approval receipt for its exact projection and canonical artifact;
 and changed upstream revisions have invalidated all affected downstream reviews.
-For a source-only film, no narration requirements apply. When narration is selected,
-every stable source line selected for narration has any required reviewed translation,
-selected AI33 take with local ASR word timings, and consented synthetic source
-materialized through the validated assets handoff. The export is the exact reviewed final picture in a verified local
-package and is approved and reported in Studio.
+For a source-only film, no production narration or target-language requirements apply;
+reading translation is neither required nor reported. When narration is selected, every
+stable source line selected for narration has any independently required reviewed
+production translation, selected AI33 take with local ASR word timings, and consented
+synthetic source materialized through the validated assets handoff. The export is the
+exact reviewed final picture in a verified local package and is approved and reported in Studio.

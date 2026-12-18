@@ -2,17 +2,23 @@
 
 ## When to Use
 
-Use this director only when the user explicitly selects optional translation
-and/or AI33 narration for an `openmontage-studio` film. You have a
+Use this director only when the user independently selects optional production
+AI33 narration for an `openmontage-studio` film. You have a
 Backlot-Studio-approved source `script`; scene planning follows the applicable
-setup gates. A source-only film skips this stage's translation, paid generation,
-ASR, and narration approval requirements.
+setup gates. A source-only film skips this stage's production translation, paid
+generation, ASR, and narration approval requirements and is never asked for a
+target language during setup.
+
+Script reading translation is not a reason to use this director. It is an explicit,
+read-only, page/session-local Script-editor aid that never creates/selects narration,
+changes canonical artifacts or gates, or enters handoff.
 
 Your job is to produce or validate the canonical `narration_lines` artifact and
 its readable, editable, versioned Studio projection: stable source-line identity,
-optional reviewed translation, optional per-line AI33 clone-voice audio, automatic
-local ASR word timings, and reviewed full-track playback. Backlot Studio is the
-approval authority; chat prepares candidates and never approves this gate.
+source audio by default, optional independently selected production translation and
+per-line AI33 clone-voice audio, automatic local ASR word timings, and reviewed
+full-track playback. Backlot Studio is the approval authority; chat prepares
+candidates and never approves this gate.
 
 This is a human gate when narration is selected. Revisions after this gate touch
 the smallest affected lines and invalidate every dependent downstream review.
@@ -24,20 +30,23 @@ the smallest affected lines and invalidate every dependent downstream review.
 | Schema | `schemas/artifacts/narration_lines.schema.json` | Artifact validation; report drift if it requires per-language identities |
 | Prior artifact | `script` | Agent-authored source-language text, sections, optional delivery cues |
 | Backlot | `GET /api/studio/<project-id>/narration` | Rendered line view |
-| Backlot | Narration Studio | Optional editable translation, per-line AI33 generation, full-track playback, word highlight, approvals and receipts |
-| Provider routes | `openmontage-provider-routes`, `ai33-tts` | Optional A6 translation previews, exact AI33 clone voice IDs, sample-first consent, failure handling |
+| Backlot | Production narration workbench | Source audio by default, independent production audio-language choice, optional canonical production translation, per-line AI33 generation, full-track playback, word highlight, approvals and receipts |
+| Provider routes | `openmontage-provider-routes`, `ai33-tts` | Exact AI33 clone voice IDs, sample-first consent, failure handling; Script reading previews are outside this production route |
 | Meta | `skills/meta/voice-performance-director.md` | Optional per-line delivery |
 | Meta | `skills/meta/reviewer.md` | Self-review before checkpoint |
 
 ## Process
 
-### Step 1: Confirm the optional branch
+### Step 1: Confirm the independent production branch
 
-Record whether the user selected translation, narration, both, or neither. For a
-source-only film, stop here and hand the approved source script to scene planning;
-do not require a target language, A6 call, AI33 take, ASR evidence, or narration
-receipt. If the current manifest or schema makes these mandatory, report the
-implementation drift rather than generating paid media to satisfy it.
+Record whether the user explicitly selected production narration. Source audio is the
+default. Only if the user separately asks to narrate in another language, record that
+production audio language and translated-audio requirement now; never infer either from
+a Script reading preview. For a source-only film, stop here and hand the approved source
+script to scene planning; do not require a target-language answer, A6 call, production
+translation, AI33 take, ASR evidence, or narration receipt. If the current manifest or
+schema makes these mandatory, report the implementation drift rather than generating
+paid media to satisfy it.
 
 ### Step 2: Reconcile early Backlot preparation
 
@@ -64,9 +73,9 @@ spans two script sections is split, not stretched.
 
 Assign one stable source-line ID per spoken line, using a deterministic scheme
 such as `s02-l003`, with lowercase letters, digits, and hyphens only and at most
-80 characters. Optional translations, takes, ASR evidence, scenes, assets, and
-exports attach to this same ID; do not create a separate identity merely because
-a language is added. Never reuse an ID for different text and never silently
+80 characters. Optional production translations, takes, ASR evidence, scenes, assets,
+and exports attach to this same ID; do not create a separate identity merely because
+a production language is added. Reading previews never attach to these IDs. Never reuse an ID for different text and never silently
 renumber: a source-text change creates a new narration revision under the same ID
 and invalidates dependent takes and downstream reviews. If the current schema
 requires language-suffixed rows or duplicate identities, report that contract
@@ -75,21 +84,22 @@ drift instead of silently following it.
 The take folder is derived from the ID with other characters collapsed to `-` and
 truncated at 80, so treat the charset and length as part of the contract.
 
-### Step 4: Optionally preview, review, and apply translation
+### Step 4: Keep reading previews outside production; prepare production translation only when selected
 
-Only after an explicit user action, produce optional target-language text from
-the approved source. A6 through `llm_selector` returns an unsaved translation
-preview; it never authors or edits the source script and never writes directly to
-canonical production JSON. The user reviews and edits every previewed line, saves
-the reviewed translation, then explicitly applies the canonical revision through
-validation and re-derivation.
+Do not initiate, request, or require A6 in this stage. A Script reading preview may
+exist only because the user independently pressed the explicit Script-editor UI action;
+it is read-only/page-session-local, has no canonical save, and must not be read into
+this artifact, narration selection, checkpoints, gates, approvals, or handoff.
 
-Saving reviewed translation is separate from narration approval. It does not imply
-that audio exists, that ASR ran, or that narration is approved. Applying a saved
-translation invalidates dependent takes, ASR review, scene plan, assets, compose,
-and export. Keep numbers, names, and units correct; flag overflow in notes so scene
-planning can absorb it. Reuse an existing reviewed translation only when it binds
-to the exact current source revision.
+Only when the user separately selected translated production audio, prepare and review
+production translation text inside the production narration workbench using that
+independently chosen production language. Canonical production translation edits require
+explicit validation/apply and a fresh review; they never alter source Script. Saving
+production translation is separate from narration approval and does not imply that audio
+exists, ASR ran, or narration is approved. Applying it invalidates dependent takes, ASR
+review, scene plan, assets, compose, and export. Keep numbers, names, and units correct;
+flag overflow in notes so scene planning can absorb it. Reuse an existing reviewed
+production translation only when it binds to the exact current source revision.
 
 ### Step 5: Add optional per-line direction
 
@@ -109,7 +119,7 @@ Paid AI33 narration is sample-first and consented per batch in Backlot Studio.
 Before any paid call, bind the batch's immutable consent to the exact
 script/narration revision, exact clone voice ID and name, exact stable line IDs
 and count, reviewed sample, speed/settings, output paths, and unquoted spend. A
-broad "go ahead", chat reply, translation save, or earlier gate never covers it.
+broad "go ahead", chat reply, reading preview, production translation save, or earlier gate never covers it.
 Generate one request per selected line with its stable source-line ID through
 `tts_selector`. Keep the selected AI33 take and automatic post-generation local
 ASR word timings from `transcriber` in the line's Backlot take ledger. The local
@@ -130,11 +140,13 @@ alter it.
 
 ### Step 8: Review full-track playback in Backlot Studio
 
-The intended Backlot Narration Studio contract is the compose-style voice
-workbench: full-track playback across selected lines, per-line controls, seek,
-auto-advance, and synchronized word-level highlight of source and optional target
-text using local ASR word timings. Confirm every selected line has a selected AI33
-take and timed transcript, and that highlighted words follow the audio.
+The Backlot production narration workbench provides full-track playback across
+selected lines, per-line controls, seek, auto-advance, and synchronized word-level
+highlight of source and optional independently selected production-target text using
+local ASR word timings. Confirm source audio remains the default unless translated
+audio was explicitly selected, every selected line has a selected AI33 take and timed
+transcript, and highlighted words follow the audio. Script reading previews are not
+part of this verification.
 
 ### Step 9: Write the canonical artifact and readable projection
 
@@ -153,9 +165,10 @@ ledger is the source of truth for the take/asset join.
 
 ### Step 10: Verify Backlot Studio renders it
 
-Load the Studio Narration tab and confirm line count, stable IDs, languages, text,
-selected AI33 takes, and timed transcripts match the canonical artifact. Backlot
-reads `projects/<project-id>/artifacts/narration_lines.json` or the
+Load the Studio Narration tab and confirm line count, stable IDs, source language,
+independently selected production audio language when applicable, text, selected
+AI33 takes, and timed transcripts match the canonical artifact. Reading-preview
+language is not part of this review. Backlot reads `projects/<project-id>/artifacts/narration_lines.json` or the
 `narration_lines` checkpoint artifact; if the tab is empty, fix the path or
 checkpoint inline shape and report any missing projection behavior. Never create a
 parallel format.
@@ -163,10 +176,12 @@ parallel format.
 ### Step 11: Studio gate
 
 Write `checkpoint_narration_lines.json` with `status: "awaiting_human"` and the
-canonical artifact. In Backlot Studio present the stable line count, optional
-language coverage, selected AI33 take and timed transcript coverage, projection and
-artifact digests, translation overflow, and exact paid consent/spend. Provide the
-review link and end the turn. Chat never marks the gate approved.
+canonical artifact. In Backlot Studio present the stable line count, independently
+selected production audio language and optional production-translation coverage,
+selected AI33 take and timed transcript coverage, projection and artifact digests,
+production-translation overflow, and exact paid consent/spend. Do not include reading-
+preview language or results. Provide the review link and end the turn. Chat never marks
+the gate approved.
 
 Studio approval appends an immutable receipt binding the project, stage, actor,
 timestamp, projection version/digest, canonical artifact digest, and review
@@ -176,18 +191,20 @@ affected downstream stage.
 
 ## Paid Voice Boundary
 
-Paid AI33 narration is a separate optional batch decision from translation review
-and the narration gate. Each batch needs exact Backlot Studio consent, a broad
-"go ahead" or earlier gate never covers it, and a paid voice call is never a free
-take or a reason to substitute another provider or clone. Production audio enters
-only through the validated asset handoff, not direct synthesis into assets.
+Paid AI33 narration is a separate optional batch decision from production translation
+review and the narration gate. Each batch needs exact Backlot Studio consent, a broad
+"go ahead", reading preview, or earlier gate never covers it, and a paid voice call is
+never a free take or a reason to substitute another provider or clone. Production audio
+enters only through the validated asset handoff, not direct synthesis into assets.
 
 ## Take Ledger Boundary
 
-Backlot's Narration Studio may prepare material before this stage. Treat that work
-as candidate input: validate source text, stable line IDs, optional target
-language, and script revision, then preserve the normal Studio gate for the
-canonical `narration_lines` artifact. AI33 takes live under
+Backlot's production narration workbench may prepare material before this stage only
+after explicit production-narration selection. Treat that work as candidate input:
+validate source text, stable line IDs, independently selected production audio language
+and optional production translation, and script revision, then preserve the normal Studio
+gate for the canonical `narration_lines` artifact. Script reading previews are not candidate
+production input. AI33 takes live under
 `projects/<project-id>/narration_takes/<line-folder>/`; each line has an
 `index.json` holding its stable `line_id`, `selected_take_id`, and every take's
 `take_id`, file, sha256, mime, bytes, duration, synthetic provenance, and local
@@ -201,33 +218,35 @@ not satisfied for the assets gate.
 
 ## Quality Checklist
 
-- [ ] User explicitly selected translation and/or narration; source-only branch skips paid and ASR requirements
-- [ ] Every source line has one stable ID shared across translations, takes, scenes, assets, and exports
+- [ ] User independently selected production narration; source-only setup asked source language only and skips paid/ASR requirements
+- [ ] Source audio is the default; translated audio and its production language were separately and explicitly selected, never inferred from reading translation
+- [ ] Every source line has one stable ID shared across optional production translations, takes, scenes, assets, and exports
 - [ ] Source text matches the Studio-approved script revision exactly
-- [ ] Optional translation is reviewed, saved, and explicitly applied separately from narration approval
-- [ ] A6 produced only an unsaved preview and never authored source text
+- [ ] Optional production translation is reviewed, saved, and explicitly applied separately from narration approval
+- [ ] Script reading translation remained ephemeral/read-only/page-session-local, never authored source text, and did not enter production state or handoff
 - [ ] Optional per-line direction and pronunciation guides present where needed
 - [ ] Timings follow the selected narration track and word timings
 - [ ] No duplicate or silently renumbered stable line ID
 - [ ] Every selected narrated line has a selected AI33 take with automatic local ASR word timings
-- [ ] Full-track playback, line controls, seek, auto-advance, and synchronized source/target highlight verified when selected
+- [ ] Full-track playback, line controls, seek, auto-advance, and synchronized source/optional production-target highlight verified when selected
 - [ ] Paid batches have exact Backlot Studio consent for revision, clone voice, stable line IDs, sample, settings, outputs, and spend
 - [ ] No take, asset, or approval-status field added to any line
 - [ ] `narration_lines` validates against its registered schema or schema drift is reported
-- [ ] Backlot Studio projection and Narration tab show the same lines, languages, text, takes, transcripts, and digest state
+- [ ] Backlot Studio projection and Narration tab show the same lines, source language, independently selected production audio language when applicable, text, takes, transcripts, and digest state; no reading-preview language is included
 - [ ] Checkpoint is `awaiting_human`; Studio review link is provided; turn ends at the gate
 
 ## Failure Handling
 
 | Situation | Action |
 |-----------|--------|
-| Narration not selected | Skip translation, paid generation, ASR, and narration gate; continue from approved source script |
+| Production narration not selected | Skip production translation, paid generation, ASR, and narration gate; continue from approved source script without a target-language question |
+| User requests only Script reading translation | Keep it in the explicit Script-editor UI; do not enter this director, call A6 from the agent, create narration, or change production state |
 | Artifact name unregistered | Register schema + `ARTIFACT_NAMES`, or report unvalidated storage |
 | Schema requires per-language duplicate identities | Report settled-contract drift; preserve stable source-line identity rather than silently renumbering |
 | Narration tab or projection is empty | Fix artifact path, projection, or checkpoint inline shape; no parallel format |
-| Translation overflows its slot | Flag in notes and adjust the visual scene plan before assets |
+| Production translation overflows its slot | Flag in notes and adjust the visual scene plan before assets |
 | User edits source text | Create a new narration revision under the stable line ID, invalidate dependent takes/downstream work, explicitly apply, and re-gate in Studio |
-| User edits translation | Review, save, and explicitly apply; invalidate dependent takes and downstream work; translation save is not narration approval |
+| User edits independently selected production translation | Review, save, and explicitly apply in the production workbench; invalidate dependent takes and downstream work; production translation save is not narration approval |
 | AI33 voice ID missing or ambiguous | Stop; do not pick another clone or provider |
 | Paid request ambiguous | Stop the batch for deliberate reconciliation and report; no automatic retry |
 | Selected take lacks timed transcript | Re-run local ASR for the selected take before the Studio gate |

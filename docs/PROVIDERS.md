@@ -183,7 +183,7 @@ stable contract for them at the time of this update.
 
 ### A6: Text Generation (LLM)
 
-> **Optional default LLM provider for scripts, prompts, and other text generation.** On when `A6_API` is set; nothing changes for media or for explicit routes.
+> **Optional LLM provider for prompts and other text generation.** On when `A6_API` is set; nothing changes for media or for explicit routes. OpenMontage Studio source Scripts are agent-authored, never A6-generated. In Studio, A6 text is used only after an explicit Backlot Script-editor action for an ephemeral source-Script reading preview: read-only/page-session-local by default, no canonical save, no narration selection, no stage/gate/artifact/handoff effect. Setup asks source language only, never a target language. Production narration and its audio language are independent explicit choices.
 
 **Tools unlocked:** `a6_llm` (discovered by `llm_selector`)
 **Env vars:** `A6_API` (gateway token). `A6_CHAT_MODEL` optionally overrides the chat model ID and defaults to `gpt-6.3-astra`. `A6_LLM_BASE` overrides the default `https://api.a6api.vip` and must be an http(s) URL with no embedded credentials.

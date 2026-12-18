@@ -9,8 +9,10 @@ to author the monolingual source script yourself that later stages slice into
 stable narration lines and then visual scenes.
 
 Do not call `llm_selector`, `a6_llm`, or any other external text generator for
-source-script drafting or revision. A6 is reserved for an explicitly requested,
-optional translation preview after the source script exists.
+source-script drafting or revision. A6 is reserved for an explicit Backlot Script-editor
+reading preview after the source script exists. That preview is ephemeral UI only:
+never ask for its language during setup, save it to canonical artifacts, create/select
+narration, change gates, or include it in handoff.
 
 This is a Backlot Studio human gate. The canonical script and its readable,
 editable, versioned projection are the contract narration lines, the scene plan,

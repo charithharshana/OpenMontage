@@ -10,7 +10,9 @@ an ordered visual plan with explicit asset requirements.
 Approved narration lines own the spoken text and timeline. You own visual grouping
 and treatment only: reference stable line IDs and preserve their text and timing.
 For a source-only film, use the approved source-script sections and timing; do not
-require translation, AI33 takes, ASR evidence, or a narration receipt.
+require a target-language answer, production translation, AI33 takes, ASR evidence,
+or a narration receipt. Script reading translation is ephemeral UI only and never an
+input to scene planning.
 
 This is a Backlot Studio human gate: the scene plan is where words become visuals,
 and a weak plan makes every downstream stage worse.

@@ -92,52 +92,102 @@ class TestBacklotServerApi:
         assert response.status_code == 200
         assert response.json() == {"ok": True, "app": "backlot"}
 
-    def test_a6_translation_returns_digest_bound_preview_without_editing_artifact(self, client, projects_root, monkeypatch):
+    def test_script_reading_translation_is_ephemeral_and_preserves_all_workflow_state(self, client, projects_root, monkeypatch):
         from tools.base_tool import ToolResult
         from tools.text.a6_llm import A6LLM
+        from backlot import studio
 
         project = _make_project(projects_root, "film")
-        artifact = {
-            "version": "1.0", "source_language": "en",
-            "lines": [{"line_id": "s01-l001-en", "scene_id": "s01", "source_text": "Light becomes electricity."}],
+        script = {
+            "version": "1.0", "title": "Solar", "total_duration_seconds": 8,
+            "sections": [{
+                "id": "s01", "text": "Light becomes electricity.",
+                "start_seconds": 0, "end_seconds": 8, "source_ref": "dp_example",
+            }],
         }
-        path = project / "artifacts" / "narration_lines.json"
-        path.write_text(json.dumps(artifact), encoding="utf-8")
-        digest = client.get("/api/studio/film/narration", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}).json()["artifact_digest"]
+        narration = {
+            "version": "1.0", "source_language": "en",
+            "lines": [{"line_id": "s01-l001", "scene_id": "s01", "source_text": "Light becomes electricity."}],
+        }
+        _write_json(project / "artifacts" / "script.json", script)
+        _write_json(project / "artifacts" / "narration_lines.json", narration)
+        _write_json(project / "checkpoint_narration_lines.json", {
+            "stage": "narration_lines", "status": "awaiting_human",
+            "pipeline_type": "openmontage-studio", "artifacts": {"narration_lines": narration},
+        })
+        studio.save_document(project, "script", {
+            "content": studio._artifact_markdown("script", script),
+            "title": "Script", "kind": "script", "artifact": script,
+        })
+        document = studio.get_document(project, "script")
+        digest = document["canonical_artifact"]["sha256"]
+        before = {path.relative_to(project): path.read_bytes() for path in project.rglob("*") if path.is_file()}
         calls = []
 
         def fake_execute(self, payload):
             calls.append(payload)
-            return ToolResult(success=True, data={"text": json.dumps({"translations": [{"line_id": "s01-l001-en", "translated_text": "ආලෝකය විදුලිය බවට පත්වේ."}]}), "model": "test-model"})
+            return ToolResult(success=True, data={
+                "text": json.dumps({"translations": [{"section_id": "s01", "translated_text": "Reading aid only."}]}),
+                "model": "test-model", "usage": {"total_tokens": 12},
+            })
 
         monkeypatch.setattr(A6LLM, "execute", fake_execute)
         response = client.post(
-            "/api/studio/film/narration/translate",
+            "/api/studio/film/documents/script/translate",
             headers={"X-Backlot-Token": local_guard.SESSION_TOKEN},
-            json={"expected_digest": digest, "target_language": "Sinhala (si)"},
+            json={"expected_artifact_digest": digest, "target_language": "si"},
         )
 
         assert response.status_code == 200, response.text
-        assert response.json()["lines"][0]["translated_text"] == "ආලෝකය විදුලිය බවට පත්වේ."
-        assert response.json()["model"] == "test-model"
+        result = response.json()
+        assert result["ephemeral"] is True
+        assert result["persistence"] == "page-session-only"
+        assert result["sections"] == [{"section_id": "s01", "translated_text": "Reading aid only."}]
+        assert result["model"] == "test-model"
         assert len(calls) == 1
-        assert json.loads(path.read_text(encoding="utf-8")) == artifact
+        assert "output_path" not in calls[0]
+        prompt = json.loads(calls[0]["prompt"])
+        assert prompt == {"target_language": "si", "sections": [{"section_id": "s01", "text": "Light becomes electricity."}]}
+        assert "narration" not in calls[0]["system_prompt"].lower().replace("narration selection", "")
+        after = {path.relative_to(project): path.read_bytes() for path in project.rglob("*") if path.is_file()}
+        assert after == before
+        assert json.loads((project / "artifacts" / "script.json").read_text(encoding="utf-8")) == script
+        assert json.loads((project / "artifacts" / "narration_lines.json").read_text(encoding="utf-8")) == narration
+        assert studio.get_document(project, "script")["version"] == document["version"]
 
-    def test_a6_translation_refuses_stale_digest_without_calling_provider(self, client, projects_root, monkeypatch):
+    def test_script_reading_translation_refuses_stale_digest_without_calling_provider(self, client, projects_root, monkeypatch):
         from tools.text.a6_llm import A6LLM
+        from backlot import studio
 
         project = _make_project(projects_root, "film")
-        (project / "artifacts" / "narration_lines.json").write_text(json.dumps({
-            "version": "1.0", "source_language": "en",
-            "lines": [{"line_id": "s01-l001-en", "scene_id": "s01", "source_text": "Hello."}],
-        }), encoding="utf-8")
+        script = {
+            "version": "1.0", "title": "Solar", "total_duration_seconds": 8,
+            "sections": [{"id": "s01", "text": "Hello.", "start_seconds": 0, "end_seconds": 8}],
+        }
+        _write_json(project / "artifacts" / "script.json", script)
+        studio.save_document(project, "script", {
+            "content": studio._artifact_markdown("script", script),
+            "title": "Script", "kind": "script", "artifact": script,
+        })
         monkeypatch.setattr(A6LLM, "execute", lambda self, payload: pytest.fail("provider must not run for stale digest"))
+        response = client.post(
+            "/api/studio/film/documents/script/translate",
+            headers={"X-Backlot-Token": local_guard.SESSION_TOKEN},
+            json={"expected_artifact_digest": "0" * 64, "target_language": "si"},
+        )
+        assert response.status_code == 409
+
+    def test_narration_translation_preview_route_is_not_a_reading_preview_backdoor(self, client, projects_root, monkeypatch):
+        from tools.text.a6_llm import A6LLM
+
+        _make_project(projects_root, "film")
+        monkeypatch.setattr(A6LLM, "execute", lambda self, payload: pytest.fail("removed narration preview route must not call A6"))
         response = client.post(
             "/api/studio/film/narration/translate",
             headers={"X-Backlot-Token": local_guard.SESSION_TOKEN},
             json={"expected_digest": "0" * 64, "target_language": "si"},
         )
-        assert response.status_code == 409
+        assert response.status_code == 404
 
     def test_local_transcription_attaches_word_timing_to_the_take(self, client, projects_root, monkeypatch):
         from tools.base_tool import ToolResult

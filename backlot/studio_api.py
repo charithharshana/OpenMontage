@@ -397,6 +397,82 @@ async def document_apply(project_id: str, doc_id: str, request: Request) -> dict
         raise _studio_error(exc) from exc
 
 
+@router.post("/{project_id}/documents/script/translate")
+async def script_translation_preview(project_id: str, request: Request) -> dict:
+    _guard(request)
+    project_dir = _project_dir(project_id)
+    payload = await _json_body(request, 4096)
+    expected = payload.get("expected_artifact_digest")
+    target = payload.get("target_language")
+    if not isinstance(target, str) or not target.strip() or len(target) > studio.MAX_LANGUAGE_CHARS:
+        raise HTTPException(status_code=422, detail="target_language is required for this explicit reading preview")
+    if not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*|[A-Za-z][A-Za-z ]{1,31}(?: \([A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*\))?", target.strip()):
+        raise HTTPException(status_code=422, detail="target_language must be a language tag or name")
+    try:
+        document = await _run(studio.get_document, project_dir, "script")
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+    canonical = document.get("canonical_artifact") or {}
+    artifact = canonical.get("artifact")
+    digest = canonical.get("sha256")
+    if not isinstance(artifact, dict) or not digest:
+        raise HTTPException(status_code=409, detail="canonical source Script is unavailable")
+    if expected != digest:
+        raise HTTPException(status_code=409, detail="source Script changed; reload before translating")
+    sections = artifact.get("sections")
+    if not isinstance(sections, list) or not sections or len(sections) > 200:
+        raise HTTPException(status_code=422, detail="translation requires 1–200 source Script sections")
+    request_sections = []
+    for section in sections:
+        if not isinstance(section, dict):
+            raise HTTPException(status_code=422, detail="source Script sections must be objects")
+        section_id = section.get("id")
+        text = section.get("text")
+        if not isinstance(section_id, str) or not section_id.strip() or not isinstance(text, str) or not text.strip():
+            raise HTTPException(status_code=422, detail="every source Script section needs an id and text")
+        if len(text) > studio.MAX_NARRATION_TEXT_CHARS:
+            raise HTTPException(status_code=422, detail="a source Script section exceeds the translation text limit")
+        request_sections.append({"section_id": section_id, "text": text})
+    section_ids = [section["section_id"] for section in request_sections]
+    if len(section_ids) != len(set(section_ids)):
+        raise HTTPException(status_code=409, detail="source Script section ids are not unique")
+    from tools.text.a6_llm import A6LLM
+    result = await asyncio.to_thread(A6LLM().execute, {
+        "system_prompt": (
+            "Translate the source Script into the requested language only as a personal reading aid. "
+            "Preserve section IDs, proper names, quantities, and meaning. Do not add production directions, "
+            "voice instructions, or approval claims. Return only a JSON object "
+            "{\"translations\":[{\"section_id\":string,\"translated_text\":string}]} with one item per input section."
+        ),
+        "prompt": json.dumps({"target_language": target.strip(), "sections": request_sections}, ensure_ascii=False),
+        "temperature": 0.2,
+        "max_tokens": min(12000, max(1000, sum(len(section["text"]) for section in request_sections) * 3)),
+    })
+    if not result.success:
+        raise HTTPException(status_code=503, detail=result.error or "A6 translation unavailable")
+    try:
+        raw_text = (result.data or {}).get("text") or ""
+        raw_text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw_text, flags=re.IGNORECASE)
+        decoded = json.loads(raw_text)
+        translations = decoded["translations"]
+        if not isinstance(translations, list) or len(translations) != len(request_sections):
+            raise ValueError("translation count does not match source Script section count")
+        by_id = {item["section_id"]: item["translated_text"] for item in translations}
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(status_code=502, detail="A6 returned an invalid translation response")
+    if set(by_id) != set(section_ids) or not all(isinstance(value, str) and value.strip() for value in by_id.values()):
+        raise HTTPException(status_code=502, detail="A6 translation did not return every source Script section")
+    return {
+        "ephemeral": True,
+        "persistence": "page-session-only",
+        "expected_artifact_digest": digest,
+        "source_language": artifact.get("source_language") or artifact.get("language") or "en",
+        "target_language": target.strip(),
+        "model": (result.data or {}).get("model"),
+        "sections": [{"section_id": section["section_id"], "translated_text": by_id[section["section_id"]]} for section in request_sections],
+    }
+
+
 # ---- Channel profile -----------------------------------------------------
 
 @router.get("/{project_id}/channel")
@@ -636,8 +712,9 @@ async def narration(project_id: str, request: Request) -> dict:
 
 @router.put("/{project_id}/narration")
 async def narration_translations_save(project_id: str, request: Request) -> dict:
-    # Guarded write: per-line translated text plus the artifact's single
-    # target_language, bound to the digest of the artifact the UI rendered.
+    # Independently selected production narration write: per-line translated text
+    # plus the artifact's production target_language, bound to the rendered digest.
+    # Script reading previews never call this route.
     _guard(request)
     project_dir = _project_dir(project_id)
     payload = await _json_body(request, studio.MAX_NARRATION_ARTIFACT_BYTES)
@@ -669,64 +746,6 @@ async def narration_prepare(project_id: str, request: Request) -> dict:
         return await _run(studio.prepare_narration_from_script, _project_dir(project_id))
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
-
-
-@router.post("/{project_id}/narration/translate")
-async def narration_translate_preview(project_id: str, request: Request) -> dict:
-    """Return an A6 translation preview; canonical artifact is unchanged."""
-    _guard(request)
-    payload = await _json_body(request, 256 * 1024)
-    expected = payload.get("expected_digest") if isinstance(payload, dict) else None
-    target = payload.get("target_language") if isinstance(payload, dict) else None
-    if not isinstance(target, str) or not target.strip() or len(target) > studio.MAX_LANGUAGE_CHARS:
-        raise HTTPException(status_code=422, detail="target_language is required")
-    if not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*|[A-Za-z][A-Za-z ]{1,31}(?: \([A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*\))?", target.strip()):
-        raise HTTPException(status_code=422, detail="target_language must be a language tag or name")
-    current = await _run(studio.get_narration, _project_dir(project_id))
-    if not current.get("editable") or expected != current.get("artifact_digest"):
-        raise HTTPException(status_code=409, detail="narration revision changed; reload before translating")
-    lines = current.get("lines") or []
-    if not lines or len(lines) > 200:
-        raise HTTPException(status_code=422, detail="translation requires 1–200 narration lines")
-    line_ids = [line.get("line_id") for line in lines]
-    if len(line_ids) != len(set(line_ids)):
-        raise HTTPException(status_code=409, detail="narration line ids are not unique; repair the artifact before translating")
-    if any(len(str(line.get("source_text") or "")) > studio.MAX_NARRATION_TEXT_CHARS for line in lines):
-        raise HTTPException(status_code=422, detail="a narration line exceeds the translation text limit")
-    from tools.text.a6_llm import A6LLM
-    request_lines = [{"line_id": line["line_id"], "text": line["source_text"]} for line in lines]
-    tool = A6LLM()
-    result = await asyncio.to_thread(tool.execute, {
-        "system_prompt": (
-            "Translate voice-over narration accurately into the requested language. "
-            "Preserve IDs, proper names, quantities, and spoken naturalness. "
-            "Return only a JSON object {\"translations\":[{\"line_id\":string,\"translated_text\":string}]} with one item per input line."
-        ),
-        "prompt": json.dumps({"target_language": target.strip(), "lines": request_lines}, ensure_ascii=False),
-        "temperature": 0.2,
-        "max_tokens": min(12000, max(1000, sum(len(x["text"]) for x in request_lines) * 3)),
-    })
-    if not result.success:
-        raise HTTPException(status_code=503, detail=result.error or "A6 translation unavailable")
-    try:
-        raw_text = (result.data or {}).get("text") or ""
-        raw_text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw_text, flags=re.IGNORECASE)
-        decoded = json.loads(raw_text)
-        translations = decoded["translations"]
-        if not isinstance(translations, list) or len(translations) != len(lines):
-            raise ValueError("translation count does not match narration line count")
-        by_id = {item["line_id"]: item["translated_text"] for item in translations}
-    except (ValueError, TypeError, KeyError):
-        raise HTTPException(status_code=502, detail="A6 returned an invalid translation response")
-    expected_ids = {line["line_id"] for line in lines}
-    if set(by_id) != expected_ids or not all(isinstance(value, str) and value.strip() for value in by_id.values()):
-        raise HTTPException(status_code=502, detail="A6 translation did not return every narration line")
-    return {
-        "expected_digest": expected,
-        "target_language": target.strip(),
-        "model": result.data.get("model"),
-        "lines": [{"line_id": item["line_id"], "translated_text": by_id[item["line_id"]]} for item in request_lines],
-    }
 
 
 @router.post("/{project_id}/narration/voice-batch")

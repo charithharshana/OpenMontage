@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "openmontage/artifacts/narration_lines",
   "title": "Narration Lines",
-  "description": "Line-level narration contract for a bilingual or dubbed film. One entry per spoken line per delivered language, with a stable line_id so an AI33 generated take, transcript evidence, and caption all point at the same unit. The script artifact stays monolingual; translation and per-line performance direction live here.",
+  "description": "Line-level contract for independently selected production narration. One stable source-line identity joins source text, optional separately selected production translation, AI33 takes, transcript evidence, scenes, assets, and exports. Source audio is the default; target_language is required only for independently selected translated audio. The script artifact stays monolingual. Ephemeral Script reading previews never enter this artifact.",
   "type": "object",
   "required": ["version", "source_language", "lines"],
   "properties": {
@@ -14,7 +14,7 @@
     },
     "target_language": {
       "type": "string",
-      "description": "Language this line set delivers when the film is translated or dubbed. Omit for a source-only film."
+      "description": "Production audio language only when translated narration was independently and explicitly selected. Never inferred from a Script reading preview; omit for source audio or a source-only film."
     },
     "script_revision": {
       "type": "string",
@@ -29,7 +29,7 @@
           "line_id": {
             "type": "string",
             "minLength": 1,
-            "description": "Stable id for this spoken line in this language, e.g. s02-l003-en. Takes and consent records reference it."
+            "description": "Stable source-line identity shared by optional production translations, takes, scenes, assets, and exports, e.g. s02-l003. Do not create a per-language duplicate identity."
           },
           "scene_id": {
             "type": "string",
@@ -42,7 +42,7 @@
           },
           "language": {
             "type": "string",
-            "description": "Language tag for this line when the artifact carries mixed rows; otherwise the artifact-level source_language/target_language applies."
+            "description": "Legacy mixed-row language tag. New production narration keeps one stable source-line identity and uses artifact-level source_language plus independently selected production target_language."
           },
           "speaker": {
             "type": "string",
@@ -56,7 +56,7 @@
           },
           "translated_text": {
             "type": "string",
-            "description": "Delivered text in the target language. Absent for a source-only film."
+            "description": "Reviewed production narration text in the independently selected target language. Absent for source audio or a source-only film; never populated from an ephemeral Script reading preview."
           },
           "direction": {
             "type": "string",

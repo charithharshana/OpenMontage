@@ -3,7 +3,7 @@
 ## When to Use
 
 You are the research stage of an `openmontage-studio` film. You have a channel
-profile, a confirmed competitor list, a topic, a runtime, and a language set.
+profile, a confirmed competitor list, a topic, a runtime, and a source language.
 Your job is to produce a `research_brief` that grounds every later creative
 decision in real evidence.
 
@@ -16,7 +16,7 @@ checkpoints as `completed` directly after review.
 |-------|----------|---------|
 | Schema | `schemas/artifacts/research_brief.schema.json` | Artifact validation |
 | Prior state | Backlot `GET /api/studio/<project-id>/channel` and `/competitors` | Audience, tone, niche, competitor context |
-| Prior state | Brief document (`documents/brief`) | Runtime, angle, languages, constraints |
+| Prior state | Brief document (`documents/brief`) | Runtime, angle, source language, constraints; no target-language requirement |
 | Meta | `skills/meta/reviewer.md` | Self-review before checkpoint |
 
 ## Process
