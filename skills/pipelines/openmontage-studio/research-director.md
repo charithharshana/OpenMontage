@@ -16,7 +16,7 @@ checkpoints as `completed` directly after review.
 |-------|----------|---------|
 | Schema | `schemas/artifacts/research_brief.schema.json` | Artifact validation |
 | Prior state | Backlot `GET /api/studio/<project-id>/channel` and `/competitors` | Audience, tone, niche, competitor context |
-| Prior state | Brief document (`documents/brief`) | Runtime, angle, source language, constraints; no target-language requirement |
+| Prior state | Brief document (`documents/brief`) | Runtime, angle, source language, constraints |
 | Meta | `skills/meta/reviewer.md` | Self-review before checkpoint |
 
 ## Process

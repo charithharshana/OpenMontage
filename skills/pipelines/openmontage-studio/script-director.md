@@ -8,12 +8,6 @@ playbook, a duration target, and an optional voice performance plan. Your job is
 to author the monolingual source script yourself that later stages slice into
 stable narration lines and then visual scenes.
 
-Do not call `llm_selector`, `a6_llm`, or any other external text generator for
-source-script drafting or revision. A6 is reserved for an explicit Backlot Script-editor
-reading preview after the source script exists. That preview is ephemeral UI only:
-never ask for its language during setup, save it to canonical artifacts, create/select
-narration, change gates, or include it in handoff.
-
 This is a Backlot Studio human gate. The canonical script and its readable,
 editable, versioned projection are the contract narration lines, the scene plan,
 and asset work all follow.
@@ -45,8 +39,8 @@ approved target.
 
 ### Step 3: Write the source narration
 
-Author the spoken text yourself, section by section, without an external text
-provider. The script is monolingual — write in the source language only. Keep
+Author the spoken text yourself, section by section. The script is monolingual —
+write in the source language only. Keep
 sentences speakable: short clauses, concrete nouns, no nested parentheticals.
 When voice performance is selected, mark speaker directions and delivery cues per
 section (`pace`, `energy`, `emphasis_words`, pauses, delivery note, and a
@@ -90,10 +84,10 @@ receipt and all affected downstream reviews.
 - [ ] Provider-ready text variant present only when optional voice performance needs it
 - [ ] Every factual claim carries a `source_ref`
 - [ ] Enhancement cue density is 1 per 8–10 seconds
-- [ ] Script is monolingual; no translations embedded
+- [ ] Script is monolingual
 - [ ] `script` validates against its schema
 - [ ] Backlot script projection saved with duration and word count note and synchronized canonical digest
-- [ ] Source script was agent-authored without A6 or another text provider
+- [ ] Source script was agent-authored
 - [ ] Checkpoint is `awaiting_human`; Studio review link is provided; turn ends at the gate
 
 ## Failure Handling

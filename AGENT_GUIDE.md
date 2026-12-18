@@ -184,7 +184,7 @@ The agent itself orchestrates the production state machine:
 
 `research -> proposal -> script -> scene_plan -> assets -> edit -> compose`
 
-The `openmontage-studio` pipeline inserts optional production `narration_lines` between `script` and `scene_plan` and adds `publish`: `research -> proposal -> script -> [optional narration_lines] -> scene_plan -> assets -> edit -> compose -> publish`. When production narration is independently selected, it is completed and approved in Backlot Studio before scene planning; a source-only film skips production translation, AI33 generation, ASR, and narration approval. Script reading translation is separate ephemeral UI functionality: setup asks source language only, never a target language, and reading previews never create/select narration, alter canonical artifacts or gates, or enter handoff.
+The `openmontage-studio` pipeline inserts optional production `narration_lines` between `script` and `scene_plan` and adds `publish`: `research -> proposal -> script -> [optional narration_lines] -> scene_plan -> assets -> edit -> compose -> publish`. When production narration is independently selected, it is completed and approved in Backlot Studio before scene planning; a source-only film skips AI33 generation, ASR, and narration approval. Setup asks for source language only.
 
 The agent:
 
@@ -522,7 +522,7 @@ Four selector tools abstract multi-provider capabilities. **Selectors auto-disco
 | `video_selector` | All tools with `capability="video_generation"` | `registry.get_by_capability("video_generation")` |
 | `llm_selector` | All tools with `capability="text_generation"` (script, prompt, and other LLM text); `a6_llm` is the optional A6 provider | `registry.get_by_capability("text_generation")` |
 
-Some script stages list `llm_selector` in `tools_available` (the `framework-smoke` fixture is intentionally empty); a stage without it is written directly by the agent. For `openmontage-studio`, the settled contract is narrower: the agent authors the source script without `llm_selector` or `a6_llm`, and A6 is used only by an explicit Backlot Script-editor action for an ephemeral source-Script reading preview. That preview is page/session-local, has no canonical save, and is not a stage, narration branch, gate, or handoff input. Report a manifest that still routes Studio source-script authorship to A6 as implementation drift. `A6_API` configures the A6 provider; `A6_CHAT_MODEL` optionally overrides the default chat model `gpt-6.3-astra` — see `docs/PROVIDERS.md`.
+Some script stages list `llm_selector` in `tools_available` (the `framework-smoke` fixture is intentionally empty); a stage without it is written directly by the agent. For `openmontage-studio`, the settled contract is narrower: the agent authors the source script without `llm_selector` or `a6_llm`. Report a manifest that still routes Studio source-script authorship to A6 as implementation drift. `A6_API` configures the A6 provider; `A6_CHAT_MODEL` optionally overrides the default chat model `gpt-6.3-astra` — see `docs/PROVIDERS.md`.
 
 Selectors route based on: user preference > availability > discovery order. They adapt input schemas between providers transparently.
 
@@ -574,13 +574,13 @@ Each stage produces one canonical artifact that becomes the contract for the nex
 |------|---------------|------------------|------------------|
 | `idea` | `*-director.md` | `brief` | Clear hook, target platform, duration, tone, and user intent |
 | `script` | `*-director.md` | `script` | Structured sections, valid timing, coherent narration |
-| `narration_lines` | `*-director.md` | `narration_lines` | Independently selected production branch; stable source-line ids across optional production translations/takes/scenes, selected AI33 clone-voice takes with local ASR word timings, exact Studio paid consent |
+| `narration_lines` | `*-director.md` | `narration_lines` | Independently selected production branch; stable source-line ids across takes and scenes, selected AI33 clone-voice takes with local ASR word timings, exact Studio paid consent |
 | `scene_plan` | `*-director.md` | `scene_plan` | Ordered scenes, timings, asset requirements |
 | `assets` | `*-director.md` | `asset_manifest` | Provenance, paths, model/tool metadata, scene linkage |
 | `edit` | `*-director.md` | `edit_decisions` | Concrete cuts, overlays, subtitle/music decisions |
 | `compose` | `*-director.md` | `render_report` | Output paths, encoding profile, verification notes |
 
-When `openmontage-studio` independently selects production narration, it completes `narration_lines` before `scene_plan`: AI33 clone voice IDs only (no microphone recording), source audio by default, separately selected production translation only for translated audio, per-line generation using stable source-line IDs, automatic local ASR word timings, full-track playback with synchronized source/optional production-target word highlight, and exact per-batch Backlot Studio paid consent with no automatic retry. A6 is limited to an explicit ephemeral Script reading preview outside production state, and the source script is agent-authored. A source-only film skips production narration requirements and is never asked for a target language during setup. Canonical JSON remains authoritative; readable documents are editable versioned projections applied back explicitly. See `skills/pipelines/openmontage-studio/narration-director.md`, parent ADR 0004, and the parent-repository `openmontage-provider-routes` skill.
+When `openmontage-studio` independently selects production narration, it completes `narration_lines` before `scene_plan`: AI33 clone voice IDs only (no microphone recording), per-line generation using stable source-line IDs, automatic local ASR word timings, full-track playback with synchronized source-text word highlight, and exact per-batch Backlot Studio paid consent with no automatic retry. The source script is agent-authored. A source-only film skips production narration requirements. Canonical JSON remains authoritative; readable documents are editable versioned projections applied back explicitly. See `skills/pipelines/openmontage-studio/narration-director.md`, parent ADR 0004, and the parent-repository `openmontage-provider-routes` skill.
 
 Stage contract rules:
 

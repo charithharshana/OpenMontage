@@ -65,6 +65,15 @@ class Node {
     if (typeof direct === "function") direct(event);
   }
   focus() { document.activeElement = this; }
+  closest(selector) {
+    let node = this;
+    while (node) {
+      if (node.matches(selector)) return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+  scrollIntoView() {}
   contains(other) {
     if (other === this) return true;
     return this.childNodes.some((child) => child.contains(other));
@@ -76,9 +85,18 @@ class Node {
   get innerHTML() { return this._innerHTML || this.textContent; }
   set innerHTML(value) { this._innerHTML = String(value); this.childNodes = []; }
   matches(selector) {
-    if (selector.startsWith(".")) return this.classList.contains(selector.slice(1));
-    if (selector.startsWith("[")) return this.hasAttribute(selector.slice(1, -1).split("=")[0]);
-    return this.tagName === selector.toUpperCase() && this.tagName !== "";
+    return selector.split(",").some((part) => {
+      const compound = part.trim();
+      const tag = compound.match(/^[a-zA-Z][\w-]*/);
+      if (tag && this.tagName !== tag[0].toUpperCase()) return false;
+      const classes = [...compound.matchAll(/\.([\w-]+)/g)].map((match) => match[1]);
+      if (!classes.every((name) => this.classList.contains(name))) return false;
+      const attributes = [...compound.matchAll(/\[([\w-]+)(?:=["']?([^\]"']+)["']?)?\]/g)];
+      return attributes.every((match) => {
+        if (!this.hasAttribute(match[1])) return false;
+        return match[2] === undefined || this.getAttribute(match[1]) === match[2];
+      });
+    });
   }
   querySelectorAll(selector) {
     const results = [];
@@ -91,7 +109,10 @@ class Node {
     visit(this);
     return results;
   }
-  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  querySelector(selector) {
+    if (selector.startsWith("#")) return this.querySelectorAll(`[id="${selector.slice(1)}"]`)[0] || null;
+    return this.querySelectorAll(selector)[0] || null;
+  }
   remove() {
     if (!this.parentNode) return;
     this.parentNode.childNodes = this.parentNode.childNodes.filter((child) => child !== this);
@@ -113,7 +134,11 @@ const document = {
   getElementById(id) { return elements[id] || null; },
   querySelector(selector) {
     if (selector === 'meta[name="backlot-token"]') return token;
-    return null;
+    return this.querySelectorAll(selector)[0] || null;
+  },
+  querySelectorAll(selector) {
+    const roots = [this.documentElement, this.body, ...Object.values(elements)];
+    return [...new Set(roots.flatMap((root) => root.matches(selector) ? [root, ...root.querySelectorAll(selector)] : root.querySelectorAll(selector)))];
   },
   createElement(tag) { return new Node(tag); },
   createTextNode(text) { return new Node("", text); },
@@ -147,6 +172,25 @@ const board = {
   storyboard: null, style_playbook: null, cost: null, live: false, last_activity: 0,
 };
 const requests = [];
+const audioInstances = [];
+class MockAudio {
+  constructor() {
+    this.paused = true;
+    this.currentTime = 0;
+    this.duration = 2;
+    audioInstances.push(this);
+  }
+  async play() {
+    this.paused = false;
+    if (this.onloadedmetadata) this.onloadedmetadata();
+    if (this.onplay) this.onplay();
+  }
+  pause() {
+    this.paused = true;
+    if (this.onpause) this.onpause();
+  }
+}
+let mockNarrationResponse = null;
 const context = {
   console,
   document,
@@ -154,10 +198,13 @@ const context = {
   history: { pushState() {}, replaceState() {} },
   localStorage: { getItem() { return null; }, setItem() {} },
   sessionStorage: { getItem() { return null; }, setItem() {} },
-  window: { addEventListener() {}, confirm() { return true; } },
+  window: { addEventListener() {}, confirm() { return context.confirmResponse !== false; } },
+  confirmResponse: true,
   setTimeout(callback) { if (callback) setImmediate(callback); return 1; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
   URLSearchParams,
   Date,
+  Audio: MockAudio,
+  URL: { createObjectURL() { return "blob:mock-take"; }, revokeObjectURL() {} },
   fetch: async (url, options = {}) => {
     requests.push({ url, options });
     let payload = snapshot;
@@ -173,6 +220,11 @@ const context = {
       sections: [{ section_id: "s01", translated_text: "Ephemeral reading aid." }],
     };
     if (String(url).endsWith("/narration/voices")) payload = { voices: [{ id: "clone_123", name: "Narrator" }], default_voice_id: "clone_123" };
+    if (mockNarrationResponse && String(url).includes("/narration")) {
+      const response = typeof mockNarrationResponse === "function" ? mockNarrationResponse(url, options) : mockNarrationResponse;
+      if (response) payload = response;
+    }
+    if (/\/api\/studio\/[^/]+\/takes\/[^/]+\/[^/]+$/.test(String(url))) return { ok: true, status: 200, statusText: "OK", blob: async () => ({ mockAudio: true }) };
     if (String(url).endsWith("/documents/preview")) payload = { preview_html: "<p>Live preview</p>" };
     return { ok: true, status: 200, statusText: "OK", json: async () => structuredClone(payload) };
   },
@@ -184,7 +236,7 @@ const root = path.resolve(here, "../..");
 const libSource = fs.readFileSync(path.join(root, "backlot/ui/lib.js"), "utf8").replace(/export\s+/g, "");
 const studioSource = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
   .replace('import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";', "");
-vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, openStudioDoc, loadDoc, openNarrationStudio, translateSourceScript, applyAggregate, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, scriptTranslation, scriptTranslationBusy, scriptTranslationError }) };`, context, { filename: "studio.js" });
+vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, openStudioDoc, loadDoc, openNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, scriptTranslation, scriptTranslationBusy, scriptTranslationError }) };`, context, { filename: "studio.js" });
 await new Promise((resolve) => setImmediate(resolve));
 
 const api = context.__studioTest;
@@ -268,4 +320,138 @@ const workbenchButtons = elements.modal.querySelectorAll("button").map((button) 
 assert(!workbenchButtons.some((label) => /save.*translation/i.test(label)), "Source-audio workbench exposes production translation save");
 assert(JSON.stringify(api.getState().narration) === narrationBeforeTranslation, "Opening production workbench after reading preview mutated narration");
 
-console.log(JSON.stringify({ ok: true, requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, workflowStateUnchanged: true, productionAudioDefaultsToSource: true }));
+const sourceTranscript = {
+  available: true, language: "en", reviewed: false,
+  segments: [{ text: "Hello world", start: 0, end: 2, words: [
+    { word: "Hello", start: 0, end: 0.8 }, { word: "world", start: 0.9, end: 1.8 },
+  ] }],
+};
+const narrationFixture = {
+  found: true, editable: true, title: "Bilingual production narration", source_language: "en", target_language: "si",
+  artifact_digest: "e".repeat(64), line_count: 2,
+  lines: [
+    { line_id: "s01-l001", scene_id: "s01", source_text: "Hello world", translated_text: "ආයුබෝවන් ලෝකය", source_language: "en", target_language: "si",
+      selected_take_id: "source-take", takes: [{ take_id: "source-take", selected: true, media_path: "narration_takes/source.mp3", duration_seconds: 2, language: "en", provenance: { generation_language: "source" }, transcript: sourceTranscript }] },
+    { line_id: "s01-l002", scene_id: "s01", source_text: "Second line", translated_text: "", source_language: "en", target_language: "si",
+      selected_take_id: null, takes: [] },
+  ],
+};
+api.applyNarration(narrationFixture);
+await api.openNarrationStudio();
+await new Promise((resolve) => setImmediate(resolve));
+const rows = elements.modal.querySelectorAll(".narration-line-card");
+assert(rows.length === 2, "Narration workspace did not render every fixed line");
+assert(rows[0].querySelector('[data-line-field="source"]').getAttribute("aria-readonly") === "true", "Canonical source line is editable");
+assert(rows[0].querySelector('[data-line-field="target"]').getAttribute("aria-readonly") === "true", "Target line is editable while source audio is selected");
+assert(elements.modal.textContent.includes("en · read-only") && elements.modal.textContent.includes("si"), "Named source/target language headers are missing");
+assert(elements.modal.querySelector('[data-narration-summary]').textContent.includes("2 lines · 1 takes · 1 playable · 1 transcribed · 2 need attention"), "Aggregate takes/transcripts/attention summary is inaccurate");
+assert(rows[0].querySelector(".narration-line-status").textContent.includes("review transcript"), "Unreviewed ASR is not an attention item");
+assert(rows[1].querySelector(".narration-line-status").textContent.includes("no source take"), "Missing source take is not visible");
+assert(rows[0].textContent.includes("2.00 s"), "Take duration is not visible");
+assert(["Play", "Previous", "Next", "Restart", "Stop"].every((label) => elements.modal.querySelectorAll("button").some((button) => button.textContent === label)), "Global transport controls are incomplete");
+
+const playButton = elements.modal.querySelector("[data-narration-play]");
+await playButton.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+let playerState = api.getState();
+assert(playerState.activeNarrationTakeId === "source-take" && playerState.narrationTrackActive, "Global Play did not start the selected source take");
+assert(audioInstances.length === 1 && audioInstances[0].paused === false, "Playable take did not use the audio element");
+api.setPlayerTime(0.2);
+api.syncNarrationPlayback("s01-l001", narrationFixture.lines[0].takes[0]);
+const sourceWords = rows[0].querySelector('[data-line-field="source"]').querySelectorAll("[data-word-index]");
+const targetWords = rows[0].querySelector('[data-line-field="target"]').querySelectorAll("[data-word-index]");
+assert(sourceWords[0].classList.contains("is-word-active") && !sourceWords[1].classList.contains("is-word-active"), "ASR highlight is not bound to the exact current word");
+assert(targetWords.every((word) => !word.classList.contains("is-word-active")), "Source ASR proportionally highlighted translated text");
+const transcriptWords = rows[0].querySelector(".narration-follow").querySelectorAll("[data-word-index]");
+assert(transcriptWords[0].classList.contains("is-word-active") && !transcriptWords[1].classList.contains("is-word-active"), "Transcript segment highlighted every word instead of the current word");
+api.setPlayerTime(1.0);
+api.syncNarrationPlayback("s01-l001", narrationFixture.lines[0].takes[0]);
+assert(!sourceWords[0].classList.contains("is-word-active") && sourceWords[1].classList.contains("is-word-active"), "Word highlight did not advance with ASR time");
+api.setPlayerTime(2.0);
+api.syncNarrationPlayback("s01-l001", narrationFixture.lines[0].takes[0]);
+assert(sourceWords.every((word) => !word.classList.contains("is-word-active")), "Word highlight persisted beyond the exact ASR endpoint");
+
+const seek = elements.modal.querySelector("[data-narration-seek]");
+seek.value = "750";
+await seek.dispatch("input");
+await new Promise((resolve) => setImmediate(resolve));
+assert(audioInstances.length === 1 && audioInstances[0].currentTime === 1.5, "Full-track seek did not reuse the player at the correct take offset");
+playerState = api.getState();
+assert(playerState.narrationTrackLineIds.join(",") === "s01-l001", "Source track included a line without a source take");
+assert(playerState.narrationTrackDurations[0] === 2, "Track duration is inaccurate");
+
+api.setNarrationAudioLanguage("translation");
+await api.openNarrationStudio();
+await new Promise((resolve) => setImmediate(resolve));
+const translationRows = elements.modal.querySelectorAll(".narration-line-card");
+assert(translationRows[0].querySelector('[data-line-field="target"]').getAttribute("contenteditable") === "true", "Target line is not editable in translated-audio mode");
+assert(api.getState().narrationTrackLineIds.length === 0, "Translated track incorrectly included source-only takes");
+assert(translationRows[0].querySelector(".narration-line-status").textContent.includes("no selected translated take"), "Source take incorrectly satisfies translated take status");
+const targetEditor = translationRows[1].querySelector('[data-line-field="target"]');
+targetEditor.textContent = "දෙවන පේළිය";
+targetEditor.dispatch("input");
+assert(api.getState().narrationDirty, "Target text edit did not mark the production draft dirty");
+assert(api.getState().narrationDraft.texts["s01-l002"] === "දෙවන පේළිය", "Target text edit did not preserve exact text");
+const saveLines = elements.modal.querySelector("[data-narration-save]");
+assert(saveLines && !saveLines.disabled, "Digest-bound translation save did not become available after editing");
+targetEditor.textContent = "";
+targetEditor.dispatch("input");
+assert(translationRows[1].querySelector(".narration-rerecord").disabled, "Clearing required target text re-enabled paid Record");
+targetEditor.textContent = "දෙවන පේළිය";
+targetEditor.dispatch("input");
+const requestCountBeforeConsent = requests.length;
+const reRecord = translationRows[0].querySelector(".narration-rerecord");
+assert(reRecord.disabled, "Re-record remained enabled with unsaved production translations");
+api.setNarrationAudioLanguage("source");
+await api.openNarrationStudio();
+await new Promise((resolve) => setImmediate(resolve));
+const sourceReRecord = elements.modal.querySelector(".narration-rerecord");
+context.confirmResponse = false;
+await sourceReRecord.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+context.confirmResponse = true;
+assert(requests.length === requestCountBeforeConsent, "Declined paid consent unexpectedly called a provider or backend");
+assert(api.getState().narrationDraft.texts["s01-l002"] === "දෙවන පේළිය", "Consent interaction discarded unsaved production text");
+
+const reviewedTranscript = { ...sourceTranscript, reviewed: true, reviewed_by: "Studio reviewer" };
+const takeResponseLine = api.getState().narration.lines[0];
+api.refreshNarrationLine(takeResponseLine, {
+  line_id: "s01-l001", selected_take_id: "source-take",
+  takes: [{ ...takeResponseLine.takes[0], selected: false, transcript: { available: true, language: "en", reviewed: false, segment_count: 1 } }],
+});
+assert(takeResponseLine.takes[0].selected, "Take response did not derive selected state from selected_take_id");
+assert(takeResponseLine.translated_text === "ආයුබෝවන් ලෝකය", "Take-only response overwrote canonical translated text");
+api.setNarrationAudioLanguage("translation");
+await api.openNarrationStudio();
+await new Promise((resolve) => setImmediate(resolve));
+const dirtyBeforeReview = api.getState().narrationDraft.texts["s01-l002"];
+const reviewRequestsBefore = requests.length;
+mockNarrationResponse = (url) => {
+  const line = api.getState().narration.lines[0];
+  const takes = line.takes.map((take) => ({ ...take, transcript: take.take_id === "source-take" ? reviewedTranscript : take.transcript }));
+  if (String(url).endsWith("/review")) return { line_id: line.line_id, selected_take_id: line.selected_take_id, takes };
+  if (String(url).endsWith("/narration")) return { ...api.getState().narration, lines: api.getState().narration.lines.map((item) => item.line_id === line.line_id ? { ...item, takes } : item) };
+  return null;
+};
+context.confirmResponse = true;
+await api.reviewTakeTranscript(api.getState().narration.lines[0], api.getState().narration.lines[0].takes[0], true);
+await new Promise((resolve) => setImmediate(resolve));
+mockNarrationResponse = null;
+assert(api.getState().narrationDraft.texts["s01-l002"] === dirtyBeforeReview, "Transcript review discarded unrelated unsaved target text");
+assert(api.getState().narration.lines[0].takes[0].transcript.reviewed === true, "Transcript review response did not refresh reviewed evidence");
+assert(requests.length > reviewRequestsBefore, "Transcript review did not use the existing review route");
+
+const emptyLine = api.getState().narration.lines[1];
+const emptyRecord = elements.modal.querySelectorAll(".narration-rerecord")[1];
+assert(emptyRecord.disabled, "Record is enabled without required translated text");
+api.setNarrationAudioLanguage("source");
+await api.openNarrationStudio();
+await new Promise((resolve) => setImmediate(resolve));
+const selectionBeforeSingle = [...api.getState().voiceBatchSelection];
+context.confirmResponse = false;
+await api.generateVoiceBatch({ lineId: "s01-l001" });
+await new Promise((resolve) => setImmediate(resolve));
+context.confirmResponse = true;
+assert(JSON.stringify([...api.getState().voiceBatchSelection]) === JSON.stringify(selectionBeforeSingle), "Per-line Re-record changed the global paid batch selection");
+
+console.log(JSON.stringify({ ok: true, requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, workflowStateUnchanged: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, exactAsrHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, consentIsolation: true }));
