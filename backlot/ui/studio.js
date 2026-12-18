@@ -814,8 +814,11 @@ function projectContextCard() {
       el("span", { class: "chip" },
         `${competitorSnapshots} snapshot${competitorSnapshots === 1 ? "" : "s"}`),
       latestSnapshot
-        ? el("span", { class: "chip" },
-          `latest snapshot: ${latestSnapshot.competitor}${latestSnapshot.at ? ` · ${latestSnapshot.at}` : ""}`)
+        ? el("span", {
+          class: "chip",
+          title: `Latest snapshot: ${latestSnapshot.competitor}${latestSnapshot.at ? ` · ${latestSnapshot.at}` : ""}`,
+          "aria-label": `Latest snapshot: ${latestSnapshot.competitor}${latestSnapshot.at ? ` · ${latestSnapshot.at}` : ""}`,
+        }, `latest snapshot: ${latestSnapshot.competitor}${latestSnapshot.at ? ` · ${latestSnapshot.at}` : ""}`)
         : null),
     el("p", { class: "studio-muted" },
       "Channel and competitor snapshots are project-local copies; the research and proposal steps read them as context. " +
@@ -903,13 +906,13 @@ function renderOverview() {
   return el("div", { class: "studio-stack" },
     el("div", { class: "studio-hero" },
       el("div", { class: "studio-eyebrow" }, "LIVE WORKFLOW"),
-      el("h2", {}, (boardState && boardState.title) || projectId),
+      el("h2", {}, "Workflow overview"),
       el("div", { class: "studio-pills" },
         el("span", { class: "chip" },
           aggregate.pipelineLabel || (boardState && boardState.pipeline.pipeline_type) || "unknown"),
         el("span", { class: "chip" }, `${done} of ${stages.length} steps complete`),
         aggregate.activeStage
-          ? el("span", { class: "chip" }, `Current: ${aggregate.activeStage.replace(/_/g, " ")}`)
+          ? el("span", { class: "chip" }, `Current: ${workspaceStages().find((stage) => stage.name === aggregate.activeStage)?.label || aggregate.activeStage.replace(/_/g, " ")}`)
           : null,
         el("span", { class: "chip" },
           `updated ${boardState && boardState.last_activity ? new Date(boardState.last_activity * 1000).toLocaleString() : "—"}`)),
@@ -2803,7 +2806,8 @@ function renderProjectHeader() {
   if (cost) {
     const spent = boardState.cost.total_spent_usd ?? 0;
     const budget = spent + (boardState.cost.budget_remaining_usd ?? 0);
-    const hasBudget = boardState.cost.budget_remaining_usd != null;
+    const hasBudget = boardState.cost.budget_remaining_usd != null
+      && budget > 0;
     const pct = hasBudget && budget > 0 ? Math.min(100, (spent / budget) * 100) : 0;
     cost.append(el("div", { class: "nums" }, el("b", {}, fmtMoney(spent)),
       hasBudget ? el("span", {}, ` / ${fmtMoney(budget)}`) : ""));

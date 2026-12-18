@@ -78,7 +78,8 @@ function renderSlate(s) {
   if (s.cost) {
     const spent = s.cost.total_spent_usd ?? 0;
     const budget = spent + (s.cost.budget_remaining_usd ?? 0);
-    const hasBudget = s.cost.budget_remaining_usd != null;
+    const hasBudget = s.cost.budget_remaining_usd != null
+      && budget > 0;
     const pct = hasBudget && budget > 0 ? Math.min(100, (spent / budget) * 100) : 0;
     cost.append(el("div", { class: "nums" }, el("b", {}, fmtMoney(spent)),
       hasBudget ? el("span", {}, ` / ${fmtMoney(budget)}`) : ""));
@@ -87,7 +88,7 @@ function renderSlate(s) {
         class: pct > 90 ? "crit" : pct > 75 ? "warn" : "", style: `width:${pct}%`,
       })));
     }
-    cost.append(el("div", { class: "label" }, "generation spend"));
+    cost.append(el("div", { class: "label" }, hasBudget ? "generation spend" : "no budget set"));
   }
 
   return el("header", { class: "slate" },
@@ -115,8 +116,12 @@ function renderProjectNav(s) {
 // stage rail
 // ---------------------------------------------------------------------------
 
-function stageSub(st) {
-  if (st.status === "awaiting_human") return "awaiting your approval\nreply in chat to continue";
+function stageSub(st, s) {
+  if (st.status === "awaiting_human") {
+    return s.pipeline?.pipeline_type === "openmontage-studio"
+      ? "awaiting your review\nopen Studio to decide"
+      : "awaiting your approval\nreply in chat to continue";
+  }
   if (st.status === "in_progress" && st.stalled) {
     return `stalled? no activity for ${st.stalled_minutes}m\nask the agent for status`;
   }
@@ -136,24 +141,32 @@ function stageSub(st) {
 
 function renderRail(s) {
   const rail = el("nav", { class: "rail" });
-  let pendingIndex = 1;
-  for (const st of s.stages) {
+  for (const [index, st] of s.stages.entries()) {
     const cls = st.status === "completed" ? "done"
       : st.status === "in_progress" ? (st.stalled ? "active stalled" : "active")
       : st.status === "awaiting_human" ? "await"
       : st.status === "failed" ? "failed" : "";
-    const icon = STAGE_ICONS[st.status] || String(pendingIndex);
-    if (!STAGE_ICONS[st.status]) pendingIndex += 1;
+    const icon = STAGE_ICONS[st.status] || String(index + 1);
     const node = el("div", {
       class: `stage ${cls}${selectedStage === st.name ? " selected" : ""}${st.undeclared ? " undeclared" : ""}`,
-      title: st.undeclared ? `"${st.name}" ran but isn't declared by this pipeline's manifest` : null,
+      title: st.undeclared ? `"${humanize(st.name)}" ran but isn't declared by this pipeline's manifest` : null,
+      role: "button",
+      tabindex: "0",
+      "aria-pressed": selectedStage === st.name ? "true" : "false",
+      "aria-label": `${humanize(st.name)} stage${st.status ? `, ${humanize(st.status)}` : ""}`,
       onclick: () => toggleDrawer(st.name),
+      onkeydown: (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          toggleDrawer(st.name);
+        }
+      },
     },
       el("span", { class: "line" }),
       el("span", { class: "node" }, icon),
-      el("span", { class: "name" }, st.name),
+      el("span", { class: "name" }, humanize(st.name)),
       el("span", { class: "sub", style: "white-space:pre-line" },
-        st.undeclared ? `${stageSub(st)}\nunlisted`.trim() : stageSub(st)),
+        st.undeclared ? `${stageSub(st, s)}\nunlisted`.trim() : stageSub(st, s)),
     );
     rail.append(node);
   }
@@ -495,6 +508,7 @@ function renderApprovalReview(s) {
   const nextStage = stageIndex >= 0 ? s.stages[stageIndex + 1] : null;
   const review = awaiting.review || {};
   const reviewSummary = reviewSummaryText(review);
+  const studioPipeline = s.pipeline?.pipeline_type === "openmontage-studio";
 
   const artifacts = entries.map(([name, artifact]) => el("article", {
     class: "approval-artifact",
@@ -519,7 +533,9 @@ function renderApprovalReview(s) {
       el("div", {},
         el("div", { class: "approval-eyebrow" }, "REVIEW GATE"),
         el("h2", {}, `${humanize(awaiting.name)} is ready for your review`),
-        el("p", {}, "Review the artifact here, then reply in chat or open Studio to record the decision."),
+        el("p", {}, studioPipeline
+          ? "Review the artifact here, then open Studio to record your decision."
+          : "Review the artifact here, then reply in chat or open Studio to record the decision."),
       ),
       el("div", { class: "approval-review-actions" },
         el("span", { class: "approval-status" }, "PENDING APPROVAL"),
@@ -890,10 +906,11 @@ function renderNoState(s) {
 function renderAwaitingNotice(s) {
   const awaiting = s.stages.find((x) => x.status === "awaiting_human");
   if (!awaiting) return null;
+  if (s.pipeline?.pipeline_type === "openmontage-studio") return null;
   return el("div", { class: "notice" },
     el("span", { style: "font-size:calc(16px * var(--fs-scale))" }, "◈"),
     el("span", {},
-      el("b", {}, `The ${awaiting.name} stage is waiting for your review. `),
+      el("b", {}, `The ${humanize(awaiting.name)} stage is waiting for your review. `),
       "The agent is paused at this gate — approve or request changes ",
       el("a", { href: `/studio/${encodedProjectId}` }, "in Studio"), ", or reply ",
       el("b", {}, "in chat"), "."));

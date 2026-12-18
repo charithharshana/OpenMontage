@@ -534,6 +534,7 @@ aside .panel:nth-of-type(1) { animation-delay: .32s } aside .panel:nth-of-type(2
   letter-spacing: 0.05em; color: var(--text-3);
 }
 .stage .sub { font-size: calc(10.5px * var(--fs-scale)); color: var(--text-3); margin-top: 3px; text-align: center; max-width: 150px; }
+.stage:focus-visible { outline: 2px solid var(--blue); outline-offset: 4px; border-radius: 6px; }
 
 .stage.done .node { background: var(--surface-3); border-color: #3a3a42; color: var(--green); }
 .stage.done .line { background: #3a3a42; }
@@ -1077,7 +1078,7 @@ body:not(.first) .approval-review { animation: none; }
 
 /* responsive project board */
 @media (max-width: 900px) {
-  .wrap { max-width: none; width: 100%; padding: 0 18px 64px; overflow-x: clip; }
+  .wrap { max-width: none; width: 100%; padding: 0 18px 64px; }
   .slate { flex-wrap: wrap; align-items: flex-start; gap: 10px 12px; }
   .slate > div:nth-child(2), .slate > div.slate-id { min-width: 0; flex: 1 1 240px; }
   .slate h1 { overflow-wrap: anywhere; }
@@ -1094,9 +1095,9 @@ body:not(.first) .approval-review { animation: none; }
     padding: 18px 0 16px;
     scrollbar-width: thin;
   }
-  .stage { flex: 0 0 82px; }
-  .stage .name { font-size: calc(10px * var(--fs-scale)); max-width: 76px; overflow-wrap: anywhere; text-align: center; }
-  .stage .sub { max-width: 76px; font-size: calc(9.5px * var(--fs-scale)); }
+  .stage { flex: 0 0 96px; }
+  .stage .name { font-size: calc(10px * var(--fs-scale)); max-width: 88px; overflow-wrap: normal; word-break: normal; hyphens: none; text-align: center; }
+  .stage .sub { max-width: 88px; font-size: calc(9.5px * var(--fs-scale)); overflow-wrap: anywhere; }
 
   .board { display: block; }
   .main-col, aside { width: 100%; min-width: 0; }
@@ -1118,6 +1119,9 @@ body:not(.first) .approval-review { animation: none; }
   .section-title { flex-wrap: wrap; }
   .section-title .meta { margin-left: 0; }
   .approval-review-head { flex-wrap: wrap; gap: 12px; }
+  .replay-bar { flex-wrap: wrap; gap: 8px 10px; }
+  .replay-bar input[type=range] { flex-basis: 100%; order: 3; }
+  .replay-bar .rp-time { min-width: 0; margin-left: auto; }
 }
 
 @media (max-width: 520px) {
@@ -1138,8 +1142,9 @@ body:not(.first) .approval-review { animation: none; }
   .lib-action { flex: 1 1 0; padding: 8px 9px; }
 
   .rail { margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
-  .stage { flex-basis: 74px; }
-  .stage .name, .stage .sub { max-width: 68px; }
+  .stage { flex-basis: 88px; }
+  .stage .name { max-width: 82px; }
+  .stage .sub { max-width: 82px; }
 
   .script-card {
     padding: 24px 20px 28px;

@@ -78,6 +78,31 @@ def _openmontage_script_gate(project: Path) -> dict:
     return script
 
 
+def test_completed_ungated_research_does_not_require_studio_approval(tmp_path):
+    project = tmp_path / "film"
+    _write_json(project / "project.json", {
+        "project_id": project.name,
+        "pipeline_type": "openmontage-studio",
+        "title": "Film",
+    })
+    write_checkpoint(
+        project.parent, project.name, "research", "completed",
+        {"research_brief": sample_artifact("research_brief")},
+        pipeline_type="openmontage-studio",
+    )
+
+    progress = studio.get_progress(project)
+    research = next(stage for stage in progress["stages"] if stage["name"] == "research")
+
+    assert research["gate"] is False
+    assert research["completed"] is True
+    assert research["approved"] is True
+    assert research["approval_status"] == "not_required"
+    assert research["awaiting_review"] is False
+    assert progress["awaiting_human_stage"] is None
+    assert progress["active_stage"] == "proposal"
+
+
 def test_studio_javascript_parses() -> None:
     source = (REPO_ROOT / "backlot" / "ui" / "studio.js").read_text(encoding="utf-8")
     result = subprocess.run(

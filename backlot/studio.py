@@ -3946,14 +3946,18 @@ def get_progress(project_dir: Path) -> dict:
         )
         # Authorization: only a current receipt authorizes downstream work.
         # Legacy receiptless approvals are displayed but do not authorize.
+        stage_gated = bool(stage_def.get("gated"))
         approved = completed and (
-            approval_is_current(project_dir, name, checkpoint)
+            not stage_gated
+            or approval_is_current(project_dir, name, checkpoint)
             if pipeline_type == "openmontage-studio"
             else bool(isinstance(checkpoint, dict) and checkpoint.get("human_approved"))
         )
         optional_not_selected = checkpoint_metadata.get("optional_branch") == "not_selected" and completed
         if optional_not_selected:
             approval_status = "not_selected"
+        elif completed and not stage_gated:
+            approval_status = "not_required"
         elif approved:
             approval_status = "approved" if receipt_current else "legacy"
         elif legacy_approval:
@@ -4003,8 +4007,8 @@ def get_progress(project_dir: Path) -> dict:
             "half": _stage_half(name),
             # ``gate`` is the manifest's human_approval_default; ``gated`` is
             # kept as the field name the board's stage rail already uses.
-            "gate": bool(stage_def.get("gated")),
-            "gated": bool(stage_def.get("gated")),
+            "gate": stage_gated,
+            "gated": stage_gated,
             "status": status,
             "completed": completed,
             "approved": approved,
