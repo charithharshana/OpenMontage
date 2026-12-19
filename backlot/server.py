@@ -13,7 +13,6 @@ raw file writes.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
 import time
@@ -26,7 +25,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from backlot import local_guard
+from backlot import BUILD_HEADER, local_guard, server_identity, source_build_id
 from backlot.state import (
     PROJECTS_DIR,
     REPO_ROOT,
@@ -35,6 +34,7 @@ from backlot.state import (
     series_from_disk,
     summarize_project,
 )
+from lib.paths import EXPORTS_DIR
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
 THUMB_CACHE_DIR = REPO_ROOT / ".backlot" / "thumbs"
@@ -48,9 +48,7 @@ STUDIO_CAPABILITY = "renderer-approval-v1"
 
 
 def studio_scope() -> str:
-    install = os.path.normcase(str(REPO_ROOT.resolve()))
-    projects = os.path.normcase(str(PROJECTS_DIR.resolve()))
-    return hashlib.sha256(f"{install}\0{projects}".encode("utf-8")).hexdigest()
+    return server_identity(REPO_ROOT, PROJECTS_DIR, EXPORTS_DIR)
 
 
 def _ui_html(name: str, assets: tuple[str, ...]) -> HTMLResponse:
@@ -186,15 +184,16 @@ async def _lifespan(app: FastAPI):
             await task
 
 
-def create_app() -> FastAPI:
+def create_app(build_id: str | None = None) -> FastAPI:
     app = FastAPI(title="Backlot", docs_url=None, redoc_url=None, lifespan=_lifespan)
 
     # ---- API ----------------------------------------------------------
 
     @app.get("/api/health")
-    async def health(response: Response) -> dict:
+    async def health(response: Response, request: Request) -> dict:
         response.headers["X-Backlot-Studio"] = STUDIO_CAPABILITY
         response.headers["X-Backlot-Scope"] = studio_scope()
+        response.headers[BUILD_HEADER] = request.app.state.source_build_id
         return {"ok": True, "app": "backlot"}
 
     @app.get("/api/projects")
@@ -345,6 +344,7 @@ def create_app() -> FastAPI:
     app.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"], www_redirect=False,
     )
+    app.state.source_build_id = build_id or source_build_id()
     return app
 
 
