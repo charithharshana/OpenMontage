@@ -31,6 +31,8 @@ class Node {
     this.dataset = {};
     this.value = "";
     this.disabled = false;
+    this.hidden = false;
+    this.open = false;
     this.isConnected = true;
     this._innerHTML = "";
   }
@@ -155,6 +157,7 @@ const document = {
     return [...new Set(roots.flatMap((root) => root.matches(selector) ? [root, ...root.querySelectorAll(selector)] : root.querySelectorAll(selector)))];
   },
   createElement(tag) { return new Node(tag); },
+  createElementNS(_namespace, tag) { return new Node(tag); },
   createTextNode(text) { return new Node("", text); },
   createDocumentFragment() { return new Node("fragment"); },
   addEventListener() {},
@@ -249,10 +252,11 @@ const context = {
       sections: [{ section_id: "s01", translated_text: "Ephemeral reading aid." }],
     };
     if (String(url).endsWith("/narration/voices")) payload = { voices: [{ id: "clone_123", name: "Narrator" }, { id: "clone_456", name: "Aaron Ralby" }], default_voice_id: "clone_456" };
+    if (String(url).includes("/narration/translation-models")) payload = { provider: "a6", available: true, models: [{ id: "test-model", name: "A6 Test Model" }, { id: "second-model", name: "A6 Second Model" }], default_model: "test-model", default_language: "si", default_language_name: "Sinhala" };
     if (String(url).endsWith("/narration/translate") && options.method === "POST") payload = {
       saved: false, review_required: true, expected_digest: JSON.parse(options.body).expected_digest,
-      source_language: "en", target_language: "si", provider: "a6", model: "test-model", cost_status: "unquoted",
-      lines: JSON.parse(options.body).line_ids.map((lineId) => ({ line_id: lineId, source_text: "Source", translated_text: `A6 ${lineId}` })),
+      source_language: "en", target_language: JSON.parse(options.body).target_language, provider: "a6", model: JSON.parse(options.body).model, cost_status: "unquoted",
+      lines: JSON.parse(options.body).line_ids.map((lineId) => ({ line_id: lineId, source_text: "Source", translated_text: `A6 ${lineId}`, translated_text_sha256: "a".repeat(64) })),
     };
     if (String(url).endsWith("/narration/consent-plan") && options.method === "POST") {
       const body = JSON.parse(options.body);
@@ -284,7 +288,7 @@ const root = path.resolve(here, "../..");
 const libSource = fs.readFileSync(path.join(root, "backlot/ui/lib.js"), "utf8").replace(/export\s+/g, "");
 const studioSource = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
   .replace('import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";', "");
-vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, translateProductionNarration, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, recoveryCommand, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, narrationVoiceSample, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationVoiceSaving, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
+vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, closeNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, saveNarration, translateProductionNarration, loadNarrationTranslationModels, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, recoveryCommand, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, selectedNarrationTranslationModel, narrationTranslationModels, narrationVoiceSample, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationVoiceSaving, narrationStudioOpen, narrationBodyOverflow, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
 await new Promise((resolve) => setImmediate(resolve));
 
 const api = context.__studioTest;
@@ -369,14 +373,81 @@ const workbenchState = api.getState();
 assert(workbenchState.narrationAudioLanguage === "source", "Production workbench did not default to source audio after reading preview");
 const audioLanguage = elements.modal.querySelectorAll("select").find((node) => node.getAttribute("aria-label") === "Production narration audio language");
 assert(audioLanguage && audioLanguage.value === "source", "Production audio-language selector is not explicitly source");
-const productionLanguage = elements.modal.querySelectorAll("input").find((node) => node.getAttribute("aria-label") === "Production narration language");
-assert(productionLanguage && !productionLanguage.disabled, "Production target language must be selectable for one-click A6 translation");
+const productionLanguage = elements.modal.querySelectorAll("select").find((node) => node.getAttribute("aria-label") === "Target language");
+assert(productionLanguage && !productionLanguage.disabled && productionLanguage.value === "si", "New production sessions must default to canonical Sinhala without a saved target language");
+assert(productionLanguage.textContent === "Sinhala" && !productionLanguage.textContent.includes("si"), "Target language must display Sinhala instead of raw si");
+assert(api.getState().narration.target_language === "", "Sinhala session default must not mutate the saved narration");
+const translationModelPicker = elements.modal.querySelector('[aria-label="A6 translation model"]');
+assert(translationModelPicker && translationModelPicker.value === "test-model", "Live A6 model catalog did not populate the visible model selector");
+const refreshModelsButton = elements.modal.querySelector("[data-narration-refresh-models]");
+assert(refreshModelsButton, "Refresh models control is missing");
+const modelRequestsBeforeRefresh = requests.filter((request) => String(request.url).includes("/narration/translation-models")).length;
+await refreshModelsButton.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(requests.filter((request) => String(request.url).includes("/narration/translation-models?refresh=true")).length === 1, "Refresh models did not bypass the loaded catalog");
+assert(requests.filter((request) => String(request.url).includes("/narration/translation-models")).length === modelRequestsBeforeRefresh + 1, "Refresh models made duplicate catalog requests");
+translationModelPicker.value = "second-model";
+await translationModelPicker.dispatch("change");
+assert(api.getState().selectedNarrationTranslationModel === "second-model", "Model selector did not update the next translation model");
+translationModelPicker.value = "test-model";
+await translationModelPicker.dispatch("change");
+assert(elements.modal.querySelector("#narration-compare-title").textContent === "English / Sinhala lines", "Compose-style bilingual heading is missing");
 assert(elements.modal.querySelector("[data-narration-translate]"), "One-click production translation action is missing");
+assert(elements.modal.querySelector(".narration-studio-dialog").tagName === "DETAILS" && elements.modal.querySelector(".narration-studio-dialog").hasAttribute("open"), "Local narration must be an expanded disclosure");
+assert(elements.modal.querySelector(".narration-studio-heading h2").textContent === "Local narration", "Local narration header is missing");
+assert(!elements.modal.querySelector(".narration-review").open && !elements.modal.querySelector(".narration-utility").open, "Compose disclosures must start collapsed");
+assert(elements.modal.querySelector(".narration-review-title").textContent === "Takes and transcripts", "Takes disclosure label must match the reference");
+assert(elements.modal.querySelector(".narration-review-summary").textContent === "No generated lines yet.", "Empty takes summary must match the reference");
+assert(elements.modal.querySelector(".narration-record").querySelector("summary").textContent.includes("AI narration"), "AI narration disclosure label is missing");
+assert(elements.modal.querySelector(".narration-record-summary").getAttribute("role") === "status", "AI narration status must be exposed separately");
+assert(elements.modal.querySelector(".narration-project-count").getAttribute("data-state") === "ready" && elements.modal.querySelector(".narration-project-count").textContent === "1 project", "Project status must reflect the loaded project");
+assert(elements.modal.querySelector(".narration-utility-meta").textContent.startsWith("film ·"), "Project settings must display the canonical project ID");
+assert(!elements.modal.querySelector("[data-narration-save]").classList.contains("primary"), "Idle Save lines must not use enabled primary styling");
+const dialogChildren = elements.modal.querySelector(".narration-dialog-content").childNodes;
+assert(dialogChildren.findIndex((node) => node.classList?.contains("narration-review")) < dialogChildren.findIndex((node) => node.classList?.contains("narration-utility")), "Takes and transcripts must appear before Project settings");
+assert(elements.modal.querySelector(".narration-record") && !elements.modal.querySelector(".narration-record").open, "AI narration disclosure must be present and collapsed like the reference");
+assert(elements.modal.querySelector(".narration-record-body [data-narration-generate-batch]"), "AI narration disclosure must retain explicit paid generation controls");
+assert(elements.modal.querySelector("[data-narration-compare-status]").classList.contains("narration-sr-only"), "Compose count/duration status must be screen-reader-only like the reference");
+assert(elements.modal.querySelector("[data-narration-compare-status]").textContent.includes("1 line · ~"), "Compose line count and estimated duration status is missing");
+assert(document.body.style.overflow === "hidden" && api.getState().narrationBodyOverflow === "", "Opening narration did not preserve the original body overflow");
+await api.openNarrationStudio();
+assert(api.getState().narrationBodyOverflow === "", "Rerendering narration overwrote the saved body overflow");
+api.closeNarrationStudio();
+assert(document.body.style.overflow === "" && !api.getState().narrationStudioOpen, "Closing narration did not restore body scrolling");
+await api.openNarrationStudio();
+await new Promise((resolve) => setImmediate(resolve));
 const workbenchButtons = elements.modal.querySelectorAll("button").map((button) => button.textContent);
 assert(!workbenchButtons.some((label) => /save.*translation/i.test(label)), "Source-audio workbench exposes production translation save");
 assert(JSON.stringify(api.getState().narration) === narrationBeforeTranslation, "Opening production workbench after reading preview mutated narration");
 assert(api.getState().selectedNarrationVoiceId === "", "Backend default voice was silently selected without canonical approval");
 assert(elements.modal.querySelector("[data-narration-voice-status]").textContent.includes("No canonical AI33 voice"), "Missing canonical voice is not visible");
+const setupVoicePicker = elements.modal.querySelector(".narration-voice-select");
+const saveCanonicalVoice = elements.modal.querySelector("[data-narration-save-voice]");
+const translateProduction = elements.modal.querySelector("[data-narration-translate]");
+const generateProduction = elements.modal.querySelector("[data-narration-generate-batch]");
+assert(saveCanonicalVoice.disabled && !translateProduction.disabled, "Sinhala default and live model did not enable Translate while voice save correctly stayed disabled");
+setupVoicePicker.value = "clone_123";
+await setupVoicePicker.dispatch("change");
+productionLanguage.value = "si";
+await productionLanguage.dispatch("change");
+await new Promise((resolve) => setImmediate(resolve));
+assert(!saveCanonicalVoice.disabled, "Selecting a live voice did not enable Save canonical voice");
+assert(!elements.modal.querySelector("[data-narration-translate]").disabled, "Sinhala target and live model did not enable Translate");
+assert(!generateProduction.disabled, "Setup edits incorrectly disabled Generate before its click-time prerequisite guidance");
+audioLanguage.value = "translation";
+await audioLanguage.dispatch("change");
+await new Promise((resolve) => setImmediate(resolve));
+assert(!elements.modal.querySelector("[data-narration-generate-batch]").disabled, "Translated-audio setup with a target language incorrectly disabled Generate");
+api.setNarrationAudioLanguage("source");
+await api.openNarrationStudio();
+const resetSetupVoicePicker = elements.modal.querySelector(".narration-voice-select");
+const resetProductionLanguage = elements.modal.querySelector(".st-language-input");
+resetSetupVoicePicker.value = "";
+resetProductionLanguage.value = "si";
+await resetSetupVoicePicker.dispatch("change");
+await resetProductionLanguage.dispatch("change");
+assert(api.getState().selectedNarrationVoiceId === "", "Setup regression leaked a selected voice into later fixtures");
+assert(api.getState().narrationDraft.targetLanguage === "si", "Setup regression did not restore the Sinhala session default");
 
 const sourceTranscript = {
   available: true, language: "en", reviewed: false,
@@ -422,10 +493,36 @@ assert(api.getState().narration.voice_selection.voice_id === "clone_456", "Saved
 await api.translateProductionNarration();
 await new Promise((resolve) => setImmediate(resolve));
 const translationRequest = requests.find((request) => String(request.url).endsWith("/narration/translate"));
-assert(translationRequest && JSON.parse(translationRequest.options.body).paid_translation_consent.confirmed === true, "A6 production translation lacked explicit paid consent");
+const translationBody = JSON.parse(translationRequest.options.body);
+assert(translationRequest && translationBody.paid_translation_consent.confirmed === true, "A6 production translation lacked explicit paid consent");
+assert(translationBody.model === "test-model" && translationBody.paid_translation_consent.model === "test-model", "A6 POST or explicit consent omitted the selected model");
+assert(context.confirmations.some((message) => message.includes("Model: A6 Test Model (test-model)")), "Visible paid consent omitted the selected model identity");
+assert(api.getState().narrationDraft.translationProvenance.model === "test-model", "Unsaved A6 draft lost its model provenance");
+const provenanceModelPicker = elements.modal.querySelector('[aria-label="A6 translation model"]');
+provenanceModelPicker.value = "second-model";
+await provenanceModelPicker.dispatch("change");
+const requestsBeforeMismatchedSave = requests.filter((request) => request.options.method === "PUT" && String(request.url).match(/\/narration$/)).length;
+await api.saveNarration();
+await new Promise((resolve) => setImmediate(resolve));
+assert(requests.filter((request) => request.options.method === "PUT" && String(request.url).match(/\/narration$/)).length === requestsBeforeMismatchedSave, "Changed model allowed a narration save with stale A6 provenance");
+assert(api.getState().narrationDraft.translationProvenance === null, "Mismatched model provenance was not invalidated at save");
+provenanceModelPicker.value = "test-model";
+await provenanceModelPicker.dispatch("change");
+api.getState().narrationDraft.translationProvenance = { provider: "a6", model: "test-model", sourceDigest: api.getState().narrationDraft.digest, targetLanguage: "si", generatedTexts: { "s01-l001": "A6 s01-l001", "s01-l002": "A6 s01-l002" }, generatedTextHashes: { "s01-l001": "a".repeat(64), "s01-l002": "a".repeat(64) } };
 assert(api.getState().narrationAudioLanguage === "translation" && api.getState().narrationDraft.texts["s01-l002"] === "A6 s01-l002", "A6 result did not populate editable production cells");
 assert(api.getState().narrationDirty, "A6 draft was incorrectly treated as saved production translation");
 await api.openNarrationStudio();
+assert(elements.modal.querySelector("[data-narration-translation-provenance]").textContent.includes("test-model"), "Visible draft provenance omitted the A6 model");
+mockNarrationResponse = (url, options) => {
+  if (String(url).match(/\/narration$/) && options.method === "PUT") return { ...api.getState().narration, translation_provenance: JSON.parse(options.body).translation_provenance };
+  return null;
+};
+await api.saveNarration();
+await new Promise((resolve) => setImmediate(resolve));
+mockNarrationResponse = null;
+const narrationSave = requests.find((request) => request.options.method === "PUT" && String(request.url).match(/\/narration$/));
+assert(narrationSave && JSON.parse(narrationSave.options.body).translation_provenance.model === "test-model", "Saved translation provenance omitted the selected A6 model");
+assert(api.getState().narration.translation_provenance.model === "test-model", "Saved model provenance was not applied to narration state");
 await new Promise((resolve) => setImmediate(resolve));
 assert(elements.modal.querySelectorAll(".narration-line-card")[0].querySelector('[data-line-field="target"]').getAttribute("contenteditable") === "true", "A6 production cells are not editable");
 
@@ -436,13 +533,25 @@ await new Promise((resolve) => setImmediate(resolve));
 const rows = elements.modal.querySelectorAll(".narration-line-card");
 assert(rows.length === 2, "Narration workspace did not render every fixed line");
 assert(rows[0].querySelector('[data-line-field="source"]').getAttribute("aria-readonly") === "true", "Canonical source line is editable");
-assert(rows[0].querySelector('[data-line-field="target"]').getAttribute("aria-readonly") === "true", "Target line is editable while source audio is selected");
-assert(elements.modal.textContent.includes("en · read-only") && elements.modal.textContent.includes("si"), "Named source/target language headers are missing");
-assert(elements.modal.querySelector('[data-narration-summary]').textContent.includes("2 lines · 1 takes · 1 playable · 1 transcribed · 2 need attention"), "Aggregate takes/transcripts/attention summary is inaccurate");
-assert(rows[0].querySelector(".narration-line-status").textContent.includes("review transcript"), "Unreviewed ASR is not an attention item");
-assert(rows[1].querySelector(".narration-line-status").textContent.includes("no source take"), "Missing source take is not visible");
+assert(elements.modal.querySelector(".narration-rerecord").textContent === "Regenerate", "Existing take row lacks the Regenerate action");
+assert(rows[0].querySelector('[data-line-field="target"]').getAttribute("aria-readonly") === "false", "Target line is not editable while source audio is selected");
+assert(elements.modal.textContent.includes("English / Sinhala lines"), "Named English/Sinhala language headers are missing");
+assert(elements.modal.querySelector('[data-narration-detailed-summary]').textContent.includes("2 lines · 1 takes · 1 playable · 1 transcribed · 2 need attention"), "Aggregate takes/transcripts/attention summary is inaccurate");
+assert(elements.modal.querySelector(".narration-review-summary").textContent === "1 line · 1 playable · 1 transcribed · 2 need attention.", "Collapsed generated-line summary differs from the reference");
+const reviewDisclosure = elements.modal.querySelector(".narration-review");
+const collapsedReviewSummary = elements.modal.querySelector(".narration-review-summary").textContent;
+reviewDisclosure.open = true;
+await reviewDisclosure.dispatch("toggle");
+assert(elements.modal.querySelector(".narration-review-summary").textContent === collapsedReviewSummary && !elements.modal.querySelector(".narration-review-summary").hidden, "Expanded review must retain its visible generated-line summary");
+reviewDisclosure.open = false;
+await reviewDisclosure.dispatch("toggle");
+assert(elements.modal.querySelector(".narration-review-summary").textContent === collapsedReviewSummary && !elements.modal.querySelector(".narration-review-summary").hidden, "Collapsed review must retain the same summary");
+assert(elements.modal.querySelector('[data-review-line-id="s01-l001"]').textContent.includes("review transcript"), "Unreviewed ASR is not an attention item in Takes and transcripts");
+assert(elements.modal.querySelector('[data-review-line-id="s01-l002"]').textContent.includes("no source take"), "Missing source take is not visible in Takes and transcripts");
 assert(rows[0].textContent.includes("2.00 s"), "Take duration is not visible");
-assert(["Play", "Previous", "Next", "Restart", "Stop"].every((label) => elements.modal.querySelectorAll("button").some((button) => button.textContent === label)), "Global transport controls are incomplete");
+assert(rows[0].querySelector(".narration-line-duration").textContent === "2.00 s " && rows[0].querySelector(".narration-line-status").textContent === "Generated", "Generated row metadata differs from the reference");
+assert(rows[1].querySelector(".narration-line-duration").textContent === "— " && rows[1].querySelector(".narration-line-status").textContent === "Not generated", "Empty row metadata differs from the reference");
+assert(["Play", "Previous line", "Next line", "Restart", "Stop"].every((label) => elements.modal.querySelectorAll("button").some((button) => button.textContent === label)), "Global transport controls are incomplete");
 
 const playButton = elements.modal.querySelector("[data-narration-play]");
 await playButton.dispatch("click");
@@ -456,7 +565,7 @@ const sourceWords = rows[0].querySelector('[data-line-field="source"]').querySel
 const targetWords = rows[0].querySelector('[data-line-field="target"]').querySelectorAll("[data-word-index]");
 assert(sourceWords[0].classList.contains("is-word-active") && !sourceWords[1].classList.contains("is-word-active"), "ASR highlight is not bound to the exact current word");
 assert(targetWords.every((word) => !word.classList.contains("is-word-active")), "Source ASR proportionally highlighted translated text");
-const transcriptWords = rows[0].querySelector(".narration-follow").querySelectorAll("[data-word-index]");
+const transcriptWords = elements.modal.querySelector('[data-review-line-id="s01-l001"]').querySelector(".narration-follow").querySelectorAll("[data-word-index]");
 assert(transcriptWords[0].classList.contains("is-word-active") && !transcriptWords[1].classList.contains("is-word-active"), "Transcript segment highlighted every word instead of the current word");
 api.setPlayerTime(1.0);
 api.syncNarrationPlayback("s01-l001", narrationFixture.lines[0].takes[0]);
@@ -480,7 +589,7 @@ await new Promise((resolve) => setImmediate(resolve));
 const translationRows = elements.modal.querySelectorAll(".narration-line-card");
 assert(translationRows[0].querySelector('[data-line-field="target"]').getAttribute("contenteditable") === "true", "Target line is not editable in translated-audio mode");
 assert(api.getState().narrationTrackLineIds.length === 0, "Translated track incorrectly included source-only takes");
-assert(translationRows[0].querySelector(".narration-line-status").textContent.includes("no selected translated take"), "Source take incorrectly satisfies translated take status");
+assert(elements.modal.querySelector('[data-review-line-id="s01-l001"]').textContent.includes("no selected translated take"), "Source take incorrectly satisfies translated take status");
 const targetEditor = translationRows[1].querySelector('[data-line-field="target"]');
 targetEditor.textContent = "දෙවන පේළිය";
 targetEditor.dispatch("input");
@@ -537,7 +646,7 @@ assert(requests.length > reviewRequestsBefore, "Transcript review did not use th
 
 const emptyLine = api.getState().narration.lines[1];
 const emptyRecord = elements.modal.querySelectorAll(".narration-rerecord")[1];
-assert(emptyRecord.disabled, "Record is enabled without required translated text");
+assert(emptyRecord.disabled, "Generate is enabled without required translated text");
 api.setNarrationAudioLanguage("source");
 await api.openNarrationStudio();
 await new Promise((resolve) => setImmediate(resolve));
@@ -546,7 +655,7 @@ context.confirmResponse = false;
 await api.generateVoiceBatch({ lineId: "s01-l001" });
 await new Promise((resolve) => setImmediate(resolve));
 context.confirmResponse = true;
-assert(JSON.stringify([...api.getState().voiceBatchSelection]) === JSON.stringify(selectionBeforeSingle), "Per-line Re-record changed the global paid batch selection");
+assert(JSON.stringify([...api.getState().voiceBatchSelection]) === JSON.stringify(selectionBeforeSingle), "Per-line Regenerate changed the global paid batch selection");
 
 mockNarrationResponse = (url, options) => {
   if (String(url).endsWith("/narration/voice") && options.method === "PUT") {
@@ -572,6 +681,45 @@ assert(exactConfirmation && exactConfirmation.includes("Hello world") && exactCo
 assert(!api.getState().voiceBatchBusy, "Declined sample consent left the workbench busy");
 context.confirmResponse = true;
 mockNarrationResponse = null;
+
+const approvedNarration = {
+  ...api.getState().narration,
+  setup_locked: true,
+  setup_locked_reason: "Narration is approved; canonical setup changes require explicit canonical apply and a new review.",
+  revision_document: { doc_id: "narration_lines", latest_version: 3 },
+};
+api.applyNarration(approvedNarration, { preserveDraft: false });
+api.setSelectedNarrationVoice("clone_123");
+await api.openNarrationStudio();
+await new Promise((resolve) => setImmediate(resolve));
+const approvedSetup = elements.modal.querySelector("[data-narration-setup-locked]");
+assert(approvedSetup && approvedSetup.textContent.includes("canonical narration revision"), "Approved narration lacks an actionable canonical revision explanation");
+assert(elements.modal.querySelector("[data-narration-save-voice]").disabled, "Approved narration enabled canonical voice mutation");
+assert(elements.modal.querySelector("[data-narration-translate]").disabled, "Approved narration enabled translation preview");
+assert(elements.modal.querySelector(".narration-voice-select").disabled, "Approved narration enabled canonical voice selection");
+assert(elements.modal.querySelector(".st-language-input").disabled, "Approved narration enabled target language mutation");
+assert(!elements.modal.querySelector("[data-narration-generate-batch]").disabled, "Approval lock incorrectly removed separately consented generation");
+const revisionAction = approvedSetup.querySelector("[data-narration-revision-document]");
+assert(revisionAction, "Approved narration has no direct canonical revision action");
+const originalFetch = context.fetch;
+context.fetch = async (url, options = {}) => {
+  if (String(url).includes("/documents/narration_lines")) {
+    requests.push({ url, options });
+    return { ok: true, status: 200, statusText: "OK", json: async () => ({
+      doc_id: "narration_lines", title: "Narration", kind: "narration_lines", version: 3,
+      source: "# Narration revision", preview_html: "<h1>Narration revision</h1>", sha256: "d".repeat(64),
+      projection_status: "draft", versions: [{ version: 3, created_at: new Date().toISOString() }],
+    }) };
+  }
+  return { ok: true, status: 404, statusText: "Not Found", json: async () => ({ detail: "unexpected test request" }) };
+};
+await revisionAction.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(api.getState().tab === "documents" && api.getState().activeDoc?.doc_id === "narration_lines", "Canonical revision action did not open the narration document");
+assert(requests.some((request) => String(request.url).includes("/documents/narration_lines?version=3")), "Canonical revision action did not open the advertised version");
+api.applyNarration(narrationFixture, { preserveDraft: false });
+api.setSelectedNarrationVoice("");
+context.fetch = originalFetch;
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const decisionRequests = () => requests.filter((request) => String(request.url).includes("/decision"));
@@ -907,7 +1055,7 @@ assert(sourceOnlyInactivePanel.textContent.includes("Production narration was no
 assert(sourceOnlyInactivePanel.textContent.includes("Translation, AI33 generation, ASR, and approval are inactive"), "Source-only inactive capabilities are not explained");
 assert(sourceOnlyInactivePanel.querySelectorAll("button").length === 1 && sourceOnlyInactivePanel.querySelector("button").textContent === "Back to Workflow", "Source-only inactive panel exposes controls other than Back to Workflow");
 assert(!elements.view.textContent.includes("Open production narration workbench"), "Source-only mismatch exposed narration controls");
-assert(!elements.view.textContent.match(/Select production narration|prepare lines|Record|Re-record|Generate AI33|AI33 clone voice|Approve stage|Request changes/), "Source-only mismatch exposed production or paid controls");
+assert(!elements.view.textContent.match(/Select production narration|prepare lines|Record|Re-record|Regenerate|Generate AI33|AI33 clone voice|Approve stage|Request changes/), "Source-only mismatch exposed production or paid controls");
 assert(requests.filter((request) => String(request.url).includes("/narration")).length === narrationRequestsBeforeSourceOnly, "Source-only inactive navigation requested narration data or the AI33 voice catalog");
 
 api.applyAggregate(structuredClone(snapshot));

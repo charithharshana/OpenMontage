@@ -2358,6 +2358,20 @@ def save_narration_voice(project_dir: Path, payload: dict) -> dict:
     return result
 
 
+def _narration_revision_document(project_dir: Path) -> Optional[dict]:
+    checkpoint = _load_checkpoint_file(Path(project_dir), NARRATION_STAGE)
+    references = _documents_for_stage(
+        NARRATION_STAGE, checkpoint, _document_index(Path(project_dir))
+    )
+    if not references:
+        return None
+    latest = references[0]
+    return {
+        "doc_id": latest["doc_id"],
+        "latest_version": latest["latest_version"],
+    }
+
+
 def get_narration(project_dir: Path) -> dict:
     if _source_only_narration_selected(project_dir):
         return {
@@ -2374,17 +2388,29 @@ def get_narration(project_dir: Path) -> dict:
             "artifact_revision": "",
             "editable": False,
             "edit_blocked_reason": "production narration is not selected for this source-only film",
+            "setup_locked": False,
+            "setup_locked_reason": "",
+            "revision_document": None,
             "voice_selection": None,
         }
     artifact = _find_narration_artifact(project_dir)
     canonical = _narration_artifact_state(project_dir)
+    checkpoint = _load_checkpoint_file(project_dir, NARRATION_STAGE)
+    setup_locked = isinstance(checkpoint, dict) and checkpoint.get("human_approved") is True
     meta = {
         "artifact_path": canonical["path"],
         "artifact_present": canonical["present"],
         "artifact_digest": canonical["digest"],
         "artifact_revision": canonical["revision"],
+        "default_target_language": "si",
         "editable": canonical["editable"],
         "edit_blocked_reason": canonical["reason"],
+        "setup_locked": setup_locked,
+        "setup_locked_reason": (
+            "narration is approved; canonical setup changes require explicit canonical apply and a new review"
+            if setup_locked else ""
+        ),
+        "revision_document": _narration_revision_document(project_dir) if setup_locked else None,
     }
     if artifact is None:
         return {
@@ -2444,6 +2470,7 @@ def get_narration(project_dir: Path) -> dict:
         "title": _first_text(artifact.get("title")),
         "source_language": _first_text(artifact.get("source_language"), artifact.get("language")),
         "target_language": _first_text(artifact.get("target_language"), artifact.get("translation_language")),
+        "translation_provenance": (artifact.get("metadata") or {}).get("production_translation") if isinstance(artifact.get("metadata"), dict) else None,
         "updated_at": updated_at,
         "line_count": len(lines),
         "lines": lines,
@@ -2695,9 +2722,13 @@ def save_narration_translations(project_dir: Path, payload: dict) -> dict:
                 raise StudioError(422, "A6 translation provenance must match the rendered source revision")
             if translation_provenance.get("target_language") != target_language:
                 raise StudioError(422, "A6 translation provenance target language does not match the saved lines")
+            provenance_model = _clean_text(translation_provenance.get("model"), "model", 120, required=True)
+            if re.search(r"[\x00-\x1f\x7f]", provenance_model):
+                raise StudioError(422, "A6 translation provenance model is invalid")
             raw_provenance_lines = translation_provenance.get("lines")
-            if not isinstance(raw_provenance_lines, dict) or set(raw_provenance_lines) != {line_id for line_id, text in changes.items() if text}:
-                raise StudioError(422, "A6 provenance must cover every non-empty saved translation line")
+            changed_translation_ids = {line_id for line_id, text in changes.items() if text}
+            if not isinstance(raw_provenance_lines, dict) or set(raw_provenance_lines) != changed_translation_ids:
+                raise StudioError(422, "A6 provenance must cover every changed non-empty saved translation line")
             for line_id, item in raw_provenance_lines.items():
                 if line_id not in changes or not isinstance(item, dict):
                     raise StudioError(422, "A6 provenance contains an unknown line")
@@ -2721,7 +2752,7 @@ def save_narration_translations(project_dir: Path, payload: dict) -> dict:
         if isinstance(translation_provenance, dict):
             metadata = dict(artifact.get("metadata") or {})
             metadata["production_translation"] = {
-                "provider": "a6", "model": _clean_text(translation_provenance.get("model"), "model", 120),
+                "provider": "a6", "model": provenance_model,
                 "source_digest": expected, "target_language": target_language,
                 "reviewed_in_backlot": True, "saved_at": _now_iso(),
                 "line_ids": sorted(changes), "lines": provenance_lines,

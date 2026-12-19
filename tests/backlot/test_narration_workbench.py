@@ -190,7 +190,63 @@ def test_reviewed_a6_translation_preserves_generated_and_edited_lineage(tmp_path
     saved = json.loads((tmp_path / "artifacts" / "narration_lines.json").read_text(encoding="utf-8"))
     lineage = saved["metadata"]["production_translation"]["lines"]["s01-l001"]
     assert lineage["generated_text"] == generated and lineage["edited_in_backlot"] is True
+    assert saved["metadata"]["production_translation"]["model"] == "a6-test"
+    assert result["translation_provenance"]["model"] == "a6-test"
     assert result["lines"][0]["translated_text"] == edited
+
+
+def test_a6_translation_provenance_requires_the_selected_model(tmp_path):
+    (tmp_path / "artifacts").mkdir()
+    artifact = {"version": "1.0", "source_language": "en", "lines": [{"line_id": "s01-l001", "scene_id": "s01", "source_text": "Hello."}]}
+    (tmp_path / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
+    digest = studio.get_narration(tmp_path)["artifact_digest"]
+    generated = "A6 draft"
+    payload = {
+        "expected_digest": digest, "target_language": "si",
+        "lines": [{"line_id": "s01-l001", "translated_text": generated}],
+        "translation_provenance": {"provider": "a6", "model": "", "source_digest": digest, "target_language": "si", "lines": {
+            "s01-l001": {"generated_text": generated, "generated_text_sha256": studio._sha256(generated.encode("utf-8")), "edited_in_backlot": False},
+        }},
+    }
+    with pytest.raises(studio.StudioError, match="model"):
+        studio.save_narration_translations(tmp_path, payload)
+
+
+def test_narration_setup_lock_is_distinct_from_artifact_validity(tmp_path):
+    artifact = {"version": "1.0", "source_language": "en", "lines": [{"line_id": "s01-l001", "scene_id": "s01", "source_text": "Hello."}]}
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
+
+    unlocked = studio.get_narration(tmp_path)
+    assert unlocked["editable"] is True
+    assert unlocked["target_language"] == ""
+    assert unlocked["default_target_language"] == "si"
+    assert "target_language" not in artifact
+    assert unlocked["setup_locked"] is False
+    assert unlocked["setup_locked_reason"] == ""
+    assert unlocked["revision_document"] is None
+
+    studio.save_document(tmp_path, "narration_lines", {
+        "content": studio._artifact_markdown("narration_lines", artifact),
+        "title": "Narration", "kind": "narration_lines", "artifact": artifact,
+    })
+    checkpoint = {
+        "stage": "narration_lines", "status": "completed", "human_approved": True,
+        "timestamp": "2026-01-01T00:00:00Z", "artifacts": {"narration_lines": artifact},
+        "metadata": {},
+    }
+    (tmp_path / "checkpoint_narration_lines.json").write_text(json.dumps(checkpoint), encoding="utf-8")
+
+    locked = studio.get_narration(tmp_path)
+    assert locked["editable"] is True
+    assert locked["setup_locked"] is True
+    assert "canonical apply" in locked["setup_locked_reason"]
+    assert locked["revision_document"] == {"doc_id": "narration_lines", "latest_version": 1}
+    with pytest.raises(studio.StudioError, match="already approved"):
+        studio.save_narration_voice(tmp_path, {
+            "expected_digest": locked["artifact_digest"],
+            "voice_id": "clone_123", "voice_name": "Narrator",
+        })
 
 
 def test_voice_consent_plan_is_exact_and_single_use(tmp_path):

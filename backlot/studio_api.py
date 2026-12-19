@@ -734,6 +734,31 @@ async def narration_voice_save(project_id: str, request: Request) -> dict:
         raise _studio_error(exc) from exc
 
 
+@router.get("/{project_id}/narration/translation-models")
+async def narration_translation_models(project_id: str, request: Request, refresh: bool = False) -> dict:
+    _guard(request)
+    project_dir = _project_dir(project_id)
+    if studio._source_only_narration_selected(project_dir):
+        raise HTTPException(status_code=409, detail="production narration is not selected for this source-only film")
+    from tools.text.a6_llm import A6LLM
+
+    try:
+        models = await asyncio.to_thread(A6LLM().list_models, translation_only=True)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="A6 model catalog unavailable") from exc
+    if not models:
+        raise HTTPException(status_code=503, detail="No verified A6 translation model is available")
+    return {
+        "provider": "a6",
+        "available": True,
+        "models": models,
+        "default_model": models[0]["id"],
+        "default_language": "si",
+        "default_language_name": "Sinhala",
+        "refreshed": refresh,
+    }
+
+
 @router.post("/{project_id}/narration/translate")
 async def narration_translation_preview(project_id: str, request: Request) -> dict:
     _guard(request)
@@ -741,6 +766,7 @@ async def narration_translation_preview(project_id: str, request: Request) -> di
     payload = await _json_body(request, 32 * 1024)
     expected = payload.get("expected_digest")
     target = payload.get("target_language")
+    model = payload.get("model")
     consent = payload.get("paid_translation_consent")
     if not isinstance(consent, dict) or consent.get("confirmed") is not True:
         raise HTTPException(status_code=422, detail="explicit paid A6 translation consent is required")
@@ -749,14 +775,21 @@ async def narration_translation_preview(project_id: str, request: Request) -> di
     if not isinstance(target, str) or not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*|[A-Za-z][A-Za-z ]{1,31}(?: \([A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*\))?", target.strip()):
         raise HTTPException(status_code=422, detail="target_language must be a language tag or name")
     target = target.strip()
+    language_aliases = {"sinhala": "si", "english": "en"}
+    target = language_aliases.get(target.lower(), target)
+    if not isinstance(model, str) or not model.strip() or len(model.strip()) > 120 or re.search(r"[\x00-\x1f\x7f]", model):
+        raise HTTPException(status_code=422, detail="model must be a selected A6 chat model id")
+    model = model.strip()
     try:
         current = await _run(studio.get_narration, project_dir)
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
-    if not current.get("editable") or expected != current.get("artifact_digest"):
+    if not current.get("editable") or current.get("setup_locked"):
+        raise HTTPException(status_code=409, detail="narration revision changed or is approved; reload an editable revision before translation")
+    if expected != current.get("artifact_digest"):
         raise HTTPException(status_code=409, detail="narration revision changed; reload before translation")
-    if consent.get("expected_digest") != expected or consent.get("target_language") != target:
-        raise HTTPException(status_code=409, detail="translation consent does not match this narration revision and target language")
+    if consent.get("expected_digest") != expected or consent.get("target_language") != target or consent.get("model") != model:
+        raise HTTPException(status_code=409, detail="translation consent does not match this narration revision, target language, and model")
     source_language = str(current.get("source_language") or "en")
     if source_language.lower() not in {"en", "en-us", "en-gb", "english"}:
         raise HTTPException(status_code=422, detail="one-click production translation currently requires English source text")
@@ -775,7 +808,15 @@ async def narration_translation_preview(project_id: str, request: Request) -> di
             raise HTTPException(status_code=422, detail=f"source text is missing or too long for {line_id}")
         request_lines.append({"line_id": line_id, "source_text": text})
     from tools.text.a6_llm import A6LLM
-    result = await asyncio.to_thread(A6LLM().execute, {
+    provider = A6LLM()
+    try:
+        catalog = await asyncio.to_thread(provider.list_models, translation_only=True)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="A6 model catalog unavailable; refresh models before translation") from exc
+    if model not in {item["id"] for item in catalog}:
+        raise HTTPException(status_code=422, detail="selected model is not in the live A6 chat catalog; refresh models")
+    result = await asyncio.to_thread(provider.execute, {
+        "model": model,
         "system_prompt": (
             "Translate production narration from English into the requested target language. "
             "Preserve line_id, proper names, quantities, meaning, and narration tone. Return only JSON "
@@ -805,7 +846,8 @@ async def narration_translation_preview(project_id: str, request: Request) -> di
     return {
         "saved": False, "review_required": True, "expected_digest": expected,
         "source_language": "en", "target_language": target,
-        "provider": "a6", "model": (result.data or {}).get("model") or "",
+        "provider": "a6", "model": model,
+        "returned_model": (result.data or {}).get("model") or model,
         "cost_status": "unquoted",
         "lines": [{"line_id": line["line_id"], "source_text": line["source_text"], "translated_text": by_id[line["line_id"]], "translated_text_sha256": studio._sha256(by_id[line["line_id"]].encode("utf-8"))} for line in request_lines],
     }

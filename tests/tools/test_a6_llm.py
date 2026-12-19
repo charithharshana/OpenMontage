@@ -23,6 +23,7 @@ from tools.text.a6_llm import (
     BASE_ENV,
     DEFAULT_CHAT_MODEL,
     ENDPOINT_PATH,
+    MODELS_ENDPOINT_PATH,
     MAX_TIMEOUT_SECONDS,
     MODEL_ENV,
     TOKEN_ENV,
@@ -32,7 +33,7 @@ from tools.text.llm_selector import LLMSelector
 
 TOKEN = "a6-test-token-123"
 MODEL = "a6-chat-test"
-ENDPOINT = "https://api.a6api.vip" + ENDPOINT_PATH
+ENDPOINT = "https://api.a6api.com" + ENDPOINT_PATH
 
 COMPLETION = {
     "id": "chatcmpl-test",
@@ -78,10 +79,10 @@ def fake_requests(monkeypatch):
     calls: list[dict[str, Any]] = []
     queue: list[Any] = []
 
-    def fake_post(url: str, **kwargs: Any):
-        calls.append({"url": url, **kwargs})
+    def fake_request(method: str, url: str, **kwargs: Any):
+        calls.append({"method": method, "url": url, **kwargs})
         if not queue:
-            raise AssertionError(f"Unexpected POST to {url}")
+            raise AssertionError(f"Unexpected {method} to {url}")
         item = queue.pop(0)
         if isinstance(item, BaseException):
             raise item
@@ -89,7 +90,8 @@ def fake_requests(monkeypatch):
 
     import requests
 
-    monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr(requests, "post", lambda url, **kwargs: fake_request("POST", url, **kwargs))
+    monkeypatch.setattr(requests, "get", lambda url, **kwargs: fake_request("GET", url, **kwargs))
     return SimpleNamespace(calls=calls, queue=queue)
 
 
@@ -282,6 +284,52 @@ class TestSelection:
 
 
 class TestRequestAndResult:
+    def test_lists_only_live_chat_models_without_exposing_the_token(self, fake_requests):
+        fake_requests.queue.append(FakeResponse({"data": [
+            {"id": "chat-one", "name": "Chat One", "supported_endpoint_types": ["openai"]},
+            {"id": "image-only", "supported_endpoint_types": ["image-generation"]},
+            {"id": "missing-endpoints"},
+            {"id": "chat-two", "supported_endpoint_types": "chat.completions"},
+        ]}))
+
+        models = A6LLM().list_models()
+
+        assert models == [{"id": "chat-one", "name": "Chat One"}, {"id": "chat-two", "name": "chat-two"}]
+        assert len(fake_requests.calls) == 1
+        call = fake_requests.calls[0]
+        assert call["method"] == "GET"
+        assert call["url"] == "https://api.a6api.com" + MODELS_ENDPOINT_PATH
+        assert call["allow_redirects"] is False
+        assert TOKEN not in str(models)
+
+    def test_translation_catalog_uses_the_ordered_allowlist(self, fake_requests):
+        fake_requests.queue.append(FakeResponse({"data": [
+            {"id": "deepseek-v4.1-flash-1017", "supported_endpoint_types": ["openai"]},
+            {"id": "gemini-3.8-flash", "supported_endpoint_types": ["chat"]},
+            {"id": "gemini-3.9-flash", "supported_endpoint_types": ["image-generation"]},
+            {"id": "gemini-3.7-flash", "supported_endpoint_types": ["chat.completions"]},
+            {"id": "not-allowed", "supported_endpoint_types": ["openai"]},
+        ]}))
+
+        models = A6LLM().list_models(translation_only=True)
+
+        assert models == [
+            {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"},
+            {"id": "gemini-3.7-flash", "name": "Gemini 3.7 Flash"},
+            {"id": "deepseek-v4.1-flash-1017", "name": "DeepSeek V4.1 Flash"},
+        ]
+        assert fake_requests.calls[0]["method"] == "GET"
+        assert fake_requests.calls[0]["allow_redirects"] is False
+
+    def test_translation_catalog_refuses_redirects(self, fake_requests):
+        fake_requests.queue.append(FakeResponse(status_code=302, text="moved", payload={}))
+
+        with pytest.raises(RuntimeError, match="HTTP 302"):
+            A6LLM().list_models(translation_only=True)
+
+        assert len(fake_requests.calls) == 1
+        assert fake_requests.calls[0]["allow_redirects"] is False
+
     def test_posts_one_chat_completion_with_bounded_timeout(self, fake_requests):
         fake_requests.queue.append(FakeResponse(COMPLETION))
 

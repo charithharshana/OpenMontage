@@ -190,6 +190,30 @@ class TestBacklotServerApi:
         assert response.status_code == 422
         assert "consent" in response.json()["detail"]
 
+    def test_narration_translation_model_catalog_is_live_and_read_only(self, client, projects_root, monkeypatch):
+        from tools.text.a6_llm import A6LLM
+
+        project = _make_project(projects_root, "film")
+        before = {path.relative_to(project): path.read_bytes() for path in project.rglob("*") if path.is_file()}
+        catalog_calls = []
+
+        def fake_catalog(self, *, translation_only=False):
+            catalog_calls.append(translation_only)
+            return [{"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"}]
+
+        monkeypatch.setattr(A6LLM, "list_models", fake_catalog)
+        response = client.get("/api/studio/film/narration/translation-models?refresh=true", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN})
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            "provider": "a6", "available": True,
+            "models": [{"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"}],
+            "default_model": "gemini-3.8-flash", "default_language": "si",
+            "default_language_name": "Sinhala", "refreshed": True,
+        }
+        assert catalog_calls == [True]
+        after = {path.relative_to(project): path.read_bytes() for path in project.rglob("*") if path.is_file()}
+        assert after == before
+
     def test_narration_translation_returns_unsaved_editable_draft(self, client, projects_root, monkeypatch):
         from tools.base_tool import ToolResult
         from tools.text.a6_llm import A6LLM
@@ -207,17 +231,70 @@ class TestBacklotServerApi:
             calls.append(payload)
             return ToolResult(success=True, data={"text": json.dumps({"translations": [{"line_id": "s01-l001", "translated_text": "ආයුබෝවන්"}]}), "model": "a6-test"})
 
+        monkeypatch.setattr(A6LLM, "list_models", lambda self, *, translation_only=False: [{"id": "a6-test", "name": "A6 Test"}])
         monkeypatch.setattr(A6LLM, "execute", fake_translate)
         response = client.post("/api/studio/film/narration/translate", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}, json={
-            "expected_digest": digest, "target_language": "si", "line_ids": ["s01-l001"],
-            "paid_translation_consent": {"confirmed": True, "provider": "a6", "operation": "narration_translation", "cost_acknowledged": True, "expected_digest": digest, "target_language": "si"},
+            "expected_digest": digest, "target_language": "si", "model": "a6-test", "line_ids": ["s01-l001"],
+            "paid_translation_consent": {"confirmed": True, "provider": "a6", "operation": "narration_translation", "cost_acknowledged": True, "expected_digest": digest, "target_language": "si", "model": "a6-test"},
         })
         assert response.status_code == 200, response.text
         result = response.json()
         assert result["saved"] is False and result["review_required"] is True
         assert result["lines"][0]["translated_text"] == "ආයුබෝවන්"
+        assert result["model"] == "a6-test"
         assert len(calls) == 1
+        assert calls[0]["model"] == "a6-test"
         assert (project / "artifacts" / "narration_lines.json").read_bytes() == before
+
+    def test_narration_translation_accepts_display_language_name_as_canonical_tag(self, client, projects_root, monkeypatch):
+        from tools.base_tool import ToolResult
+        from tools.text.a6_llm import A6LLM
+
+        project = _make_project(projects_root, "film")
+        narration = {"version": "1.0", "source_language": "en", "lines": [
+            {"line_id": "s01-l001", "scene_id": "s01", "source_text": "Hello world."},
+        ]}
+        _write_json(project / "artifacts" / "narration_lines.json", narration)
+        digest = client.get("/api/studio/film/narration", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}).json()["artifact_digest"]
+        calls = []
+
+        def fake_translate(self, payload):
+            calls.append(payload)
+            return ToolResult(success=True, data={"text": json.dumps({"translations": [{"line_id": "s01-l001", "translated_text": "ආයුබෝවන්"}]}), "model": "a6-test"})
+
+        monkeypatch.setattr(A6LLM, "list_models", lambda self, *, translation_only=False: [{"id": "a6-test", "name": "A6 Test"}])
+        monkeypatch.setattr(A6LLM, "execute", fake_translate)
+        response = client.post("/api/studio/film/narration/translate", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}, json={
+            "expected_digest": digest, "target_language": "Sinhala", "model": "a6-test", "line_ids": ["s01-l001"],
+            "paid_translation_consent": {"confirmed": True, "provider": "a6", "operation": "narration_translation", "cost_acknowledged": True, "expected_digest": digest, "target_language": "si", "model": "a6-test"},
+        })
+
+        assert response.status_code == 200, response.text
+        assert response.json()["target_language"] == "si"
+        assert json.loads(calls[0]["prompt"])["target_language"] == "si"
+
+    def test_narration_translation_rejects_model_mismatch_before_paid_post(self, client, projects_root, monkeypatch):
+        from tools.text.a6_llm import A6LLM
+
+        project = _make_project(projects_root, "film")
+        narration = {"version": "1.0", "source_language": "en", "lines": [
+            {"line_id": "s01-l001", "scene_id": "s01", "source_text": "Hello world."},
+        ]}
+        _write_json(project / "artifacts" / "narration_lines.json", narration)
+        digest = client.get("/api/studio/film/narration", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}).json()["artifact_digest"]
+        monkeypatch.setattr(A6LLM, "list_models", lambda self, *, translation_only=False: [{"id": "live-model", "name": "Live Model"}])
+        monkeypatch.setattr(A6LLM, "execute", lambda self, payload: pytest.fail("paid POST must not run for an unconsented or uncatalogued model"))
+        base = {
+            "expected_digest": digest, "target_language": "si", "model": "other-model", "line_ids": ["s01-l001"],
+            "paid_translation_consent": {"confirmed": True, "provider": "a6", "operation": "narration_translation", "cost_acknowledged": True, "expected_digest": digest, "target_language": "si", "model": "other-model"},
+        }
+        mismatch = client.post("/api/studio/film/narration/translate", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}, json={
+            **base, "paid_translation_consent": {**base["paid_translation_consent"], "model": "live-model"},
+        })
+        assert mismatch.status_code == 409
+        uncatalogued = client.post("/api/studio/film/narration/translate", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}, json=base)
+        assert uncatalogued.status_code == 422
+        assert "live A6 chat catalog" in uncatalogued.json()["detail"]
 
     def test_local_transcription_attaches_word_timing_to_the_take(self, client, projects_root, monkeypatch):
         from tools.base_tool import ToolResult

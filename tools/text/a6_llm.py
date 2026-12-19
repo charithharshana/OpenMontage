@@ -47,9 +47,21 @@ TOKEN_ENV = "A6_API"
 MODEL_ENV = "A6_CHAT_MODEL"
 BASE_ENV = "A6_LLM_BASE"
 
-DEFAULT_BASE_URL = "https://api.a6api.vip"
+DEFAULT_BASE_URL = "https://api.a6api.com"
 DEFAULT_CHAT_MODEL = "gpt-6.3-astra"
 ENDPOINT_PATH = "/v1/chat/completions"
+MODELS_ENDPOINT_PATH = "/v1/models"
+TRANSLATION_MODELS = (
+    ("gemini-3.9-flash", "Gemini 3.9 Flash"),
+    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+    ("gemini-3.7-flash", "Gemini 3.7 Flash"),
+    ("gemini-3.6-flash", "Gemini 3.6 Flash"),
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+    ("gemini-4-neon", "Gemini 4 Neon"),
+    ("gemini-4-carbon", "Gemini 4 Carbon"),
+    ("gemini-4-argon", "Gemini 4 Argon"),
+    ("deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash"),
+)
 DEFAULT_TIMEOUT_SECONDS = 30
 MAX_TIMEOUT_SECONDS = 60
 _REDACTED = "[redacted]"
@@ -235,6 +247,57 @@ class A6LLM(BaseTool):
         raise PriceQuoteRequired(
             "A6 chat pricing depends on the account and model; obtain a current quote"
         )
+
+    def list_models(self, *, translation_only: bool = False) -> list[dict]:
+        import requests
+
+        token = self._token()
+        if not token:
+            raise ValueError(self.install_instructions)
+        response = requests.get(
+            self._base_url() + MODELS_ENDPOINT_PATH,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            timeout=self._timeout({}),
+            allow_redirects=False,
+        )
+        if response.status_code >= 300:
+            raise RuntimeError(f"HTTP {response.status_code}")
+        try:
+            payload = response.json()
+        except Exception as exc:
+            raise ValueError("A6 gateway returned a non-JSON model catalog") from exc
+        catalog = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(catalog, list):
+            raise ValueError("A6 gateway returned an unexpected model catalog shape")
+        available = set()
+        models = []
+        for item in catalog:
+            if not isinstance(item, dict):
+                continue
+            model_id = item.get("id")
+            if not isinstance(model_id, str) or not model_id.strip():
+                continue
+            endpoint_types = item.get("supported_endpoint_types")
+            if isinstance(endpoint_types, str):
+                endpoint_types = [endpoint_types]
+            if not isinstance(endpoint_types, list) or not {
+                str(value).strip().lower() for value in endpoint_types
+            }.intersection({"openai", "chat", "chat.completions"}):
+                continue
+            model_id = model_id.strip()
+            available.add(model_id)
+            name = item.get("name")
+            models.append({
+                "id": model_id,
+                "name": name.strip() if isinstance(name, str) and name.strip() else model_id,
+            })
+        if translation_only:
+            return [
+                {"id": model_id, "name": name}
+                for model_id, name in TRANSLATION_MODELS
+                if model_id in available
+            ]
+        return models
 
     # ---- Execution ----
 
