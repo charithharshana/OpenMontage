@@ -56,6 +56,34 @@ def test_transcript_rejects_invalid_timing(tmp_path, segments):
         )
 
 
+def test_transcript_error_preserves_audio_and_successful_retry_clears_it(tmp_path):
+    take = studio.save_take(
+        tmp_path, "line-1", b"audio", "audio/wav", 1, "AI33", "en", "synthetic",
+        {"provider": "ai33"},
+    )["take"]
+    studio.select_take(tmp_path, "line-1", take["take_id"])
+
+    failed = studio.save_take_transcript_error(
+        tmp_path, "line-1", take["take_id"], "OSError: torch runtime unavailable"
+    )
+    saved = failed["takes"][0]
+    assert saved["selected"] is True
+    assert saved["media_path"]
+    assert saved["transcript"] is None
+    assert saved["transcript_error"] == "OSError: torch runtime unavailable"
+    assert saved["needs_transcript_review"] is True
+    assert (tmp_path / saved["media_path"]).is_file()
+
+    retried = studio.save_take_transcript(tmp_path, "line-1", take["take_id"], {
+        "language": "en", "duration_seconds": 1,
+        "segments": [{"start": 0, "end": 1, "text": "Hello", "words": [
+            {"word": "Hello", "start": 0, "end": 1},
+        ]}],
+    })
+    assert retried["takes"][0]["transcript_error"] is None
+    assert retried["takes"][0]["needs_transcript_review"] is True
+
+
 def test_approved_script_can_be_prepared_before_narration_stage(tmp_path):
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()

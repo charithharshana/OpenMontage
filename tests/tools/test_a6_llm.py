@@ -33,7 +33,7 @@ from tools.text.llm_selector import LLMSelector
 
 TOKEN = "a6-test-token-123"
 MODEL = "a6-chat-test"
-ENDPOINT = "https://api.a6api.com" + ENDPOINT_PATH
+ENDPOINT = "https://api.a6api.vip" + ENDPOINT_PATH
 
 COMPLETION = {
     "id": "chatcmpl-test",
@@ -298,7 +298,7 @@ class TestRequestAndResult:
         assert len(fake_requests.calls) == 1
         call = fake_requests.calls[0]
         assert call["method"] == "GET"
-        assert call["url"] == "https://api.a6api.com" + MODELS_ENDPOINT_PATH
+        assert call["url"] == "https://api.a6api.vip" + MODELS_ENDPOINT_PATH
         assert call["allow_redirects"] is False
         assert TOKEN not in str(models)
 

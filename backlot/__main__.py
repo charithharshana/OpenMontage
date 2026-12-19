@@ -680,6 +680,9 @@ def cmd_serve(port: int) -> int:
     except InvalidPort as exc:
         print(f"backlot: invalid serve port: {exc}")
         return 2
+    from lib.env_loader import load_env
+
+    load_env(REPO_ROOT)
     import uvicorn
 
     uvicorn.run("backlot.server:app", host="127.0.0.1", port=port, log_level="warning")

@@ -923,6 +923,31 @@ def test_invalid_serve_port_is_rejected_before_uvicorn(monkeypatch, capsys, port
     assert "invalid serve port" in capsys.readouterr().out
 
 
+def test_serve_loads_module_env_before_starting_uvicorn(monkeypatch, tmp_path):
+    events = []
+    env_root = tmp_path / "module"
+    env_root.mkdir()
+    (env_root / ".env").write_text(
+        "A6_API=from-module-env\nAI33_API=from-module-env\nA6_API_PRESET=from-module-env\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cli, "REPO_ROOT", env_root)
+    monkeypatch.setenv("A6_API", "from-process")
+    monkeypatch.delenv("AI33_API", raising=False)
+    monkeypatch.delenv("A6_API_PRESET", raising=False)
+
+    class FakeUvicorn:
+        @staticmethod
+        def run(*args, **kwargs):
+            events.append(("serve", os.environ.get("A6_API"), os.environ.get("AI33_API")))
+
+    monkeypatch.setitem(sys.modules, "uvicorn", FakeUvicorn())
+
+    assert cli.cmd_serve(4750) == 0
+    assert events == [("serve", "from-process", "from-module-env")]
+    assert os.environ["A6_API_PRESET"] == "from-module-env"
+
+
 def test_main_rejects_invalid_serve_port(monkeypatch, capsys):
     monkeypatch.setattr(cli, "cmd_serve", lambda port: 0)
 

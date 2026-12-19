@@ -214,6 +214,24 @@ class TestBacklotServerApi:
         after = {path.relative_to(project): path.read_bytes() for path in project.rglob("*") if path.is_file()}
         assert after == before
 
+    def test_narration_translation_model_catalog_reports_missing_configuration(self, client, projects_root, monkeypatch):
+        from tools.text.a6_llm import A6LLM, TOKEN_ENV
+
+        _make_project(projects_root, "film")
+        monkeypatch.delenv(TOKEN_ENV, raising=False)
+        monkeypatch.setattr(A6LLM, "list_models", lambda self, **kwargs: pytest.fail("catalog request must not run without A6_API"))
+
+        response = client.get(
+            "/api/studio/film/narration/translation-models",
+            headers={"X-Backlot-Token": local_guard.SESSION_TOKEN},
+        )
+
+        assert response.status_code == 503
+        detail = response.json()["detail"]
+        assert TOKEN_ENV in detail
+        assert ".env" in detail
+        assert "restart Backlot" in detail
+
     def test_narration_translation_returns_unsaved_editable_draft(self, client, projects_root, monkeypatch):
         from tools.base_tool import ToolResult
         from tools.text.a6_llm import A6LLM
@@ -417,6 +435,57 @@ class TestBacklotServerApi:
         assert selected["kind"] == "synthetic"
         assert selected["provenance"]["provider"] == "ai33"
         assert selected["transcript"]["segments"][0]["words"][0]["word"] == "හෙලෝ"
+
+    @pytest.mark.parametrize("failure_kind", ["oserror", "failed_result"])
+    def test_ai33_batch_selects_playable_take_when_transcription_fails(self, client, projects_root, monkeypatch, tmp_path, failure_kind):
+        from tools.audio.tts_selector import TTSSelector
+        from tools.analysis.transcriber import Transcriber
+        from tools.base_tool import ToolResult
+        from backlot import studio
+
+        project = _make_project(projects_root, "film")
+        artifact = {"version": "1.0", "source_language": "en", "lines": [
+            {"line_id": "s01-l001", "scene_id": "s01", "source_text": "Hello."},
+        ]}
+        digest, settings, sample = self._mock_ai33_sample(client, project, monkeypatch, tmp_path, artifact)
+        audio_file = tmp_path / f"voice-{failure_kind}.mp3"
+        audio_file.write_bytes(b"mock AI33 bytes")
+        monkeypatch.setattr(TTSSelector, "execute", lambda self, payload: ToolResult(success=True, data={
+            "output": str(audio_file), "voice_id": "clone_123", "voice_name": "Narrator",
+            "task_id": "task-1", "request_id": "request-1",
+        }))
+
+        def fail_transcription(self, payload):
+            if failure_kind == "oserror":
+                raise OSError("torch shared library could not be loaded")
+            return ToolResult(success=False, error="faster-whisper runtime unavailable")
+
+        monkeypatch.setattr(Transcriber, "execute", fail_transcription)
+        response = client.post("/api/studio/film/narration/voice-batch", headers={
+            "X-Backlot-Token": local_guard.SESSION_TOKEN,
+        }, json={"confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+                 "line_ids": ["s01-l001"], "expected_digest": digest,
+                 "generation_language": "source", "sample_approval": sample, "settings": settings,
+                 "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})
+
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert "failure" not in result and "stopped_after_failure" not in result
+        generated = result["generated"][0]["take"]
+        assert generated["media_path"]
+        assert generated["selected"] is True
+        assert generated["transcript"] is None
+        assert generated["needs_transcript_review"] is True
+        assert generated["transcript_error"]
+        assert (project / generated["media_path"]).is_file()
+
+        line = studio.get_narration(project)["lines"][0]
+        assert line["selected_take_id"] == generated["take_id"]
+        selected = next(take for take in line["takes"] if take["take_id"] == generated["take_id"])
+        assert selected["selected"] is True
+        assert selected["media_path"] == generated["media_path"]
+        assert selected["transcript_error"] == generated["transcript_error"]
+        assert selected["needs_transcript_review"] is True
 
     def test_ai33_batch_requires_exact_sample_settings_and_output_consent_before_provider(self, client, projects_root, monkeypatch):
         from tools.audio.ai33_tts import AI33TTS

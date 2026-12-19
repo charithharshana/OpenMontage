@@ -209,6 +209,8 @@ class MockAudio {
   }
 }
 let mockNarrationResponse = null;
+let mockTranslationGate = null;
+let mockTranslationError = null;
 let mockDecisionResponse = null;
 let mockDecisionError = null;
 let decisionGate = null;
@@ -222,9 +224,14 @@ const context = {
   },
   localStorage: { getItem() { return null; }, setItem() {} },
   sessionStorage: { getItem() { return null; }, setItem() {} },
-  window: { addEventListener() {}, confirm(message) { context.confirmations.push(String(message)); return context.confirmResponse !== false; } },
+  window: {
+    addEventListener() {},
+    confirm(message) { context.confirmations.push(String(message)); return context.confirmResponse !== false; },
+    alert(message) { context.alerts.push(String(message)); },
+  },
   confirmResponse: true,
   confirmations: [],
+  alerts: [],
   setTimeout(callback) { if (callback) setImmediate(callback); return 1; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
   URLSearchParams,
   Date,
@@ -253,11 +260,15 @@ const context = {
     };
     if (String(url).endsWith("/narration/voices")) payload = { voices: [{ id: "clone_123", name: "Narrator" }, { id: "clone_456", name: "Aaron Ralby" }], default_voice_id: "clone_456" };
     if (String(url).includes("/narration/translation-models")) payload = { provider: "a6", available: true, models: [{ id: "test-model", name: "A6 Test Model" }, { id: "second-model", name: "A6 Second Model" }], default_model: "test-model", default_language: "si", default_language_name: "Sinhala" };
-    if (String(url).endsWith("/narration/translate") && options.method === "POST") payload = {
-      saved: false, review_required: true, expected_digest: JSON.parse(options.body).expected_digest,
-      source_language: "en", target_language: JSON.parse(options.body).target_language, provider: "a6", model: JSON.parse(options.body).model, cost_status: "unquoted",
-      lines: JSON.parse(options.body).line_ids.map((lineId) => ({ line_id: lineId, source_text: "Source", translated_text: `A6 ${lineId}`, translated_text_sha256: "a".repeat(64) })),
-    };
+    if (String(url).endsWith("/narration/translate") && options.method === "POST") {
+      if (mockTranslationGate) await mockTranslationGate;
+      if (mockTranslationError) return { ok: false, status: 503, statusText: "Service Unavailable", json: async () => ({ detail: mockTranslationError }) };
+      payload = {
+        saved: false, review_required: true, expected_digest: JSON.parse(options.body).expected_digest,
+        source_language: "en", target_language: JSON.parse(options.body).target_language, provider: "a6", model: JSON.parse(options.body).model, cost_status: "unquoted",
+        lines: JSON.parse(options.body).line_ids.map((lineId) => ({ line_id: lineId, source_text: "Source", translated_text: `A6 ${lineId}`, translated_text_sha256: "a".repeat(64) })),
+      };
+    }
     if (String(url).endsWith("/narration/consent-plan") && options.method === "POST") {
       const body = JSON.parse(options.body);
       payload = { ...body, plan_id: "plan-test", expires_at: "2030-01-01T00:00:00Z", lines: [{ line_id: body.line_ids[0], take_id: "take-plan-test", text: "Hello world", text_sha256: "a".repeat(64), output_path: "narration_takes/s01-l001/take-plan-test.mp3" }] };
@@ -288,7 +299,7 @@ const root = path.resolve(here, "../..");
 const libSource = fs.readFileSync(path.join(root, "backlot/ui/lib.js"), "utf8").replace(/export\s+/g, "");
 const studioSource = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
   .replace('import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";', "");
-vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, closeNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, saveNarration, translateProductionNarration, loadNarrationTranslationModels, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, recoveryCommand, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, selectedNarrationTranslationModel, narrationTranslationModels, narrationVoiceSample, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationVoiceSaving, narrationStudioOpen, narrationBodyOverflow, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
+vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, closeNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, confirmNarrationVoiceConsent, cancelNarrationVoiceConsent, saveNarration, translateProductionNarration, confirmNarrationTranslation, cancelNarrationTranslation, loadNarrationTranslationModels, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, recoveryCommand, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, selectedNarrationTranslationModel, narrationTranslationModels, narrationVoiceSample, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationTranslationConsent, narrationTranslationStatus, narrationTranslationError, narrationVoiceSaving, narrationVoiceConsent, narrationVoicePlanBusy, narrationVoiceError, narrationStudioOpen, narrationBodyOverflow, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
 await new Promise((resolve) => setImmediate(resolve));
 
 const api = context.__studioTest;
@@ -484,19 +495,79 @@ mockNarrationResponse = (url, options) => {
 api.applyNarration(narrationFixture);
 api.setSelectedNarrationVoice("clone_456");
 await api.saveSelectedNarrationVoice();
+assert(elements.modal.querySelector('[data-narration-voice-consent="voice"]'), "Canonical voice save did not open inline consent");
+assert(requests.filter((request) => String(request.url).endsWith("/narration/voice")).length === 0, "Canonical voice changed before explicit inline consent");
+await elements.modal.querySelector("[data-narration-confirm-voice]").dispatch("click");
 await new Promise((resolve) => setImmediate(resolve));
 mockNarrationResponse = null;
 const voiceSave = requests.find((request) => String(request.url).endsWith("/narration/voice"));
 assert(voiceSave && JSON.parse(voiceSave.options.body).voice_id === "clone_456" && JSON.parse(voiceSave.options.body).voice_name === "Aaron Ralby", "Canonical voice save did not persist exact catalog identity");
 assert(api.getState().narration.voice_selection.voice_id === "clone_456", "Saved canonical voice was not applied");
 
-await api.translateProductionNarration();
+const workbenchPanel = elements.modal.querySelector(".narration-studio-dialog");
+const workbenchTargetCell = elements.modal.querySelector('[data-line-id="s01-l001"] [data-line-field="target"]');
+const draftBeforeConsent = JSON.stringify(api.getState().narrationDraft);
+const confirmationsBeforeTranslation = context.confirmations.length;
+const translationRequestsBeforeConsent = requests.filter((request) => String(request.url).endsWith("/narration/translate")).length;
+await elements.modal.querySelector("[data-narration-translate]").dispatch("click");
+let consentPanel = elements.modal.querySelector("[data-narration-translation-consent]");
+assert(consentPanel, "Translate did not open the in-page consent panel");
+assert(consentPanel.textContent.includes("Send 2 English production narration lines to A6"), "Consent panel omitted the line count and operation");
+assert(consentPanel.querySelector("[data-translation-consent-provider]").textContent === "A6", "Consent panel omitted the provider");
+assert(consentPanel.querySelector("[data-translation-consent-model]").textContent === "A6 Test Model (test-model)", "Consent panel omitted the exact model identity");
+assert(consentPanel.querySelector("[data-translation-consent-revision]").textContent === api.getState().narrationDraft.digest, "Consent panel omitted the narration revision");
+assert(consentPanel.querySelector("[data-translation-consent-cost]").textContent.includes("unquoted; account pricing applies"), "Consent panel omitted the cost acknowledgement");
+assert(requests.filter((request) => String(request.url).endsWith("/narration/translate")).length === translationRequestsBeforeConsent, "Translation started before explicit in-page consent");
+assert(context.confirmations.length === confirmationsBeforeTranslation && context.alerts.length === 0, "Production translation opened a native confirm or alert");
+assert(api.getState().narrationStudioOpen && elements.modal.querySelector(".narration-studio-dialog") === workbenchPanel, "Consent replaced or closed the Narration workbench");
+assert(elements.modal.querySelector("[data-narration-translate]").disabled && elements.modal.querySelector('[aria-label="A6 translation model"]').disabled, "Consent did not disable translation controls");
+assert(workbenchTargetCell.getAttribute("contenteditable") === "false", "Consent left target cells editable");
+await elements.modal.querySelector("[data-narration-cancel-translation]").dispatch("click");
+assert(!elements.modal.querySelector("[data-narration-translation-consent]"), "Cancel did not close only the consent panel");
+assert(JSON.stringify(api.getState().narrationDraft) === draftBeforeConsent, "Cancel changed the narration draft");
+assert(api.getState().narrationStudioOpen && elements.modal.querySelector(".narration-studio-dialog") === workbenchPanel, "Cancel closed or replaced the Narration workbench");
+assert(!elements.modal.querySelector("[data-narration-translate]").disabled && workbenchTargetCell.getAttribute("contenteditable") === "true", "Cancel did not restore Studio controls");
+assert(requests.filter((request) => String(request.url).endsWith("/narration/translate")).length === translationRequestsBeforeConsent, "Cancel sent a paid translation request");
+workbenchTargetCell.textContent = "Unsaved human translation";
+await workbenchTargetCell.dispatch("input");
+assert(api.getState().narrationDirty, "Dirty-draft fixture did not mark narration unsaved");
+await elements.modal.querySelector("[data-narration-translate]").dispatch("click");
+consentPanel = elements.modal.querySelector("[data-narration-translation-consent]");
+assert(consentPanel.textContent.includes("This replaces unsaved target cells"), "Dirty-draft consent omitted the replacement warning");
+await elements.modal.querySelector("[data-narration-cancel-translation]").dispatch("click");
+assert(api.getState().narrationDraft.texts["s01-l001"] === "Unsaved human translation" && api.getState().narrationDirty, "Dirty-draft cancel discarded or cleaned the human edit");
+assert(requests.filter((request) => String(request.url).endsWith("/narration/translate")).length === translationRequestsBeforeConsent, "Dirty-draft cancel sent a paid request");
+workbenchTargetCell.textContent = narrationFixture.lines[0].translated_text;
+await workbenchTargetCell.dispatch("input");
+assert(!api.getState().narrationDirty, "Dirty-draft fixture did not restore the clean baseline");
+
+await elements.modal.querySelector("[data-narration-translate]").dispatch("click");
+let releaseTranslation;
+mockTranslationGate = new Promise((resolve) => { releaseTranslation = resolve; });
+const translationConfirmation = elements.modal.querySelector("[data-narration-confirm-translation]").dispatch("click");
 await new Promise((resolve) => setImmediate(resolve));
+assert(api.getState().narrationTranslationBusy, "Confirm did not enter the translation busy state");
+assert(elements.modal.querySelector("[data-narration-translation-progress]").textContent === "Translating 2 lines with A6 Test Model…", "Visible translating status is missing or inaccurate");
+assert(api.getState().narrationStudioOpen && elements.modal.querySelector(".narration-studio-dialog") === workbenchPanel, "Busy translation closed or replaced the Narration workbench");
+assert(elements.modal.querySelector('[data-line-id="s01-l001"] [data-line-field="target"]') === workbenchTargetCell, "Busy translation replaced the Narration editor");
+assert(elements.modal.querySelector("[data-narration-translate]").disabled && elements.modal.querySelector("[data-narration-save]").disabled, "Busy translation left relevant controls enabled");
+assert(workbenchTargetCell.getAttribute("contenteditable") === "false", "Busy translation left target cells editable");
+assert(context.confirmations.length === confirmationsBeforeTranslation && context.alerts.length === 0, "Confirm translation opened a native popup");
 const translationRequest = requests.find((request) => String(request.url).endsWith("/narration/translate"));
 const translationBody = JSON.parse(translationRequest.options.body);
 assert(translationRequest && translationBody.paid_translation_consent.confirmed === true, "A6 production translation lacked explicit paid consent");
 assert(translationBody.model === "test-model" && translationBody.paid_translation_consent.model === "test-model", "A6 POST or explicit consent omitted the selected model");
-assert(context.confirmations.some((message) => message.includes("Model: A6 Test Model (test-model)")), "Visible paid consent omitted the selected model identity");
+releaseTranslation();
+await translationConfirmation;
+mockTranslationGate = null;
+await new Promise((resolve) => setImmediate(resolve));
+assert(!api.getState().narrationTranslationBusy, "Successful translation did not clear busy state");
+assert(elements.modal.querySelector("[data-narration-translation-success]").textContent === "Translation complete — review every line, then Save lines", "Visible translation completion/review status is missing");
+assert(api.getState().narrationStudioOpen && elements.modal.querySelector(".narration-studio-dialog") === workbenchPanel, "Success closed or replaced the Narration workbench");
+assert(elements.modal.querySelector('[data-line-id="s01-l001"] [data-line-field="target"]') === workbenchTargetCell && workbenchTargetCell.textContent.includes("A6 s01-l001"), "Success did not render the result into the existing editable cells");
+assert(workbenchTargetCell.getAttribute("contenteditable") === "true", "Successful translation result is not editable");
+assert(api.getState().narrationDirty && !elements.modal.querySelector("[data-narration-save]").disabled, "Successful translation did not mark dirty and enable Save lines");
+assert(context.confirmations.length === confirmationsBeforeTranslation && context.alerts.length === 0, "Translation completion opened a native popup");
 assert(api.getState().narrationDraft.translationProvenance.model === "test-model", "Unsaved A6 draft lost its model provenance");
 const provenanceModelPicker = elements.modal.querySelector('[aria-label="A6 translation model"]');
 provenanceModelPicker.value = "second-model";
@@ -526,11 +597,43 @@ assert(api.getState().narration.translation_provenance.model === "test-model", "
 await new Promise((resolve) => setImmediate(resolve));
 assert(elements.modal.querySelectorAll(".narration-line-card")[0].querySelector('[data-line-field="target"]').getAttribute("contenteditable") === "true", "A6 production cells are not editable");
 
+const errorWorkbench = elements.modal.querySelector(".narration-studio-dialog");
+const errorDraft = JSON.stringify(api.getState().narrationDraft);
+const errorConfirmations = context.confirmations.length;
+const errorRequests = requests.filter((request) => String(request.url).endsWith("/narration/translate")).length;
+mockTranslationError = "mock provider unavailable";
+await elements.modal.querySelector("[data-narration-translate]").dispatch("click");
+await elements.modal.querySelector("[data-narration-confirm-translation]").dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(!api.getState().narrationTranslationBusy, "Failed translation did not clear busy state");
+assert(api.getState().narrationStudioOpen && elements.modal.querySelector(".narration-studio-dialog") === errorWorkbench, "Translation error closed or replaced the Narration workbench");
+const translationError = elements.modal.querySelector("[data-narration-translation-error]");
+assert(translationError && translationError.textContent.includes("Translation failed — mock provider unavailable"), "Translation error is not visible inline");
+assert(translationError.querySelector("[data-narration-retry-translation]"), "Inline translation error has no retry action");
+assert(!elements.modal.querySelector("[data-narration-translate]").disabled, "Translation error did not restore Translate for retry");
+assert(JSON.stringify(api.getState().narrationDraft) === errorDraft, "Failed translation changed the narration draft");
+assert(context.confirmations.length === errorConfirmations && context.alerts.length === 0, "Translation error opened a native popup");
+mockTranslationError = null;
+await translationError.querySelector("[data-narration-retry-translation]").dispatch("click");
+assert(elements.modal.querySelector("[data-narration-translation-consent]"), "Retry did not require fresh explicit consent");
+assert(requests.filter((request) => String(request.url).endsWith("/narration/translate")).length === errorRequests + 1, "Retry sent a request before fresh consent");
+await elements.modal.querySelector("[data-narration-confirm-translation]").dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(requests.filter((request) => String(request.url).endsWith("/narration/translate")).length === errorRequests + 2, "Confirmed retry did not send exactly one mocked request");
+assert(!api.getState().narrationTranslationBusy && !elements.modal.querySelector("[data-narration-translation-error]"), "Successful retry retained busy/error state");
+assert(elements.modal.querySelector("[data-narration-translation-success]"), "Successful retry did not show completion status");
+assert(api.getState().narrationStudioOpen && elements.modal.querySelector(".narration-studio-dialog") === errorWorkbench, "Retry closed or replaced the Narration workbench");
+assert(context.confirmations.length === errorConfirmations && context.alerts.length === 0, "Translation retry opened a native popup");
+await elements.modal.querySelector("[data-narration-translate]").dispatch("click");
+await elements.modal.querySelector("[data-narration-cancel-translation]").dispatch("click");
+assert(elements.modal.querySelector("[data-narration-translation-success]").textContent === "Translation complete — review every line, then Save lines", "Cancel did not restore the prior Studio status unchanged");
+assert(!elements.modal.querySelector("[data-narration-translation-consent]") && api.getState().narrationStudioOpen, "Second cancel did not preserve the open Studio");
+
 api.setNarrationAudioLanguage("source");
 api.applyNarration(narrationFixture);
 await api.openNarrationStudio();
 await new Promise((resolve) => setImmediate(resolve));
-const rows = elements.modal.querySelectorAll(".narration-line-card");
+let rows = elements.modal.querySelectorAll(".narration-line-card");
 assert(rows.length === 2, "Narration workspace did not render every fixed line");
 assert(rows[0].querySelector('[data-line-field="source"]').getAttribute("aria-readonly") === "true", "Canonical source line is editable");
 assert(elements.modal.querySelector(".narration-rerecord").textContent === "Regenerate", "Existing take row lacks the Regenerate action");
@@ -549,9 +652,81 @@ assert(elements.modal.querySelector(".narration-review-summary").textContent ===
 assert(elements.modal.querySelector('[data-review-line-id="s01-l001"]').textContent.includes("review transcript"), "Unreviewed ASR is not an attention item in Takes and transcripts");
 assert(elements.modal.querySelector('[data-review-line-id="s01-l002"]').textContent.includes("no source take"), "Missing source take is not visible in Takes and transcripts");
 assert(rows[0].textContent.includes("2.00 s"), "Take duration is not visible");
-assert(rows[0].querySelector(".narration-line-duration").textContent === "2.00 s " && rows[0].querySelector(".narration-line-status").textContent === "Generated", "Generated row metadata differs from the reference");
+assert(rows[0].querySelector(".narration-line-duration").textContent === "2.00 s " && rows[0].querySelector(".narration-line-status").textContent === "Needs transcript review", "Unreviewed generated row metadata does not request transcript review");
 assert(rows[1].querySelector(".narration-line-duration").textContent === "— " && rows[1].querySelector(".narration-line-status").textContent === "Not generated", "Empty row metadata differs from the reference");
 assert(["Play", "Previous line", "Next line", "Restart", "Stop"].every((label) => elements.modal.querySelectorAll("button").some((button) => button.textContent === label)), "Global transport controls are incomplete");
+assert(elements.modal.querySelector(".narration-playback").parentNode.classList.contains("narration-compare"), "Playback toolbar is hidden inside unrelated Studio controls");
+assert(elements.modal.querySelector(".narration-editor-head").textContent.includes("Generated Audio"), "Generated Audio column heading is missing");
+assert(rows[0].querySelector(".narration-line-play").getAttribute("aria-label") === "Play line 01", "Row Play label differs from the reference");
+assert(rows[0].querySelector(".narration-rerecord").getAttribute("aria-label") === "Regenerate AI narration for line 01", "Row Regenerate label differs from the reference");
+
+const playbackNarration = structuredClone(narrationFixture);
+playbackNarration.lines[1].takes = [{
+  take_id: "second-source-take", selected: true, media_path: "narration_takes/second-source.mp3",
+  duration_seconds: 3, language: "en", transcript: null,
+  provenance: { generation_language: "source" },
+}];
+playbackNarration.lines[1].selected_take_id = "second-source-take";
+api.applyNarration(playbackNarration, { preserveDraft: false });
+await api.openNarrationStudio();
+await new Promise((resolve) => setImmediate(resolve));
+const playbackRows = elements.modal.querySelectorAll(".narration-line-card");
+const firstRowPlay = playbackRows[0].querySelector(".narration-line-play");
+const playbackRequestCount = requests.length;
+const playbackMutationCount = requests.filter((request) => ["POST", "PUT", "PATCH", "DELETE"].includes(request.options.method)).length;
+const playbackConfirmationCount = context.confirmations.length;
+await firstRowPlay.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(firstRowPlay.getAttribute("aria-label") === "Pause line 01" && firstRowPlay.getAttribute("aria-pressed") === "true", "Row Play did not expose its active Pause state");
+assert(playbackRows[0].classList.contains("is-speaking"), "Row Play did not highlight the active line");
+assert(!api.getState().narrationTrackActive && api.getState().narrationTrackIndex === -1, "Single-row preview incorrectly started full-track mode");
+assert(requests.length === playbackRequestCount + 1 && requests.at(-1).options.method === undefined, "Row Play made unexpected generation or persistence requests");
+assert(context.confirmations.length === playbackConfirmationCount && !elements.modal.querySelector("[data-narration-voice-consent], [data-narration-translation-consent]"), "Row Play opened generation consent");
+await firstRowPlay.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(firstRowPlay.getAttribute("aria-label") === "Play line 01" && firstRowPlay.getAttribute("aria-pressed") === "false", "Row Pause did not restore Play state");
+assert(audioInstances.at(-1).paused, "Row Pause did not pause audio");
+assert(playbackRows[0].classList.contains("is-speaking"), "Paused line lost its current-line highlight");
+const toolbarPlay = elements.modal.querySelector("[data-narration-play]");
+assert(toolbarPlay.getAttribute("aria-label") === "Play narration" && toolbarPlay.textContent === "Play", "Paused preview left toolbar in Pause state");
+await toolbarPlay.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(!api.getState().narrationTrackActive && api.getState().narrationTrackIndex === -1, "Toolbar Play incorrectly converted a paused row preview to full-track mode");
+assert(toolbarPlay.getAttribute("aria-label") === "Pause narration" && toolbarPlay.textContent === "Pause", "Toolbar Play did not expose Pause state");
+await toolbarPlay.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(audioInstances.at(-1).paused && toolbarPlay.getAttribute("aria-label") === "Play narration", "Toolbar Pause did not pause the full track");
+await toolbarPlay.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(!audioInstances.at(-1).paused && !api.getState().narrationTrackActive, "Toolbar Play did not resume the paused line preview");
+const nextLine = elements.modal.querySelector("[data-narration-next]");
+await nextLine.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(api.getState().activeNarrationLine === "s01-l002" && api.getState().narrationTrackIndex === 1, "Next did not move to the next line boundary");
+assert(playbackRows[1].classList.contains("is-speaking") && !playbackRows[0].classList.contains("is-speaking"), "Active line highlight did not follow Next");
+assert(playbackRows[1].querySelector(".narration-line-play").getAttribute("aria-label") === "Pause line 02", "Next did not update the new row Pause state");
+assert(playbackRows[1].querySelectorAll(".is-word-active").length === 0, "Transcript-less line falsely highlighted a word");
+const previousLine = elements.modal.querySelector("[data-narration-previous]");
+await previousLine.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(api.getState().activeNarrationLine === "s01-l001" && api.getState().narrationTrackIndex === 0, "Previous did not move to the prior line boundary");
+api.setPlayerTime(1.6);
+await previousLine.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(api.getState().activeNarrationLine === "s01-l001" && audioInstances.at(-1).currentTime === 0, "Previous did not restart the current line after the reference threshold");
+api.setPlayerTime(1.2);
+await elements.modal.querySelector("[data-narration-restart]").dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(api.getState().activeNarrationLine === "s01-l001" && api.getState().narrationTrackIndex === 0 && audioInstances.at(-1).currentTime === 0, "Restart did not return to the first line boundary");
+assert(requests.filter((request) => ["POST", "PUT", "PATCH", "DELETE"].includes(request.options.method)).length === playbackMutationCount, "Playback controls triggered generation or project mutation");
+elements.modal.querySelector(".narration-track-stop").dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(audioInstances.at(-1).paused && playbackRows.every((row) => !row.classList.contains("is-speaking")), "Stop did not clear playback and active-line highlighting");
+
+api.applyNarration(narrationFixture, { preserveDraft: false });
+await api.openNarrationStudio();
+await new Promise((resolve) => setImmediate(resolve));
+rows = elements.modal.querySelectorAll(".narration-line-card");
 
 const playButton = elements.modal.querySelector("[data-narration-play]");
 await playButton.dispatch("click");
@@ -559,6 +734,12 @@ await new Promise((resolve) => setImmediate(resolve));
 let playerState = api.getState();
 assert(playerState.activeNarrationTakeId === "source-take" && playerState.narrationTrackActive, "Global Play did not start the selected source take");
 assert(audioInstances.length === 1 && audioInstances[0].paused === false, "Playable take did not use the audio element");
+await playButton.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(audioInstances[0].paused && playButton.getAttribute("aria-label") === "Play narration", "Toolbar Pause did not pause the loaded track");
+await playButton.dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
+assert(!audioInstances[0].paused && api.getState().narrationTrackActive && playButton.getAttribute("aria-label") === "Pause narration", "Toolbar Play did not resume the loaded track");
 api.setPlayerTime(0.2);
 api.syncNarrationPlayback("s01-l001", narrationFixture.lines[0].takes[0]);
 const sourceWords = rows[0].querySelector('[data-line-field="source"]').querySelectorAll("[data-word-index]");
@@ -588,6 +769,7 @@ await api.openNarrationStudio();
 await new Promise((resolve) => setImmediate(resolve));
 const translationRows = elements.modal.querySelectorAll(".narration-line-card");
 assert(translationRows[0].querySelector('[data-line-field="target"]').getAttribute("contenteditable") === "true", "Target line is not editable in translated-audio mode");
+assert(translationRows[0].querySelector(".narration-line-play").disabled, "Translated-audio mode enabled a source-only row take");
 assert(api.getState().narrationTrackLineIds.length === 0, "Translated track incorrectly included source-only takes");
 assert(elements.modal.querySelector('[data-review-line-id="s01-l001"]').textContent.includes("no selected translated take"), "Source take incorrectly satisfies translated take status");
 const targetEditor = translationRows[1].querySelector('[data-line-field="target"]');
@@ -608,6 +790,7 @@ assert(reRecord.disabled, "Re-record remained enabled with unsaved production tr
 api.setNarrationAudioLanguage("source");
 await api.openNarrationStudio();
 await new Promise((resolve) => setImmediate(resolve));
+assert(!elements.modal.querySelector(".narration-line-play").disabled, "Source-audio mode disabled its matching source take");
 const sourceReRecord = elements.modal.querySelector(".narration-rerecord");
 context.confirmResponse = false;
 await sourceReRecord.dispatch("click");
@@ -668,18 +851,21 @@ mockNarrationResponse = (url, options) => {
 };
 api.setSelectedNarrationVoice("clone_123");
 await api.saveSelectedNarrationVoice();
+await elements.modal.querySelector("[data-narration-confirm-voice]").dispatch("click");
+await new Promise((resolve) => setImmediate(resolve));
 context.confirmations = [];
-context.confirmResponse = false;
 const beforeExactConsent = requests.length;
 await api.generateVoiceBatch({ lineId: "s01-l001" });
 await new Promise((resolve) => setImmediate(resolve));
 const planRequest = requests.slice(beforeExactConsent).find((request) => String(request.url).endsWith("/narration/consent-plan"));
 assert(planRequest, "Sample generation did not prepare an exact consent plan");
+assert(!requests.slice(beforeExactConsent).some((request) => String(request.url).endsWith("/narration/voice-batch")), "Opening exact consent called paid generation");
+const exactConsent = elements.modal.querySelector('[data-narration-voice-consent="sample"]');
+assert(exactConsent && exactConsent.textContent.includes("Hello world") && exactConsent.textContent.includes("narration_takes/s01-l001/take-plan-test.mp3"), "Sample consent omitted exact text or output path");
+assert(context.confirmations.length === 0, "Paid sample consent opened a native dialog");
+await elements.modal.querySelector("[data-narration-cancel-voice]").dispatch("click");
 assert(!requests.slice(beforeExactConsent).some((request) => String(request.url).endsWith("/narration/voice-batch")), "Declined exact consent still called paid generation");
-const exactConfirmation = context.confirmations.find((message) => message.includes("Exact sample text:"));
-assert(exactConfirmation && exactConfirmation.includes("Hello world") && exactConfirmation.includes("narration_takes/s01-l001/take-plan-test.mp3"), "Sample consent omitted exact text or output path");
-assert(!api.getState().voiceBatchBusy, "Declined sample consent left the workbench busy");
-context.confirmResponse = true;
+assert(!api.getState().voiceBatchBusy && !api.getState().narrationVoiceConsent, "Declined sample consent left the workbench busy");
 mockNarrationResponse = null;
 
 const approvedNarration = {
@@ -1061,4 +1247,80 @@ assert(requests.filter((request) => String(request.url).includes("/narration")).
 api.applyAggregate(structuredClone(snapshot));
 api.switchTab("overview", { push: false });
 api.render();
-console.log(JSON.stringify({ ok: true, requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, workflowStateUnchanged: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, exactAsrHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, consentIsolation: true, explicitProposalRuntime: true, proposalReviewSummary: true, changesSkipRuntime: true, incompatibleRecoveryCommand: true, recoveryCopyFallback: true, unsafeProjectIdRejected: true, prefilledRuntimePreserved: true, conciseDecisionErrors: true, repeatSubmissionGuard: true, runtimeRefreshSignature: true, nonStudioDecisionsPreserved: true, sourceOnlyOrphanGuard: true }));
+
+const asrFailureNarration = {
+  ...narrationFixture,
+  lines: [{
+    ...narrationFixture.lines[0],
+    selected_take_id: "asr-failed-take",
+    takes: [{
+      take_id: "asr-failed-take", selected: true, media_path: "narration_takes/asr-failed.mp3",
+      duration_seconds: 2, language: "en", transcript: null,
+      transcript_error: "OSError: torch shared library could not be loaded", needs_transcript_review: true,
+      provenance: { provider: "ai33", generation_language: "source" },
+    }],
+  }],
+};
+api.applyNarration(asrFailureNarration, { preserveDraft: false });
+await api.openNarrationStudio();
+await flush();
+const asrFailureRow = elements.modal.querySelector('.narration-line-card[data-line-id="s01-l001"]');
+assert(asrFailureRow.querySelector(".narration-line-status").textContent === "Generated — transcript unavailable", "ASR failure was mislabeled as no generated take");
+assert(!asrFailureRow.querySelector(".narration-line-play").disabled, "Generated take without transcript is not playable");
+const asrFailureReview = elements.modal.querySelector('[data-review-line-id="s01-l001"]');
+assert(asrFailureReview.textContent.includes("Audio is saved, selected, and playable") && asrFailureReview.textContent.includes("Retry ASR"), "ASR failure lacks visible review/retry guidance");
+const requestsBeforeAsrFailurePlay = requests.length;
+await asrFailureRow.querySelector(".narration-line-play").dispatch("click");
+await flush();
+assert(requests.slice(requestsBeforeAsrFailurePlay).some((request) => String(request.url).endsWith("/takes/s01-l001/asr-failed.mp3")), "Play did not request generated audio without transcript");
+assert(audioInstances.at(-1).paused === false, "Generated audio without transcript did not play");
+assert(api.getState().activeNarrationTakeId === "asr-failed-take", "ASR failure playback did not select the generated take");
+assert(api.getState().narrationTrackLineIds.includes("s01-l001"), "ASR failure removed the generated take from the playable track");
+assert(asrFailureRow.classList.contains("is-speaking"), "Transcript-less playback did not retain line-level highlighting");
+assert(asrFailureRow.querySelectorAll(".is-word-active").length === 0, "Transcript-less playback falsely claimed word timing");
+assert(asrFailureRow.querySelector(".narration-line-play").getAttribute("aria-label") === "Pause line 01", "Transcript-less playback did not expose Pause");
+assert(requests.slice(requestsBeforeAsrFailurePlay).every((request) => !["POST", "PUT", "PATCH", "DELETE"].includes(request.options.method)), "Transcript-less playback triggered generation or persistence");
+await asrFailureRow.querySelector(".narration-line-play").dispatch("click");
+await flush();
+assert(audioInstances.at(-1).paused && asrFailureRow.querySelector(".narration-line-play").getAttribute("aria-label") === "Play line 01", "Transcript-less Pause did not restore Play");
+
+const legacyUnselectedNarration = {
+  ...narrationFixture,
+  lines: [{
+    ...narrationFixture.lines[0],
+    selected_take_id: null,
+    takes: [
+      { take_id: "legacy-first-take", selected: false, media_path: "narration_takes/legacy-first.mp3", duration_seconds: 2, language: "en", transcript: null, needs_transcript_review: true, provenance: { provider: "ai33", generation_language: "source" } },
+      { take_id: "legacy-second-take", selected: false, media_path: "narration_takes/legacy-second.mp3", duration_seconds: 3, language: "en", transcript: null, needs_transcript_review: true, provenance: { provider: "ai33", generation_language: "source" } },
+    ],
+  }],
+};
+api.applyNarration(legacyUnselectedNarration, { preserveDraft: false });
+const legacyMutationCount = requests.filter((request) => ["POST", "PUT", "PATCH", "DELETE"].includes(request.options.method)).length;
+await api.openNarrationStudio();
+await flush();
+const legacyRow = elements.modal.querySelector('.narration-line-card[data-line-id="s01-l001"]');
+assert(legacyRow.querySelector(".narration-line-status").textContent === "Generated — transcript unavailable", "Existing unselected take was mislabeled as not generated");
+assert(legacyRow.querySelector(".narration-line-duration").textContent === "2.00 s ", "Row did not use the first available take duration");
+assert(!legacyRow.querySelector(".narration-line-play").disabled, "Existing unselected take did not enable row Play");
+assert(elements.modal.querySelector('[data-review-line-id="s01-l001"]').textContent.includes("no selected take"), "UI fallback silently satisfied selected-take review semantics");
+assert(api.getState().narration.lines[0].selected_take_id === null, "UI fallback persisted or mutated selected_take_id");
+assert(api.getState().narration.lines[0].takes.every((take) => take.selected === false), "UI fallback marked a take as selected");
+assert(api.getState().narrationTrackLineIds.includes("s01-l001"), "UI fallback omitted the existing take from track playback");
+await legacyRow.querySelector(".narration-line-play").dispatch("click");
+await flush();
+assert(requests.some((request) => String(request.url).endsWith("/takes/s01-l001/legacy-first.mp3")), "Row Play did not use the first available take");
+assert(!requests.some((request) => String(request.url).endsWith("/takes/s01-l001/legacy-second.mp3")), "Row Play skipped the first available take");
+assert(api.getState().activeNarrationTakeId === "legacy-first-take", "Row Play did not activate the fallback take");
+assert(legacyRow.classList.contains("is-speaking") && legacyRow.querySelectorAll(".is-word-active").length === 0, "Fallback playback did not preserve line-only highlighting");
+assert(legacyRow.querySelector(".narration-line-play").getAttribute("aria-label") === "Pause line 01", "Fallback playback did not expose Pause");
+assert(api.getState().narration.lines[0].selected_take_id === null, "Row Play silently selected the fallback take");
+assert(requests.filter((request) => ["POST", "PUT", "PATCH", "DELETE"].includes(request.options.method)).length === legacyMutationCount, "Fallback rendering or playback triggered a provider or persistence call");
+await legacyRow.querySelector(".narration-line-play").dispatch("click");
+await flush();
+assert(audioInstances.at(-1).paused && legacyRow.querySelector(".narration-line-play").getAttribute("aria-label") === "Play line 01", "Fallback Pause did not restore Play");
+
+api.applyAggregate(structuredClone(snapshot));
+api.switchTab("overview", { push: false });
+api.render();
+console.log(JSON.stringify({ ok: true, requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, workflowStateUnchanged: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, exactAsrHighlight: true, rowPlayPauseAndConsentIsolation: true, toolbarToggleAndLineBoundaries: true, activeLineHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, generatedTakeWithoutTranscriptPlayable: true, unselectedExistingTakeFallback: true, consentIsolation: true, explicitProposalRuntime: true, proposalReviewSummary: true, changesSkipRuntime: true, incompatibleRecoveryCommand: true, recoveryCopyFallback: true, unsafeProjectIdRejected: true, prefilledRuntimePreserved: true, conciseDecisionErrors: true, repeatSubmissionGuard: true, runtimeRefreshSignature: true, nonStudioDecisionsPreserved: true, sourceOnlyOrphanGuard: true }));

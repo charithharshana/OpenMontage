@@ -164,6 +164,7 @@ function renderTabs() {
 }
 
 function switchTab(next, { push = true } = {}) {
+  if (narrationInteractionBlocked()) return;
   if (next === tab) return;
   if (!guardUnsaved(next)) return;
   docDirty = false;
@@ -193,6 +194,7 @@ function switchTab(next, { push = true } = {}) {
 // hands over a doc id; the document bytes are fetched through the guarded API
 // with the header token, so no token ever lands in a URL.
 async function openStudioDoc(docId, version) {
+  if (narrationInteractionBlocked()) return;
   if (!guardUnsaved(docId)) return;
   try {
     await loadDoc(docId, version);
@@ -330,7 +332,7 @@ function applyAggregate(fresh) {
 }
 
 async function refreshAggregate({ force = false } = {}) {
-  if (refreshing || busy || deleteDialogOpen || narrationStudioOpen) return false;
+  if (refreshing || busy || deleteDialogOpen || narrationStudioOpen || narrationInteractionBlocked()) return false;
   refreshing = true;
   try {
     const fresh = await api(`/api/studio/${pid}`);
@@ -386,7 +388,7 @@ function startBackgroundRefresh() {
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = setInterval(() => {
     if (document.visibilityState !== "visible") return;
-    if (busy || narrationSaving || refreshing || deleteDialogOpen) return;
+    if (busy || narrationSaving || narrationInteractionBlocked() || refreshing || deleteDialogOpen) return;
     refreshAggregate();
   }, REFRESH_INTERVAL_MS);
   window.addEventListener("focus", () => {
@@ -402,7 +404,10 @@ function applyNarration(next, { preserveDraft = true } = {}) {
   const wasDirty = narrationDirty;
   narration = next;
   if (snapshot) snapshot.narration = next;
-  if (!wasDirty || !preserveDraft) resetNarrationDraft();
+  if (!wasDirty || !preserveDraft) {
+    narrationVoiceConsent = null;
+    resetNarrationDraft();
+  }
   else if (previousDraft) {
     narrationDraft = {
       ...previousDraft,
@@ -431,6 +436,11 @@ function resetNarrationDraft() {
   };
   narrationDirty = false;
   narrationError = "";
+  if (!narrationTranslationBusy) {
+    narrationTranslationConsent = null;
+    narrationTranslationStatus = "";
+    narrationTranslationError = "";
+  }
 }
 
 function markNarrationDirty() {
@@ -2104,11 +2114,25 @@ let narrationTrackDurations = [];
 let narrationTrackIndex = -1;
 let narrationVoiceSample = null;
 let narrationTranslationBusy = false;
+let narrationTranslationConsent = null;
+let narrationTranslationStatus = "";
+let narrationTranslationError = "";
 let narrationTranslationModels = null;
 let narrationTranslationModelsLoading = null;
 let selectedNarrationTranslationModel = "";
 let narrationTranslationModelError = "";
 let narrationVoiceSaving = false;
+let narrationVoiceConsent = null;
+let narrationVoicePlanBusy = false;
+let narrationVoiceError = "";
+
+function narrationConsentConflictBlocked() {
+  return narrationTranslationBusy || Boolean(narrationTranslationConsent) || voiceBatchBusy || narrationVoiceSaving || narrationVoicePlanBusy;
+}
+
+function narrationInteractionBlocked() {
+  return narrationConsentConflictBlocked() || Boolean(narrationVoiceConsent);
+}
 
 function narrationLanguageName(value) {
   const normalized = normalizeNarrationLanguage(value);
@@ -2117,7 +2141,8 @@ function narrationLanguageName(value) {
 }
 let narrationRevisionWarning = "";
 let narrationReviewNotice = "";
-async function playTake(lineId, take, { track = false, at = 0 } = {}) {
+async function playTake(lineId, take, { track = false, at = 0, play = true } = {}) {
+  if (!take || !take.media_path) { flash("No generated audio is available for this take", "warn"); return; }
   const token = ++narrationPlayToken;
   narrationTrackActive = track;
   try {
@@ -2133,6 +2158,7 @@ async function playTake(lineId, take, { track = false, at = 0 } = {}) {
     playerURL = URL.createObjectURL(blob);
     playerAudio.pause();
     playerAudio.src = playerURL;
+    playerAudio.currentTime = 0;
     activeNarrationLine = lineId;
     activeNarrationTakeId = take.take_id;
     playerAudio.ontimeupdate = () => { syncNarrationPlayback(lineId, take); updateNarrationPlayer(); };
@@ -2140,7 +2166,8 @@ async function playTake(lineId, take, { track = false, at = 0 } = {}) {
       if (token !== narrationPlayToken) return;
       const duration = Number(playerAudio.duration);
       if (Number.isFinite(duration) && duration > 0) narrationMeasuredDurations.set(take.take_id, duration);
-      if (at > 0) playerAudio.currentTime = Math.min(at, duration || at);
+      const offset = Math.max(0, Number(at) || 0);
+      playerAudio.currentTime = Number.isFinite(duration) && duration > 0 ? Math.min(offset, duration) : offset;
       syncNarrationPlayback(lineId, take);
       updateNarrationPlayer();
     };
@@ -2160,7 +2187,7 @@ async function playTake(lineId, take, { track = false, at = 0 } = {}) {
         updateNarrationPlayer();
       }
     };
-    await playerAudio.play();
+    if (play) await playerAudio.play();
     if (token !== narrationPlayToken) return;
     syncNarrationPlayback(lineId, take);
     updateNarrationPlayer();
@@ -2182,7 +2209,9 @@ function narrationLineIcon(kind) {
   svg.setAttribute("viewBox", "0 0 16 16");
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("focusable", "false");
-  const paths = kind === "play" ? [{ d: "M5 3.5 12.5 8 5 12.5Z", filled: true }] : [{ d: "M12.7 6.1A5 5 0 1 0 13 9.6" }, { d: "M12.7 2.8v3.4H9.3" }];
+  const paths = kind === "play" ? [{ d: "M5 3.5 12.5 8 5 12.5Z", filled: true }]
+    : kind === "pause" ? [{ d: "M5 3.5v9M11 3.5v9" }]
+      : [{ d: "M12.7 6.1A5 5 0 1 0 13 9.6" }, { d: "M12.7 2.8v3.4H9.3" }];
   paths.forEach((shape) => {
     const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
     path.setAttribute("d", shape.d);
@@ -2194,6 +2223,18 @@ function narrationLineIcon(kind) {
 
 function selectedNarrationTake(line) {
   return (line.takes || []).find((take) => take.take_id === line.selected_take_id) || null;
+}
+
+function displayNarrationTake(line, field = null) {
+  const selected = selectedNarrationTake(line);
+  const displayed = selected || (line.selected_take_id ? null : (line.takes || []).find((take) => take.media_path && take.status !== "failed") || null);
+  if (displayed && field && narrationTakeField(line, displayed) !== field) return null;
+  return displayed;
+}
+
+function playbackNarrationTake(line) {
+  const field = narrationAudioLanguage === "translation" ? "target" : "source";
+  return displayNarrationTake(line, field);
 }
 
 function normalizeNarrationLanguage(value) {
@@ -2252,8 +2293,10 @@ function formatNarrationTakeDuration(take) {
 function narrationTakeStateLabel(line, take) {
   if (!take || !take.media_path) return { text: "Not generated", state: "empty" };
   if (take.status === "failed") return { text: "Generation failed", state: "error" };
-  if (take.transcript_error || take.transcript && take.transcript.error) return { text: "Transcript failed", state: "error" };
-  if (take.transcript && take.transcript.match === false) return { text: "Check wording", state: "warn" };
+  if (take.transcript_error || take.transcript && take.transcript.error) return { text: "Generated — transcript unavailable", state: "warn" };
+  if (!narrationHasTranscript(take)) return { text: "Generated — transcript unavailable", state: "warn" };
+  if (take.transcript.reviewed !== true || take.needs_transcript_review) return { text: "Needs transcript review", state: "warn" };
+  if (take.transcript.match === false) return { text: "Check wording", state: "warn" };
   return { text: "Generated", state: "ready" };
 }
 
@@ -2270,9 +2313,9 @@ function narrationAttention(line) {
   for (const take of relevantTakes) {
     const number = takes.indexOf(take) + 1;
     const isSelected = selected && take.take_id === selected.take_id;
-    if (take.transcript_error) reasons.push(`T${number} ASR failed`);
+    if (take.transcript_error || take.transcript && take.transcript.error) reasons.push(`T${number} transcript unavailable; retry ASR`);
     else if (!narrationHasTranscript(take)) reasons.push(`T${number} transcript missing`);
-    else if (isSelected && take.transcript.reviewed !== true) reasons.push(`T${number} review transcript`);
+    else if (isSelected && (take.transcript.reviewed !== true || take.needs_transcript_review)) reasons.push(`T${number} review transcript`);
   }
   return [...new Set(reasons)];
 }
@@ -2306,6 +2349,7 @@ function refreshNarrationLine(line, updated) {
 }
 
 async function reviewTakeTranscript(line, take, reviewed) {
+  if (narrationInteractionBlocked()) return;
   if (reviewed && !window.confirm(`Mark take ${take.take_id} transcript as reviewed against the audio? This is review evidence, not narration approval.`)) return;
   try {
     const updated = await sendJSON(
@@ -2329,6 +2373,7 @@ async function reviewTakeTranscript(line, take, reviewed) {
 function takeChips(line) {
   const takes = line.takes || [];
   if (!takes.length) return el("span", { class: "studio-muted" }, "No takes");
+  const mutationBlocked = narrationInteractionBlocked();
   const wrap = el("div", { class: "studio-takes" });
   takes.forEach((take, index) => {
     const number = index + 1;
@@ -2340,11 +2385,12 @@ function takeChips(line) {
     },
       el("button", {
         type: "button", class: "st-play", title: `Play take ${number}`, "aria-label": `Play take ${number} for ${line.line_id}`,
+        disabled: !take.media_path ? "disabled" : null,
         onclick: () => playTake(line.line_id, take),
       }, "▶"),
       el("button", {
         type: "button", class: "st-pick", title: take.selected ? "Selected take" : "Use this take",
-        "aria-pressed": take.selected ? "true" : "false",
+        "aria-pressed": take.selected ? "true" : "false", disabled: mutationBlocked ? "disabled" : null,
         onclick: async () => {
           try {
             const updated = await api(
@@ -2362,14 +2408,17 @@ function takeChips(line) {
         ? el("button", {
           type: "button", class: `st-review${transcript.reviewed ? " reviewed" : ""}`,
           title: transcript.reviewed ? "Transcript reviewed; mark for review again" : "Review transcript evidence against the audio",
+          disabled: mutationBlocked ? "disabled" : null,
           onclick: () => reviewTakeTranscript(line, take, !transcript.reviewed),
         }, transcript.reviewed ? "Reviewed" : "Review ASR")
         : el("button", {
           type: "button", class: "st-pick", title: take.transcript_error || "Transcribe locally",
+          disabled: mutationBlocked ? "disabled" : null,
           onclick: () => transcribeTake(line, take),
         }, take.transcript_error ? "Retry ASR" : "Transcribe"),
       el("button", {
         type: "button", class: "st-del", title: `Delete take ${number}`, "aria-label": `Delete take ${number} for ${line.line_id}`,
+        disabled: mutationBlocked ? "disabled" : null,
         onclick: async () => {
           if (!window.confirm(`Delete take ${number}?`)) return;
           try {
@@ -2400,7 +2449,7 @@ function narrationCanonicalVoiceMatches() {
 }
 
 function narrationBatchBlocked() {
-  return voiceBatchBusy || !narration || narration.editable !== true || Boolean(narrationRevisionWarning);
+  return narrationInteractionBlocked() || !narration || narration.editable !== true || Boolean(narrationRevisionWarning);
 }
 
 function narrationLineGenerationBlocked(line) {
@@ -2418,14 +2467,15 @@ function syncNarrationDirtyState() {
   narrationDirty = textChanged || languageChanged || Boolean(narrationDraft.translationProvenance);
   setBadge(narrationDirty ? "UNSAVED" : "READY", narrationDirty ? "warn" : "");
   const setupBlocked = narrationSetupChangeBlocked();
+  const translationInteractionBlocked = narrationInteractionBlocked();
   const save = document.querySelector("[data-narration-save]");
-  if (save && !narrationSaving) save.disabled = !narrationDirty || setupBlocked;
+  if (save && !narrationSaving) save.disabled = translationInteractionBlocked || !narrationDirty || setupBlocked;
   const saveVoice = document.querySelector("[data-narration-save-voice]");
-  if (saveVoice && !narrationVoiceSaving) saveVoice.disabled = setupBlocked || !selectedVoice();
+  if (saveVoice && !narrationVoiceSaving) saveVoice.disabled = translationInteractionBlocked || setupBlocked || !selectedVoice();
   const translate = document.querySelector("[data-narration-translate]");
-  if (translate && !narrationTranslationBusy) translate.disabled = setupBlocked || !narrationDraft.targetLanguage.trim() || !selectedNarrationTranslationModel || Boolean(narrationTranslationModelsLoading);
+  if (translate && !translationInteractionBlocked) translate.disabled = setupBlocked || !narrationDraft.targetLanguage.trim() || !selectedNarrationTranslationModel || Boolean(narrationTranslationModelsLoading);
   const refreshModels = document.querySelector("[data-narration-refresh-models]");
-  if (refreshModels) refreshModels.disabled = Boolean(narrationTranslationModelsLoading) || narrationTranslationBusy;
+  if (refreshModels) refreshModels.disabled = Boolean(narrationTranslationModelsLoading) || translationInteractionBlocked;
   const generateBatch = document.querySelector("[data-narration-generate-batch]");
   if (generateBatch) generateBatch.disabled = narrationBatchBlocked();
   document.querySelectorAll(".narration-line-card[data-line-id]").forEach((row) => {
@@ -2438,10 +2488,12 @@ function syncNarrationDirtyState() {
 }
 
 function narrationTargetCell(line) {
-  const editable = narrationStudioOpen && narration && narration.editable === true && narration.setup_locked !== true && !narrationRevisionWarning;
+  const editable = narrationStudioOpen && !narrationTranslationBusy && !narrationTranslationConsent && narration && narration.editable === true && narration.setup_locked !== true && !narrationRevisionWarning;
   const value = narrationDraft && narrationDraft.texts[line.line_id] != null
     ? narrationDraft.texts[line.line_id]
     : line.translated_text || "";
+  const targetLanguage = narrationDraft && narrationDraft.targetLanguage || line.target_language || narration.target_language || "si";
+  const targetName = narrationLanguageName(targetLanguage);
   const cell = el("div", {
     class: `st-target-input narration-line-text${editable ? " is-editable" : ""}`,
     contenteditable: editable ? "true" : "false",
@@ -2450,12 +2502,12 @@ function narrationTargetCell(line) {
     "aria-readonly": editable ? "false" : "true",
     "aria-label": `${editable ? "Editable production narration translation" : "Read-only saved translation"} for line ${line.line_id}`,
     "data-line-field": "target",
-    lang: "si",
-    "data-placeholder": editable ? "Sinhala line…" : "No saved translation",
+    lang: targetLanguage,
+    "data-placeholder": editable ? `${targetName} line…` : "No saved translation",
     "data-empty": value ? "false" : "true",
     tabindex: editable ? "0" : "-1",
     oninput: (event) => {
-      if (!narrationDraft || !editable) return;
+      if (!narrationDraft || !editable || narrationInteractionBlocked()) return;
       narrationDraft.texts[line.line_id] = event.target.textContent;
       event.target.dataset.empty = event.target.textContent ? "false" : "true";
       syncNarrationDirtyState();
@@ -2463,7 +2515,7 @@ function narrationTargetCell(line) {
       if (row) row.dataset.targetText = event.target.textContent;
     },
     onfocusout: (event) => {
-      if (!editable || !narrationDraft) return;
+      if (!editable || !narrationDraft || narrationInteractionBlocked()) return;
       const value = narrationDraft.texts[line.line_id] || "";
       if (event.target.textContent !== value) return;
       event.target.replaceChildren(narrationWordNodes(value, "target"));
@@ -2506,7 +2558,7 @@ function narrationChanges() {
 }
 
 async function saveNarration() {
-  if (!narrationStudioOpen || !narrationDraft || narrationSaving) return;
+  if (!narrationStudioOpen || !narrationDraft || narrationSaving || narrationInteractionBlocked()) return;
   if (narrationSetupChangeBlocked()) { flash(narration && narration.setup_locked_reason || "Reload the editable narration revision before saving", "warn"); return; }
   const changes = narrationChanges();
   const provenance = narrationDraft.translationProvenance;
@@ -2539,6 +2591,8 @@ async function saveNarration() {
   }
   narrationSaving = true;
   narrationError = "";
+  narrationTranslationStatus = "";
+  narrationTranslationError = "";
   flash("SAVING", "warn");
   try {
     const saved = await sendJSON(`/api/studio/${pid}/narration`, "PUT", {
@@ -2578,7 +2632,10 @@ async function saveNarration() {
 }
 
 async function reloadNarration() {
+  if (narrationInteractionBlocked()) return;
   if (narrationDirty && !window.confirm("Discard unsaved translation edits and reload from disk?")) return;
+  narrationTranslationStatus = "";
+  narrationTranslationError = "";
   try {
     const fresh = await api(`/api/studio/${pid}/narration`);
     applyNarration(fresh, { preserveDraft: false });
@@ -2666,16 +2723,22 @@ async function prepareNarration() {
   else render();
 }
 
-function toggleNarrationPlayback() {
+async function toggleNarrationPlayback() {
   if (playerAudio && activeNarrationLine) {
-    if (playerAudio.paused) playerAudio.play().catch((err) => flash(`Playback failed: ${err.message}`, "err"));
-    else playerAudio.pause();
-  } else if (narrationTrackActive && narrationTrackIndex >= 0) {
-    playNarrationLine(narrationTrackIndex);
-  } else {
-    playNarrationLine(0);
+    if (!playerAudio.paused) {
+      playerAudio.pause();
+      return;
+    }
+    if (!playerAudio.ended) {
+      try { await playerAudio.play(); }
+      catch (err) { flash(`Playback failed: ${err.message}`, "err"); }
+      updateNarrationPlayer();
+      return;
+    }
   }
-  updateNarrationPlayer();
+  buildNarrationTrack();
+  const index = narrationTrackActive && narrationTrackIndex >= 0 ? narrationTrackIndex : 0;
+  await playNarrationLine(index);
 }
 
 function updateNarrationPlayer() {
@@ -2692,7 +2755,8 @@ function updateNarrationPlayer() {
   buildNarrationTrack();
   const current = playerAudio && Number.isFinite(playerAudio.currentTime) ? playerAudio.currentTime : 0;
   const duration = narrationTrackDurations.reduce((sum, value) => sum + value, 0);
-  const trackIndex = narrationTrackActive && narrationTrackIndex >= 0 ? narrationTrackIndex : -1;
+  const activeTrackIndex = activeNarrationLine ? narrationTrackLineIds.indexOf(activeNarrationLine) : -1;
+  const trackIndex = narrationTrackActive && narrationTrackIndex >= 0 ? narrationTrackIndex : activeTrackIndex;
   let absolute = trackIndex >= 0 ? current : 0;
   for (let index = 0; index < trackIndex; index += 1) absolute += narrationTrackDurations[index] || 0;
   const playing = Boolean(playerAudio && !playerAudio.paused && activeNarrationLine);
@@ -2702,8 +2766,22 @@ function updateNarrationPlayer() {
   play.disabled = !narrationTrackLineIds.length && !activeNarrationLine;
   if (stop) stop.hidden = !activeNarrationLine;
   if (previous) previous.disabled = !narrationTrackLineIds.length;
-  if (next) next.disabled = !narrationTrackActive || narrationTrackIndex < 0 || narrationTrackIndex >= narrationTrackLineIds.length - 1;
+  if (next) next.disabled = !narrationTrackLineIds.length || trackIndex < 0 || trackIndex >= narrationTrackLineIds.length - 1;
   if (restart) restart.disabled = !narrationTrackLineIds.length;
+  document.querySelectorAll(".narration-line-card[data-line-id]").forEach((row) => {
+    const line = (narration.lines || []).find((item) => item.line_id === row.dataset.lineId);
+    const displayed = line && playbackNarrationTake(line);
+    const lineNumber = String((narration.lines || []).indexOf(line) + 1).padStart(2, "0");
+    const button = row.querySelector(".narration-line-play");
+    if (!button) return;
+    const linePlaying = Boolean(playing && activeNarrationLine === row.dataset.lineId);
+    const label = `${linePlaying ? "Pause" : "Play"} line ${lineNumber}`;
+    button.replaceChildren(narrationLineIcon(linePlaying ? "pause" : "play"));
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.setAttribute("aria-pressed", linePlaying ? "true" : "false");
+    button.disabled = !displayed || !displayed.media_path;
+  });
   const completeDurations = narrationTrackLineIds.length > 0 && narrationTrackDurations.every((value) => Number.isFinite(value) && value > 0);
   seek.disabled = !completeDurations;
   seek.value = duration ? String(Math.round(Math.min(1, absolute / duration) * 1000)) : "0";
@@ -2712,7 +2790,7 @@ function updateNarrationPlayer() {
   if (position) {
     position.textContent = trackIndex >= 0
       ? `Line ${trackIndex + 1} of ${narrationTrackLineIds.length} · ${narrationAudioLanguage === "translation" ? "translated" : "source"} audio`
-      : `${narrationTrackLineIds.length} playable selected takes`;
+      : `${narrationTrackLineIds.length} playable takes`;
   }
 }
 
@@ -2746,25 +2824,67 @@ async function loadNarrationVoices() {
 }
 
 async function saveSelectedNarrationVoice() {
+  if (narrationConsentConflictBlocked() || narrationVoiceConsent) return;
+  narrationVoiceError = "";
   if (narrationRevisionWarning) { flash("Reload the changed narration revision before saving voice", "warn"); return; }
   if (!narration || narration.editable !== true || narration.setup_locked === true) { flash(narration && narration.setup_locked_reason || "Narration setup is not editable", "warn"); return; }
   const voice = selectedVoice();
-  if (!voice || narrationVoiceSaving || !narrationDraft) { flash("Choose a voice from the live AI33 catalog", "warn"); return; }
-  if (!window.confirm(`Save ${voice.name} (${voice.id}) as this film's canonical AI33 voice?\n\nThis appends a voice_selection decision to artifacts/decision_log.json and changes the narration revision. Any approval bound to the old revision or decision log must be reviewed again. This does not authorize paid generation.`)) return;
-  narrationVoiceSaving = true;
-  narrationError = "";
-  try {
-    const saved = await sendJSON(`/api/studio/${pid}/narration/voice`, "PUT", {
-      expected_digest: narrationDraft.digest, voice_id: voice.id, voice_name: voice.name,
-    });
-    applyNarration(saved, { preserveDraft: false });
-    selectedNarrationVoiceId = voice.id;
-    narrationRevisionWarning = "";
-    narrationReviewNotice = saved.review_notice || "Voice saved. Reload affected reviews before approval.";
-    flash(`Saved canonical AI33 voice ${voice.name} (${voice.id}) · re-review required`, "ok");
-  } catch (err) { narrationError = String(err.message || err); }
-  finally { narrationVoiceSaving = false; }
-  if (narrationStudioOpen) openNarrationStudio(); else render();
+  if (!voice || !narrationDraft) { flash("Choose a voice from the live AI33 catalog", "warn"); return; }
+  narrationVoiceConsent = { kind: "voice", voice: { id: voice.id, name: voice.name }, digest: narrationDraft.digest };
+  refreshNarrationTranslationState({ focus: "voice-consent" });
+}
+
+function cancelNarrationVoiceConsent() {
+  if (narrationConsentConflictBlocked()) return;
+  narrationVoiceConsent = null;
+  refreshNarrationTranslationState();
+}
+
+async function confirmNarrationVoiceConsent() {
+  const consent = narrationVoiceConsent;
+  if (!consent || voiceBatchBusy || narrationVoiceSaving || !narrationDraft) return;
+  if (consent.kind === "voice") {
+    const voice = selectedVoice();
+    if (narrationRevisionWarning || narrationDraft.digest !== consent.digest || !voice || voice.id !== consent.voice.id || voice.name !== consent.voice.name || narrationSetupChangeBlocked()) {
+      narrationVoiceConsent = null;
+      narrationVoiceError = "Voice or narration revision changed. Review the current Studio state and confirm again.";
+      refreshNarrationTranslationState();
+      return;
+    }
+    narrationVoiceConsent = null;
+    narrationVoiceSaving = true;
+    narrationVoiceError = "";
+    narrationError = "";
+    refreshNarrationTranslationState();
+    try {
+      const saved = await sendJSON(`/api/studio/${pid}/narration/voice`, "PUT", {
+        expected_digest: consent.digest, voice_id: voice.id, voice_name: voice.name,
+      });
+      applyNarration(saved, { preserveDraft: false });
+      selectedNarrationVoiceId = voice.id;
+      narrationRevisionWarning = "";
+      narrationReviewNotice = saved.review_notice || "Voice saved. Reload affected reviews before approval.";
+      flash(`Saved canonical AI33 voice ${voice.name} (${voice.id}) · re-review required`, "ok");
+    } catch (err) { narrationVoiceError = String(err.message || err); }
+    finally { narrationVoiceSaving = false; }
+    if (narrationStudioOpen) openNarrationStudio(); else render();
+    return;
+  }
+  if (narrationRevisionWarning || narrationDraft.digest !== consent.digest || narrationConsentConflictBlocked()) {
+    narrationVoiceConsent = null;
+    narrationVoiceError = "Narration changed before paid confirmation. Review the current Studio state and retry.";
+    refreshNarrationTranslationState();
+    return;
+  }
+  const voice = selectedVoice();
+  if (!voice || voice.id !== consent.voice.id || voice.name !== consent.voice.name || !narrationCanonicalVoiceMatches()) {
+    narrationVoiceConsent = null;
+    narrationVoiceError = "The canonical voice changed. Save and review the exact voice again before paid generation.";
+    refreshNarrationTranslationState();
+    return;
+  }
+  narrationVoiceConsent = null;
+  await executeNarrationVoiceBatch(consent);
 }
 
 function selectedNarrationTranslationModelDetails() {
@@ -2799,45 +2919,218 @@ async function loadNarrationTranslationModels(force = false) {
   return request;
 }
 
+function narrationVoiceConsentContent(consent) {
+  const detail = (label, value) => el("div", {}, el("dt", {}, label), el("dd", {}, value));
+  if (consent.kind === "voice") {
+    return el("section", { class: "narration-translation-consent", role: "dialog", "aria-modal": "false", "aria-labelledby": "narration-voice-consent-title", "data-narration-voice-consent": "voice" },
+      el("h3", { id: "narration-voice-consent-title" }, "Confirm canonical AI33 voice"),
+      el("p", {}, `Save ${consent.voice.name} (${consent.voice.id}) as this film's canonical voice?`),
+      el("dl", { class: "narration-translation-consent-details" }, detail("Narration revision", consent.digest)),
+      el("p", { class: "narration-translation-consent-warning" }, "This appends a voice_selection decision and changes the narration revision. Approvals bound to the old revision must be reviewed again. This does not authorize paid generation."),
+      el("div", { class: "narration-translation-consent-actions" },
+        el("button", { type: "button", class: "studio-btn primary", "data-narration-confirm-voice": "1", onclick: confirmNarrationVoiceConsent }, "Save canonical voice"),
+        el("button", { type: "button", class: "studio-btn", "data-narration-cancel-voice": "1", onclick: cancelNarrationVoiceConsent }, "Cancel")));
+  }
+  if (consent.kind === "sample-review") {
+    const sample = consent.sample;
+    return el("section", { class: "narration-translation-consent", role: "dialog", "aria-modal": "false", "aria-labelledby": "narration-voice-consent-title", "data-narration-voice-consent": "sample-review" },
+      el("h3", { id: "narration-voice-consent-title" }, "Review AI33 sample performance"),
+      el("p", {}, "Listen to the saved sample in the player before authorizing any remaining paid lines."),
+      el("dl", { class: "narration-translation-consent-details" },
+        detail("Sample line", sample.lineId), detail("Take", sample.takeId), detail("SHA-256", sample.sha256),
+        detail("Exact text", sample.text), detail("Saved output", sample.outputPath)),
+      el("p", { class: "narration-translation-consent-warning" }, "Confirm only after listening and approving this exact voice performance. This approval applies only to the remaining-line consent shown next."),
+      el("div", { class: "narration-translation-consent-actions" },
+        el("button", { type: "button", class: "studio-btn primary", "data-narration-confirm-sample-review": "1", onclick: () => prepareNarrationVoiceBatch(consent.request, { sampleReviewed: true }) }, "Sample reviewed; continue"),
+        el("button", { type: "button", class: "studio-btn", "data-narration-cancel-voice": "1", onclick: cancelNarrationVoiceConsent }, "Cancel")));
+  }
+  const paid = consent.kind === "sample";
+  return el("section", { class: "narration-translation-consent", role: "dialog", "aria-modal": "false", "aria-labelledby": "narration-voice-consent-title", "data-narration-voice-consent": consent.kind },
+    el("h3", { id: "narration-voice-consent-title" }, paid ? "Confirm paid AI33 sample generation" : "Confirm paid AI33 remaining-line batch"),
+    el("p", {}, paid ? "Generate one paid sample with no automatic retry?" : `Generate ${consent.request.line_ids.length} paid remaining lines with no automatic retry?`),
+    el("dl", { class: "narration-translation-consent-details" },
+      detail("Provider", "AI33 via OpenMontage tts_selector"), detail("Voice", `${consent.voice.name} (${consent.voice.id})`),
+      detail("Narration revision", consent.digest), detail("Language", consent.request.generation_language),
+      detail("Settings", JSON.stringify(consent.request.settings)), detail("Output", JSON.stringify(consent.request.output_locations)),
+      detail("Line IDs", consent.request.line_ids.join(", ")), detail("Cost", "unquoted; account pricing applies."),
+      ...(consent.exact ? [detail("Exact sample text", consent.exact.text), detail("Exact output path", consent.exact.output_path)] : []),
+      ...(!paid && consent.sample ? [detail("Approved sample take", consent.sample.takeId), detail("Approved sample SHA-256", consent.sample.sha256), detail("Approved sample text", consent.sample.text), detail("Saved sample path", consent.sample.outputPath)] : [])),
+    el("p", { class: "studio-muted" }, "Each completed take is selected immediately and remains playable even if local ASR fails. Transcription failure requires review; it does not discard audio or authorize a retry."),
+    el("div", { class: "narration-translation-consent-actions" },
+      el("button", { type: "button", class: "studio-btn primary", "data-narration-confirm-paid-voice": "1", onclick: confirmNarrationVoiceConsent }, paid ? "Generate paid sample" : "Generate paid batch"),
+      el("button", { type: "button", class: "studio-btn", "data-narration-cancel-voice": "1", onclick: cancelNarrationVoiceConsent }, "Cancel")));
+}
+
+function narrationTranslationStateContent() {
+  if (narrationVoiceConsent) return narrationVoiceConsentContent(narrationVoiceConsent);
+  if (voiceBatchBusy) return el("p", { class: "studio-inline-status narration-translation-progress", role: "status", "aria-live": "polite", "data-narration-voice-progress": "1" }, "Generating consented AI33 audio — no automatic retry…");
+  if (narrationVoiceSaving) return el("p", { class: "studio-inline-status narration-translation-progress", role: "status", "aria-live": "polite", "data-narration-voice-progress": "1" }, "Saving canonical AI33 voice…");
+  if (narrationVoicePlanBusy) return el("p", { class: "studio-inline-status narration-translation-progress", role: "status", "aria-live": "polite", "data-narration-voice-plan-progress": "1" }, "Preparing exact AI33 consent plan…");
+  if (narrationVoiceError) return el("div", { class: "studio-error narration-translation-error", role: "alert", "data-narration-voice-error": "1" }, el("p", {}, narrationVoiceError));
+  const consent = narrationTranslationConsent;
+  if (consent) {
+    const detail = (label, value, key) => el("div", {},
+      el("dt", {}, label),
+      el("dd", { [`data-translation-consent-${key}`]: "1" }, value));
+    return el("section", {
+      class: "narration-translation-consent", role: "dialog", "aria-modal": "false",
+      "aria-labelledby": "narration-translation-consent-title", "data-narration-translation-consent": "1",
+    },
+      el("h3", { id: "narration-translation-consent-title" }, "Confirm paid A6 translation"),
+      el("p", {}, `Send ${consent.lineIds.length} English production narration lines to A6 for translation into ${consent.targetLanguage}?`),
+      el("dl", { class: "narration-translation-consent-details" },
+        detail("Provider", "A6", "provider"),
+        detail("Model", `${consent.model.name} (${consent.model.id})`, "model"),
+        detail("Narration revision", consent.digest, "revision"),
+        detail("Cost", "unquoted; account pricing applies.", "cost")),
+      consent.replaceDirty ? el("p", { class: "narration-translation-consent-warning" }, "This replaces unsaved target cells with a new A6 draft. Cancel to keep your current edits, or save them before translating.") : null,
+      el("p", { class: "studio-muted" }, "The result is an unsaved editable draft. Review every line, then use Save lines to store it as reviewed production translation."),
+      el("div", { class: "narration-translation-consent-actions" },
+        el("button", { type: "button", class: "studio-btn primary", "data-narration-confirm-translation": "1", onclick: confirmNarrationTranslation }, "Confirm translation"),
+        el("button", { type: "button", class: "studio-btn", "data-narration-cancel-translation": "1", onclick: cancelNarrationTranslation }, "Cancel")));
+  }
+  if (narrationTranslationBusy) {
+    return el("p", { class: "studio-inline-status narration-translation-progress", role: "status", "aria-live": "polite", "data-narration-translation-progress": "1" }, narrationTranslationStatus);
+  }
+  if (narrationTranslationError) {
+    return el("div", { class: "studio-error narration-translation-error", role: "alert", "data-narration-translation-error": "1" },
+      el("p", {}, `Translation failed — ${narrationTranslationError}`),
+      el("button", { type: "button", class: "studio-btn", "data-narration-retry-translation": "1", onclick: translateProductionNarration }, "Retry translation"));
+  }
+  if (narrationTranslationStatus) {
+    return el("p", { class: "studio-inline-status narration-translation-complete", role: "status", "aria-live": "polite", "data-narration-translation-success": "1" }, narrationTranslationStatus);
+  }
+  return null;
+}
+
+function refreshNarrationTranslationState({ focus = "none" } = {}) {
+  const host = modalHost.querySelector("[data-narration-translation-state]");
+  if (host) {
+    const content = narrationTranslationStateContent();
+    host.replaceChildren(...(content ? [content] : []));
+  }
+  const interactionBlocked = narrationInteractionBlocked();
+  const setupBlocked = narrationSetupChangeBlocked();
+  syncNarrationDirtyState();
+  const translate = modalHost.querySelector("[data-narration-translate]");
+  if (translate) {
+    translate.disabled = interactionBlocked || setupBlocked || !narrationDraft.targetLanguage.trim() || !selectedNarrationTranslationModel || Boolean(narrationTranslationModelsLoading);
+    translate.textContent = narrationTranslationBusy ? "Translating…" : narrationTranslationError ? "Retry translation" : `Translate ${narrationLanguageName(narration.source_language || "en")} to ${narrationLanguageName(narrationDraft.targetLanguage || "si")}`;
+  }
+  const model = modalHost.querySelector('[aria-label="A6 translation model"]');
+  if (model) model.disabled = interactionBlocked || setupBlocked || Boolean(narrationTranslationModelsLoading) || !narrationTranslationModels || !narrationTranslationModels.length;
+  const target = modalHost.querySelector('[aria-label="Target language"]');
+  if (target) target.disabled = interactionBlocked || setupBlocked;
+  const audio = modalHost.querySelector('[aria-label="Production narration audio language"]');
+  if (audio) audio.disabled = interactionBlocked;
+  const voice = modalHost.querySelector(".narration-voice-select");
+  if (voice) voice.disabled = interactionBlocked || setupBlocked || narrationVoiceSaving;
+  const close = modalHost.querySelector(".narration-close");
+  if (close) close.disabled = interactionBlocked;
+  const reload = modalHost.querySelector("[data-narration-reload]");
+  if (reload) reload.disabled = interactionBlocked;
+  const saveVoiceButton = modalHost.querySelector("[data-narration-save-voice]");
+  if (saveVoiceButton) saveVoiceButton.disabled = interactionBlocked || setupBlocked || !selectedVoice();
+  modalHost.querySelectorAll('[data-line-field="target"]').forEach((cell) => {
+    const editable = !interactionBlocked && narration && narration.editable === true && narration.setup_locked !== true && !narrationRevisionWarning;
+    cell.classList.toggle("is-editable", Boolean(editable));
+    cell.setAttribute("contenteditable", editable ? "true" : "false");
+    cell.setAttribute("aria-readonly", editable ? "false" : "true");
+    const lineId = cell.closest(".narration-line-card").dataset.lineId;
+    const line = (narration.lines || []).find((item) => item.line_id === lineId);
+    const targetLanguage = narrationDraft.targetLanguage || line && line.target_language || narration.target_language || "si";
+    cell.setAttribute("aria-label", `${editable ? "Editable production narration translation" : "Read-only saved translation"} for line ${lineId}`);
+    cell.setAttribute("lang", targetLanguage);
+    cell.setAttribute("data-placeholder", editable ? `${narrationLanguageName(targetLanguage)} line…` : "No saved translation");
+    cell.setAttribute("tabindex", editable ? "0" : "-1");
+  });
+  if (focus === "consent") modalHost.querySelector("[data-narration-confirm-translation]")?.focus();
+  if (focus === "voice-consent") modalHost.querySelector("[data-narration-confirm-voice], [data-narration-confirm-sample-review], [data-narration-confirm-paid-voice]")?.focus();
+  if (focus === "translate" && translate) translate.focus();
+}
+
 async function translateProductionNarration() {
+  if (narrationInteractionBlocked()) return;
   if (narrationRevisionWarning) { flash("Reload the changed narration revision before translating", "warn"); return; }
   if (!narration || narration.editable !== true || narration.setup_locked === true) { flash(narration && narration.setup_locked_reason || "Narration setup is not editable", "warn"); return; }
   const targetLanguage = narrationDraft && narrationDraft.targetLanguage.trim();
   const model = selectedNarrationTranslationModelDetails();
-  if (!targetLanguage || narrationTranslationBusy || !narrationDraft) { flash("Choose the target production language first", "warn"); return; }
+  if (!targetLanguage || !narrationDraft) { flash("Choose the target production language first", "warn"); return; }
   if (!model) { flash("Choose an available A6 translation model or Refresh models", "warn"); return; }
-  if (narrationDirty && !window.confirm("Replace unsaved target cells with a new A6 draft? Save your current edits first if you want to keep them.")) return;
   const sourceLanguage = String(narration.source_language || "en").toLowerCase();
   if (!["en", "en-us", "en-gb", "english"].includes(sourceLanguage)) { flash("One-click production translation currently requires English source lines", "warn"); return; }
-  const lineIds = (narration.lines || []).map((line) => line.line_id);
-  const approved = window.confirm(`Send ${lineIds.length} English production narration lines to A6 for translation into ${targetLanguage}?\n\nProvider: A6\nModel: ${model.name} (${model.id})\nNarration revision: ${narrationDraft.digest}\nCost: unquoted; account pricing applies.\n\nThe result is an unsaved editable draft. Review every line, then use Save lines to store it as reviewed production translation.`);
-  if (!approved) return;
+  narrationTranslationConsent = {
+    lineIds: (narration.lines || []).map((line) => line.line_id),
+    targetLanguage,
+    model: { id: model.id, name: model.name },
+    digest: narrationDraft.digest,
+    replaceDirty: narrationDirty,
+    previousStatus: narrationTranslationStatus,
+    previousError: narrationTranslationError,
+  };
+  narrationTranslationStatus = "";
+  narrationTranslationError = "";
+  refreshNarrationTranslationState({ focus: "consent" });
+}
+
+function cancelNarrationTranslation() {
+  if (narrationTranslationBusy) return;
+  const consent = narrationTranslationConsent;
+  narrationTranslationConsent = null;
+  narrationTranslationStatus = consent ? consent.previousStatus : "";
+  narrationTranslationError = consent ? consent.previousError : "";
+  refreshNarrationTranslationState({ focus: "translate" });
+}
+
+async function confirmNarrationTranslation() {
+  const consent = narrationTranslationConsent;
+  if (!consent || narrationTranslationBusy || !narrationDraft) return;
+  if (narrationRevisionWarning || narrationDraft.digest !== consent.digest || narrationDraft.targetLanguage.trim() !== consent.targetLanguage || selectedNarrationTranslationModel !== consent.model.id) {
+    narrationTranslationConsent = null;
+    narrationTranslationError = "Translation settings or narration revision changed. Review the current Studio state and retry.";
+    refreshNarrationTranslationState({ focus: "translate" });
+    return;
+  }
+  narrationTranslationConsent = null;
   narrationTranslationBusy = true;
-  narrationError = "";
-  openNarrationStudio();
+  narrationTranslationError = "";
+  narrationTranslationStatus = `Translating ${consent.lineIds.length} lines with ${consent.model.name}…`;
+  refreshNarrationTranslationState();
   try {
     const result = await sendJSON(`/api/studio/${pid}/narration/translate`, "POST", {
-      expected_digest: narrationDraft.digest, target_language: targetLanguage, model: model.id, line_ids: lineIds,
+      expected_digest: consent.digest, target_language: consent.targetLanguage, model: consent.model.id, line_ids: consent.lineIds,
       paid_translation_consent: {
         confirmed: true, provider: "a6", operation: "narration_translation", cost_acknowledged: true,
-        expected_digest: narrationDraft.digest, target_language: targetLanguage, model: model.id,
+        expected_digest: consent.digest, target_language: consent.targetLanguage, model: consent.model.id,
       },
     });
     const generatedTexts = {};
     const generatedTextHashes = {};
     for (const line of result.lines || []) {
       narrationDraft.texts[line.line_id] = line.translated_text;
+      const row = modalHost.querySelectorAll(".narration-line-card[data-line-id]").find((item) => item.dataset.lineId === line.line_id);
+      const cell = row && row.querySelector('[data-line-field="target"]');
+      if (cell) {
+        cell.replaceChildren(narrationWordNodes(line.translated_text, "target"));
+        cell.dataset.empty = line.translated_text ? "false" : "true";
+        cell.closest(".narration-line-card").dataset.targetText = line.translated_text;
+      }
       generatedTexts[line.line_id] = line.translated_text;
       generatedTextHashes[line.line_id] = line.translated_text_sha256 || "";
     }
-    narrationDraft.translationProvenance = { provider: "a6", model: result.model || model.id, sourceDigest: result.expected_digest, targetLanguage: result.target_language, generatedTexts, generatedTextHashes };
-    selectedNarrationTranslationModel = result.model || model.id;
+    narrationDraft.translationProvenance = { provider: "a6", model: result.model || consent.model.id, sourceDigest: result.expected_digest, targetLanguage: result.target_language, generatedTexts, generatedTextHashes };
+    selectedNarrationTranslationModel = result.model || consent.model.id;
     narrationAudioLanguage = "translation";
+    narrationTranslationStatus = "Translation complete — review every line, then Save lines";
     syncNarrationDirtyState();
-    flash("A6 draft loaded into editable cells · review and Save lines", "ok");
-  } catch (err) { narrationError = String(err.message || err); }
-  finally { narrationTranslationBusy = false; }
-  openNarrationStudio();
+    flash("Translation complete — review every line, then Save lines", "ok");
+  } catch (err) {
+    narrationTranslationStatus = "";
+    narrationTranslationError = String(err.message || err);
+  } finally {
+    narrationTranslationBusy = false;
+    refreshNarrationTranslationState();
+  }
 }
 
 function selectedVoice() {
@@ -2850,8 +3143,8 @@ function buildNarrationTrack() {
   narrationTrackDurations = [];
   const activeField = narrationAudioLanguage === "translation" ? "target" : "source";
   for (const line of (narration && narration.lines) || []) {
-    const take = selectedNarrationTake(line);
-    if (!take || narrationTakeField(line, take) !== activeField) continue;
+    const take = playbackNarrationTake(line);
+    if (!take || !take.media_path || narrationTakeField(line, take) !== activeField) continue;
     narrationTrackLineIds.push(line.line_id);
     const reported = Number(take.duration_seconds || line.duration_seconds || (take.transcript && take.transcript.duration_seconds));
     const measured = narrationMeasuredDurations.get(take.take_id);
@@ -2861,7 +3154,7 @@ function buildNarrationTrack() {
   return narrationTrackDurations.reduce((sum, duration) => sum + duration, 0);
 }
 
-async function playNarrationLine(index, at = 0) {
+async function playNarrationLine(index, at = 0, play = true) {
   buildNarrationTrack();
   if (index < 0 || index >= narrationTrackLineIds.length) {
     flash("No selected takes match this audio language", "warn");
@@ -2870,10 +3163,29 @@ async function playNarrationLine(index, at = 0) {
   narrationTrackIndex = index;
   const lineId = narrationTrackLineIds[index];
   const line = narration.lines.find((item) => item.line_id === lineId);
-  const take = line && selectedNarrationTake(line);
+  const take = line && playbackNarrationTake(line);
   if (!take) return;
-  await playTake(lineId, take, { track: true, at });
+  await playTake(lineId, take, { track: true, at, play });
   updateNarrationPlayer();
+}
+
+async function toggleNarrationLine(lineId) {
+  const line = (narration.lines || []).find((item) => item.line_id === lineId);
+  const take = line && playbackNarrationTake(line);
+  if (!take || !take.media_path) return;
+  if (activeNarrationLine === lineId && activeNarrationTakeId === take.take_id && playerAudio) {
+    if (!playerAudio.paused) {
+      playerAudio.pause();
+      return;
+    }
+    narrationTrackActive = false;
+    narrationTrackIndex = -1;
+    try { await playerAudio.play(); }
+    catch (err) { flash(`Playback failed: ${err.message}`, "err"); }
+    updateNarrationPlayer();
+    return;
+  }
+  await playTake(lineId, take);
 }
 
 function seekNarrationTrack(event) {
@@ -2891,21 +3203,24 @@ function seekNarrationTrack(event) {
   playNarrationLine(index, remaining);
 }
 
-function stepNarrationTrack(direction) {
+async function stepNarrationTrack(direction) {
   buildNarrationTrack();
   if (!narrationTrackLineIds.length) return;
-  if (!narrationTrackActive) {
-    playNarrationLine(direction > 0 ? 0 : narrationTrackLineIds.length - 1);
+  const playing = Boolean(playerAudio && !playerAudio.paused && activeNarrationLine);
+  const currentIndex = activeNarrationLine ? narrationTrackLineIds.indexOf(activeNarrationLine) : -1;
+  const index = narrationTrackActive && narrationTrackIndex >= 0 ? narrationTrackIndex : currentIndex;
+  if (index < 0) {
+    await playNarrationLine(direction > 0 ? 0 : narrationTrackLineIds.length - 1, 0, playing);
     return;
   }
   const currentTime = playerAudio && Number.isFinite(playerAudio.currentTime) ? playerAudio.currentTime : 0;
-  if (direction < 0 && (currentTime > 1.5 || narrationTrackIndex === 0)) {
-    playNarrationLine(narrationTrackIndex, 0);
+  if (direction < 0 && (currentTime > 1.5 || index === 0)) {
+    await playNarrationLine(index, 0, playing);
     return;
   }
-  const next = narrationTrackIndex + direction;
+  const next = index + direction;
   if (next < 0 || next >= narrationTrackLineIds.length) return;
-  playNarrationLine(next);
+  await playNarrationLine(next, 0, playing);
 }
 
 function restartNarrationTrack() {
@@ -2933,9 +3248,12 @@ function stopNarrationTrack() {
 }
 
 function closeNarrationStudio() {
+  if (narrationInteractionBlocked()) return;
   if (narrationDirty && !window.confirm("Close with unsaved production translation edits?")) return;
   stopNarrationTrack();
   narrationStudioOpen = false;
+  narrationTranslationStatus = "";
+  narrationTranslationError = "";
   modalHost.classList.remove("open");
   modalHost.classList.remove("narration-open");
   document.body.style.overflow = narrationBodyOverflow;
@@ -2944,6 +3262,7 @@ function closeNarrationStudio() {
 }
 
 async function openNarrationStudio() {
+  if (narrationConsentConflictBlocked()) return;
   const stages = (snapshot && snapshot.stages) || (boardState && boardState.stages) || [];
   if (sourceOnlyNarrationSelected(stages) || !narration || !narration.found || narration.editable === false || !narrationDraft) {
     if (narrationStudioOpen) closeNarrationStudio();
@@ -2964,7 +3283,7 @@ async function openNarrationStudio() {
   const close = el("button", { type: "button", class: "narration-close", onclick: closeNarrationStudio, "aria-label": "Close local narration", title: "Close local narration" }, "×");
   const target = el("select", {
     class: "studio-input st-language-input", "aria-label": "Target language",
-    disabled: setupBlocked || narrationTranslationBusy ? "disabled" : null,
+    disabled: setupBlocked || narrationInteractionBlocked() ? "disabled" : null,
     onchange: (event) => {
       narrationDraft.targetLanguage = event.target.value;
       syncNarrationDirtyState();
@@ -2977,7 +3296,7 @@ async function openNarrationStudio() {
   target.value = selectedTargetLanguage === "si" ? "si" : narrationDraft.targetLanguage || selectedTargetLanguage;
   const translationModel = el("select", {
     class: "studio-input narration-translation-model", "aria-label": "A6 translation model",
-    disabled: setupBlocked || narrationTranslationBusy || narrationTranslationModelsLoading || !narrationTranslationModels || !narrationTranslationModels.length ? "disabled" : null,
+    disabled: setupBlocked || narrationInteractionBlocked() || narrationTranslationModelsLoading || !narrationTranslationModels || !narrationTranslationModels.length ? "disabled" : null,
     onchange: (event) => {
       selectedNarrationTranslationModel = event.target.value;
       syncNarrationDirtyState();
@@ -2991,6 +3310,7 @@ async function openNarrationStudio() {
   }
   const audioLanguage = el("select", {
     class: "studio-input", "aria-label": "Production narration audio language",
+    disabled: narrationInteractionBlocked() ? "disabled" : null,
     onchange: (event) => {
       if (narrationDirty && event.target.value === "translation" && !window.confirm("Continue with unsaved translation edits in the editor? Save before paid generation.")) {
         event.target.value = narrationAudioLanguage;
@@ -3004,16 +3324,18 @@ async function openNarrationStudio() {
     el("option", { value: "source" }, `Source audio · ${narration.source_language || "source language"}`),
     el("option", { value: "translation" }, `Translated audio · ${narrationDraft.targetLanguage || narration.target_language || "choose production language"}`));
   audioLanguage.value = narrationAudioLanguage;
-  const voicePicker = el("select", { class: "studio-input narration-voice-select", "aria-label": "AI33 clone voice ID", disabled: setupBlocked || narrationVoiceSaving ? "disabled" : null, onchange: (event) => { selectedNarrationVoiceId = event.target.value; syncNarrationDirtyState(); } });
+  const voicePicker = el("select", { class: "studio-input narration-voice-select", "aria-label": "AI33 clone voice ID", disabled: setupBlocked || narrationVoiceSaving || narrationInteractionBlocked() ? "disabled" : null, onchange: (event) => { selectedNarrationVoiceId = event.target.value; syncNarrationDirtyState(); } });
   voicePicker.append(el("option", { value: "" }, narrationVoices && narrationVoices.length ? "Choose AI33 clone voice" : "AI33 catalog unavailable"));
   for (const voice of narrationVoices || []) voicePicker.append(el("option", { value: voice.id }, `${voice.name} (${voice.id})`));
   if (selectedNarrationVoiceId) voicePicker.value = selectedNarrationVoiceId;
   const totalDuration = buildNarrationTrack();
+  const translationStateContent = narrationTranslationStateContent();
+  const translationState = el("div", { class: "narration-translation-state", "data-narration-translation-state": "1" }, ...(translationStateContent ? [translationStateContent] : []));
   const saveButton = el("button", {
     type: "button", class: "studio-btn", "data-narration-save": "1",
     "aria-label": "Save production narration lines",
     title: "Save digest-bound production translation edits",
-    disabled: narrationSaving || setupBlocked || !narrationDirty ? "disabled" : null,
+    disabled: narrationSaving || narrationInteractionBlocked() || setupBlocked || !narrationDirty ? "disabled" : null,
     onclick: saveNarration,
   }, "Save lines");
   const sourceName = narrationLanguageName(narration.source_language || "en");
@@ -3026,6 +3348,7 @@ async function openNarrationStudio() {
   const voiceName = narration.voice_selection && narration.voice_selection.voice_name || voice && (voice.name || voice.voice_name);
   const voiceId = narration.voice_selection && narration.voice_selection.voice_id || voice && (voice.id || voice.voice_id);
   const generateBatchButton = el("button", { type: "button", class: "studio-btn primary", "data-narration-generate-batch": "1", disabled: narrationBatchBlocked() ? "disabled" : null, onclick: () => generateVoiceBatch({}) }, voiceBatchBusy ? "Generating…" : "Generate AI33 selected lines…");
+  if (narrationInteractionBlocked()) close.disabled = true;
   const generationConsent = el("div", { class: "narration-consent", role: "note", "aria-label": "Paid AI narration consent boundary" },
     el("strong", {}, "Paid AI33 generation — no microphone recording in this workflow."),
     el("p", {}, "Generate or Regenerate uses paid AI33 voice synthesis only after exact per-line or per-batch confirmation. Nothing is generated without that consent. No microphone upload or recording is exposed."));
@@ -3039,8 +3362,8 @@ async function openNarrationStudio() {
     el("div", { class: "studio-row narration-modal-toolbar" },
       el("label", { class: "studio-field" }, el("span", {}, "Audio language"), audioLanguage),
       el("label", { class: "studio-field narration-voice-field" }, el("span", {}, "Voice"), voicePicker),
-      el("button", { type: "button", class: "studio-btn", "data-narration-save-voice": "1", disabled: narrationVoiceSaving || setupBlocked || !selectedVoice() ? "disabled" : null, onclick: saveSelectedNarrationVoice }, narrationVoiceSaving ? "Saving voice…" : "Save canonical voice"),
-      el("button", { type: "button", class: "studio-btn", onclick: reloadNarration }, "Reload"),
+      el("button", { type: "button", class: "studio-btn", "data-narration-save-voice": "1", disabled: narrationVoiceSaving || narrationInteractionBlocked() || setupBlocked || !selectedVoice() ? "disabled" : null, onclick: saveSelectedNarrationVoice }, narrationVoiceSaving ? "Saving voice…" : "Save canonical voice"),
+      el("button", { type: "button", class: "studio-btn", "data-narration-reload": "1", disabled: narrationInteractionBlocked() ? "disabled" : null, onclick: reloadNarration }, "Reload"),
       voiceStatus));
   const generation = el("details", { class: "narration-record" },
     el("summary", { "aria-label": "AI narration" }, el("span", { class: "narration-record-label", "data-compact-label": "AI audio" }, "AI narration"), " ", el("span", { class: "studio-muted narration-record-summary", role: "status", "aria-live": "polite" }, narrationDraft.translationProvenance || narrationDirty ? "Save lines to keep the edited rows before generating AI narration." : `${lineCount} saved ${lineCount === 1 ? "line" : "lines"} ready; about ${estimatedDuration} of speech.`)),
@@ -3055,19 +3378,19 @@ async function openNarrationStudio() {
       el("label", { class: "studio-field" }, el("span", {}, "A6 translation model"), translationModel),
       el("label", { class: "studio-field st-language-field" }, el("span", {}, "Target language"), target),
       el("div", { class: "narration-translation-actions" },
-        el("button", { type: "button", class: "studio-btn primary", "data-narration-translate": "1", disabled: narrationTranslationBusy || setupBlocked || !narrationDraft.targetLanguage.trim() || !selectedNarrationTranslationModel || narrationTranslationModelsLoading ? "disabled" : null, onclick: translateProductionNarration }, narrationTranslationBusy ? "Translating…" : `Translate ${sourceName} to ${targetName}`),
-        el("button", { type: "button", class: "studio-btn", "data-narration-refresh-models": "1", disabled: narrationTranslationModelsLoading || narrationTranslationBusy ? "disabled" : null, onclick: () => loadNarrationTranslationModels(true) }, narrationTranslationModelsLoading ? "Refreshing…" : "Refresh models"))),
+        el("button", { type: "button", class: "studio-btn primary", "data-narration-translate": "1", disabled: narrationInteractionBlocked() || setupBlocked || !narrationDraft.targetLanguage.trim() || !selectedNarrationTranslationModel || narrationTranslationModelsLoading ? "disabled" : null, onclick: translateProductionNarration }, narrationTranslationBusy ? "Translating…" : narrationTranslationError ? "Retry translation" : `Translate ${sourceName} to ${targetName}`),
+        el("button", { type: "button", class: "studio-btn", "data-narration-refresh-models": "1", disabled: narrationTranslationModelsLoading || narrationInteractionBlocked() ? "disabled" : null, onclick: () => loadNarrationTranslationModels(true) }, narrationTranslationModelsLoading ? "Refreshing…" : "Refresh models"))),
     narrationTranslationModelError ? el("p", { class: "studio-error", role: "alert", "data-narration-model-error": "1" }, narrationTranslationModelError) : null);
   const playback = el("div", { class: "narration-playback", role: "group", "aria-label": "Narration playback controls" },
-    el("button", { type: "button", class: "studio-btn", "data-narration-play": "1", onclick: toggleNarrationPlayback }, "Play"),
+    el("button", { type: "button", class: "studio-btn", "data-narration-play": "1", "aria-label": "Play narration", "aria-pressed": "false", onclick: toggleNarrationPlayback }, "Play"),
     el("button", { type: "button", class: "studio-btn", "data-narration-previous": "1", "aria-label": "Previous narration line", onclick: () => stepNarrationTrack(-1) }, "Previous line"),
     el("button", { type: "button", class: "studio-btn", "data-narration-next": "1", "aria-label": "Next narration line", onclick: () => stepNarrationTrack(1) }, "Next line"),
-    el("button", { type: "button", class: "studio-btn", "data-narration-restart": "1", "aria-label": "Restart full narration track", onclick: restartNarrationTrack }, "Restart"),
+    el("button", { type: "button", class: "studio-btn", "data-narration-restart": "1", "aria-label": "Restart the full narration track", onclick: restartNarrationTrack }, "Restart"),
     saveButton,
     el("input", { type: "range", min: "0", max: "1000", value: "0", "aria-label": "Seek full narration track", "data-narration-seek": "1", oninput: seekNarrationTrack }),
     el("span", { class: "studio-muted narration-track-time", "data-narration-time": "1" }, `0:00 / ${fmtDuration(totalDuration)}`),
     el("button", { type: "button", class: "studio-btn narration-track-stop", "aria-label": "Stop narration track", onclick: stopNarrationTrack }, "Stop"),
-    el("span", { class: "studio-muted narration-track-position narration-sr-only", "data-narration-position": "1" }, `${narrationTrackLineIds.length} playable selected takes`));
+    el("span", { class: "studio-muted narration-track-position narration-sr-only", "data-narration-position": "1" }, `${narrationTrackLineIds.length} playable takes`));
   const sourceLanguage = sourceName;
   const targetLanguage = targetName;
   const compareHead = el("div", { class: "narration-compare-head" },
@@ -3077,16 +3400,18 @@ async function openNarrationStudio() {
       : narration.translation_provenance && narration.translation_provenance.model ? el("p", { class: "studio-muted narration-sr-only", role: "status", "data-narration-translation-provenance": "1" }, `Saved A6 translation · ${narration.translation_provenance.model} · reviewed in Backlot`) : null);
   const head = el("div", { class: "narration-editor-head", role: "row" },
     el("span", { role: "columnheader" }, "#"), el("span", { role: "columnheader" }, sourceLanguage), el("span", { role: "columnheader" }, targetLanguage),
-    el("span", { class: "narration-sr-only", role: "columnheader" }, "Audio and status"));
+    el("span", { role: "columnheader" }, "Generated Audio"));
   const list = el("div", { class: "narration-script-list", "data-narration-script": "1", role: "table", "aria-label": `${sourceLanguage} and ${targetLanguage} narration lines` }, head);
   const reviewItems = [];
   if (voiceBatchSelection === null) voiceBatchSelection = new Set((narration.lines || []).slice(0, 200).map((line) => line.line_id));
   (narration.lines || []).forEach((line, lineIndex) => {
     const selected = selectedNarrationTake(line);
-    const transcript = selected && selected.transcript && selected.transcript.segments ? selected.transcript : null;
+    const displayed = displayNarrationTake(line);
+    const playable = playbackNarrationTake(line);
+    const transcript = displayed && displayed.transcript && displayed.transcript.segments ? displayed.transcript : null;
     const attention = narrationAttention(line);
-    const takeState = narrationTakeStateLabel(line, selected);
-    const duration = selected ? formatNarrationTakeDuration(selected) : "—";
+    const takeState = narrationTakeStateLabel(line, displayed);
+    const duration = displayed ? formatNarrationTakeDuration(displayed) : "—";
     const batchSelect = el("input", {
       type: "checkbox", checked: voiceBatchSelection.has(line.line_id) ? "checked" : null,
       "aria-label": `Include ${line.line_id} in paid voice batch`,
@@ -3107,13 +3432,16 @@ async function openNarrationStudio() {
     }, narrationLineIcon(selected ? "regenerate" : "generate"), selected ? "Regenerate" : "Generate");
     const lineMeta = el("span", { class: "narration-line-meta" },
       el("span", { class: "narration-line-duration" }, `${duration} `),
-      el("span", { class: `narration-line-status${takeState.state === "warn" ? " warn" : ""}`, "data-state": takeState.state, title: attention.join(" · ") }, takeState.text));
+      el("span", { class: `narration-line-status${takeState.state === "warn" ? " warn" : ""}`, "data-state": takeState.state, title: displayed && displayed.transcript_error || attention.join(" · ") }, takeState.text));
     const lineActions = el("div", { class: "narration-line-actions", role: "cell", "aria-label": `Audio and status for line ${String(lineIndex + 1).padStart(2, "0")}` },
       el("div", { class: "narration-line-primary-actions" },
         el("button", {
-          type: "button", class: "studio-btn narration-line-play", disabled: !selected ? "disabled" : null,
-          "aria-label": `Play generated audio for line ${String(lineIndex + 1).padStart(2, "0")}`,
-          onclick: () => selected && playTake(line.line_id, selected),
+          type: "button", class: "studio-btn narration-line-play", disabled: !playable || !playable.media_path ? "disabled" : null,
+          "data-play-line": line.line_id,
+          title: `Play line ${String(lineIndex + 1).padStart(2, "0")}`,
+          "aria-label": `Play line ${String(lineIndex + 1).padStart(2, "0")}`,
+          "aria-pressed": "false",
+          onclick: () => toggleNarrationLine(line.line_id),
         }, narrationLineIcon("play")),
         reRecord),
       lineMeta);
@@ -3127,8 +3455,14 @@ async function openNarrationStudio() {
       el("div", { class: "narration-line-cell narration-source-cell", role: "cell" }, narrationSourceCell(line)),
       el("div", { class: "narration-line-cell narration-target-cell", role: "cell" }, narrationTargetCell(line)),
       lineActions);
+    if (selected && selected.transcript_error) {
+      reviewItems.push({ line, lineIndex, transcriptDetails: el("div", { class: "studio-error narration-transcript-error", role: "status", "data-transcript-error-take-id": selected.take_id },
+        el("p", {}, `Generated — transcript unavailable. ${selected.transcript_error}`),
+        el("p", { class: "studio-muted" }, "Audio is saved, selected, and playable. Retry local ASR, then review the transcript before narration approval."),
+        el("button", { type: "button", class: "studio-btn", disabled: narrationInteractionBlocked() ? "disabled" : null, onclick: () => transcribeTake(line, selected) }, "Retry ASR")) });
+    }
     if (transcript) {
-      const follow = el("div", { class: "narration-follow", "data-transcript-take-id": selected.take_id });
+      const follow = el("div", { class: "narration-follow", "data-transcript-take-id": displayed.take_id });
       let transcriptWordOffset = 0;
       transcript.segments.forEach((segment, segmentIndex) => {
         const sentence = el("span", { class: "narration-segment", "data-line-id": line.line_id, "data-start": String(segment.start), "data-end": String(segment.end) });
@@ -3143,10 +3477,10 @@ async function openNarrationStudio() {
         follow.append(sentence, document.createTextNode(" "));
       });
       const transcriptDetails = el("details", { class: "narration-transcript" },
-        el("summary", {}, `Local ASR · ${transcript.language || narrationTakeLanguage(line, selected)} · ${transcript.segments.length} segments · ${transcript.reviewed ? "reviewed" : "needs review"}`),
+        el("summary", {}, `Local ASR · ${transcript.language || narrationTakeLanguage(line, displayed)} · ${transcript.segments.length} segments · ${transcript.reviewed ? "reviewed" : "needs review"}`),
         follow,
         el("div", { class: "studio-row" },
-          el("button", { type: "button", class: "studio-btn", onclick: () => reviewTakeTranscript(line, selected, !transcript.reviewed) }, transcript.reviewed ? "Mark for review again" : "Confirm transcript reviewed"),
+          el("button", { type: "button", class: "studio-btn", onclick: () => reviewTakeTranscript(line, displayed, !transcript.reviewed) }, transcript.reviewed ? "Mark for review again" : "Confirm transcript reviewed"),
           el("span", { class: "studio-muted" }, "Transcript evidence does not replace narration text or approve the stage.")));
       reviewItems.push({ line, lineIndex, transcriptDetails });
     }
@@ -3171,6 +3505,7 @@ async function openNarrationStudio() {
       el("h2", { id: "narrationStudioTitle" }, "Local narration"),
       el("span", { class: "studio-muted narration-project-count", role: "status", "aria-live": "polite", "data-state": projectServiceState }, projectServiceText)),
     close,
+    translationState,
     el("section", { class: "narration-dialog-content", role: "dialog", "aria-modal": "true", "aria-labelledby": "narrationStudioTitle" },
       el("div", { class: "narration-workspace" },
         el("div", { class: "narration-notices" },
@@ -3189,10 +3524,10 @@ async function openNarrationStudio() {
               },
             }, "Open canonical narration revision") : el("p", {}, "Open Documents and create or select the narration_lines projection to apply an explicit canonical revision and re-review it.")) : null,
           narrationReviewNotice ? el("p", { class: "studio-muted", role: "status", "data-narration-review-notice": "1" }, narrationReviewNotice) : null),
-        el("div", { class: "narration-compare" }, el("div", { class: "narration-editor" }, list))),
+        el("div", { class: "narration-compare" }, compareHead, playback, el("div", { class: "narration-editor" }, list))),
       el("details", { class: "narration-studio-controls" },
-        el("summary", { "aria-label": "Studio controls: translation, playback, and editing notes" }, el("span", { class: "narration-controls-label", "data-compact-label": "Controls" }, "Studio controls"), el("span", { class: "studio-muted narration-controls-summary" }, `${sourceName} / ${targetName} · translation, playback, and editing notes`)),
-        el("div", { class: "narration-controls-body" }, translationPanel, compareHead, playback,
+        el("summary", { "aria-label": "Studio controls: translation and editing notes" }, el("span", { class: "narration-controls-label", "data-compact-label": "Controls" }, "Studio controls"), el("span", { class: "studio-muted narration-controls-summary" }, `${sourceName} / ${targetName} · translation and editing notes`)),
+        el("div", { class: "narration-controls-body" }, translationPanel,
           el("details", { class: "narration-editor-help narration-help" },
             el("summary", { class: "studio-muted" }, "Editing, saving, and paid-generation notes"),
             el("p", { class: "studio-muted" }, `Edit ${sourceName} and ${targetName} in place; ${sourceName} source and line IDs are read-only. Save lines stores both languages together for this project and is digest-bound, not stage approval; only the ${sourceName} cells are voiced. Each row's Play uses that generated take; Generate or Regenerate starts one paid AI33 request after confirmation. No microphone upload or recording in this workflow.`)))),
@@ -3248,7 +3583,7 @@ function narrationWordAt(words, time) {
     const start = Number(words[index].start);
     const end = Number(words[index].end);
     if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
-    if (time >= start && time <= end + 0.04) return index;
+    if (time >= start && time < end) return index;
     if (start > time) break;
   }
   return -1;
@@ -3340,6 +3675,7 @@ function narrationWordNodes(text, language) {
 }
 
 async function transcribeTake(line, take) {
+  if (narrationInteractionBlocked()) return;
   if (!window.confirm(`Transcribe take ${take.take_id} locally with faster-whisper? Audio stays on this machine. The transcript is review evidence and will not replace the script.`)) return;
   try {
     const result = await sendJSON(
@@ -3361,14 +3697,25 @@ async function transcribeTake(line, take) {
       if (takeIndex >= 0) line.takes[takeIndex] = take;
       else line.takes.push(take);
     }
+    take.transcript_error = null;
+    take.needs_transcript_review = take.transcript && take.transcript.reviewed !== true;
     flash("Transcript saved for review", "ok");
-  } catch (err) { flash(`Transcription failed: ${err.message || err}`, "err"); }
+  } catch (err) {
+    take.transcript_error = String(err.message || err);
+    take.needs_transcript_review = true;
+    flash(`Transcription failed: ${err.message || err}; generated audio remains selected and playable`, "err");
+  }
+  try {
+    const fresh = await api(`/api/studio/${pid}/narration`);
+    applyNarration(fresh);
+  } catch (err) { narrationError = String(err.message || err); }
   if (narrationStudioOpen) openNarrationStudio();
   else render();
 }
 
 async function generateVoiceBatch({ lineId = null } = {}) {
-  if (!narrationStudioOpen || !narration || !narrationDraft || narrationSaving || voiceBatchBusy) return;
+  if (!narrationStudioOpen || !narration || !narrationDraft || narrationSaving || narrationConsentConflictBlocked() || narrationVoiceConsent) return;
+  narrationVoiceError = "";
   if (narrationRevisionWarning) { flash("Reload the changed narration revision before paid generation", "warn"); return; }
   if (narration.editable !== true) { flash("Narration setup is not editable", "warn"); return; }
   const singleLine = Boolean(lineId);
@@ -3379,70 +3726,110 @@ async function generateVoiceBatch({ lineId = null } = {}) {
   const outputLocations = { takes_root: "narration_takes", format: "mp3" };
   const voice = selectedVoice();
   if (!voice) { flash("Choose a voice from the live AI33 clone catalog", "warn"); return; }
-  const canonicalVoice = narration.voice_selection;
-  if (!canonicalVoice || canonicalVoice.stale || canonicalVoice.voice_id !== voice.id || canonicalVoice.voice_name !== voice.name) {
-    flash("Save this exact live-catalog voice as canonical before paid generation", "warn");
-    return;
-  }
+  if (!narrationCanonicalVoiceMatches()) { flash("Save this exact live-catalog voice as canonical before paid generation", "warn"); return; }
   const chosenIds = lineId ? [lineId] : (narration.lines || []).map((line) => line.line_id).filter((id) => voiceBatchSelection.has(id));
   if (!chosenIds.length) { flash("Select at least one line for the paid voice batch", "warn"); return; }
   if (chosenIds.length > 200) { flash("AI33 batches are capped at 200 lines; select a subset first", "warn"); return; }
+  const request = {
+    confirmed: true, consent_scope: "sample", voice_id: voice.id, voice_name: voice.name,
+    line_ids: [chosenIds[0]], expected_digest: narrationDraft.digest,
+    generation_language: generationLanguage, settings, output_locations: outputLocations, sample_approval: null,
+  };
   const sampleMatches = !singleLine && narrationVoiceSample && narrationVoiceSample.voiceId === voice.id
     && narrationVoiceSample.digest === narrationDraft.digest
     && narrationVoiceSample.generationLanguage === generationLanguage
     && JSON.stringify(narrationVoiceSample.settings) === JSON.stringify(settings)
     && JSON.stringify(narrationVoiceSample.outputLocations) === JSON.stringify(outputLocations);
-  const sampleReviewed = Boolean(sampleMatches && window.confirm(
-    `Review the AI33 sample for ${narrationVoiceSample.lineId} in the player first.\n\nExact sample text:\n${narrationVoiceSample.text}\n\nSaved output:\n${narrationVoiceSample.outputPath}\n\nHave you listened to it and approved this voice performance for the remaining selected lines?`
-  ));
-  const lineIds = sampleReviewed ? chosenIds.filter((id) => id !== narrationVoiceSample.lineId) : [chosenIds[0]];
-  if (sampleReviewed && !lineIds.length) { flash("All selected lines are covered by the reviewed sample", "ok"); return; }
-  voiceBatchBusy = true;
-  openNarrationStudio();
-  try {
-    let request = {
-      confirmed: true, consent_scope: sampleReviewed ? "batch" : "sample",
-      voice_id: voice.id, voice_name: voice.name, line_ids: lineIds, expected_digest: narrationDraft.digest,
-      generation_language: generationLanguage, settings, output_locations: outputLocations,
-      sample_approval: sampleReviewed ? {
-        line_id: narrationVoiceSample.lineId, take_id: narrationVoiceSample.takeId,
-        sha256: narrationVoiceSample.sha256, reviewed: true,
-      } : null,
+  if (sampleMatches) {
+    narrationVoiceConsent = {
+      kind: "sample-review", sample: { ...narrationVoiceSample }, request: { ...request, line_ids: chosenIds },
+      voice: { id: voice.id, name: voice.name }, digest: narrationDraft.digest,
     };
-    if (!sampleReviewed) {
-      const plan = await sendJSON(`/api/studio/${pid}/narration/consent-plan`, "POST", request);
-      const exact = plan.lines[0];
-      const approved = window.confirm(
-        `Paid AI33 sample generation approval\n\nProvider: AI33 via OpenMontage tts_selector\nVoice: ${voice.name} (${voice.id})\nNarration revision: ${plan.expected_digest}\nLanguage: ${plan.generation_language}\nSettings: ${JSON.stringify(plan.settings)}\n\nExact sample text:\n${exact.text}\n\nExact output path:\n${exact.output_path}\n\nSpend: unquoted by provider; account pricing applies.\n\nGenerate this one sample? Review its audio and transcript before authorizing remaining lines. Failure or timeout stops; no automatic retry.`
-      );
-      if (!approved) return;
-      request = { ...request, ...plan, confirmed: true };
-    } else {
-      const approved = window.confirm(
-        `Paid AI33 remaining-line batch approval\n\nVoice: ${voice.name} (${voice.id})\nNarration revision: ${narrationDraft.digest}\nLanguage: ${generationLanguage}\nSettings: ${JSON.stringify(settings)}\nOutput: ${JSON.stringify(outputLocations)}\nBatch line IDs (${lineIds.length} requests): ${lineIds.join(", ")}\nSpend: unquoted by provider; account pricing applies.\n\nApproved sample: ${narrationVoiceSample.takeId} (${narrationVoiceSample.sha256})\nExact sample text: ${narrationVoiceSample.text}\nSaved sample path: ${narrationVoiceSample.outputPath}\n\nGenerate these remaining lines? Each completed take will be transcribed locally. Failure or timeout stops the batch; no automatic retry.`
-      );
-      if (!approved) return;
+    refreshNarrationTranslationState({ focus: "voice-consent" });
+    return;
+  }
+  await prepareNarrationVoiceBatch(request, { sampleReviewed: false });
+}
+
+async function prepareNarrationVoiceBatch(request, { sampleReviewed = false } = {}) {
+  if (narrationConsentConflictBlocked() || !narrationDraft) return;
+  if (sampleReviewed) {
+    const review = narrationVoiceConsent;
+    if (!review || review.kind !== "sample-review" || narrationRevisionWarning || narrationDraft.digest !== review.digest) {
+      narrationVoiceConsent = null;
+      narrationVoiceError = "The sample or narration revision changed. Review the current Studio state and retry.";
+      refreshNarrationTranslationState();
+      return;
     }
-    const result = await sendJSON(`/api/studio/${pid}/narration/voice-batch`, "POST", request);
+    const lineIds = request.line_ids.filter((id) => id !== review.sample.lineId);
+    if (!lineIds.length) {
+      narrationVoiceConsent = null;
+      flash("All selected lines are covered by the reviewed sample", "ok");
+      refreshNarrationTranslationState();
+      return;
+    }
+    narrationVoiceConsent = {
+      kind: "batch", voice: review.voice, digest: review.digest, sample: review.sample,
+      request: { ...request, line_ids: lineIds, consent_scope: "batch", sample_approval: {
+        line_id: review.sample.lineId, take_id: review.sample.takeId,
+        sha256: review.sample.sha256, reviewed: true,
+      } },
+    };
+    refreshNarrationTranslationState({ focus: "voice-consent" });
+    return;
+  }
+  narrationVoicePlanBusy = true;
+  narrationVoiceError = "";
+  narrationError = "";
+  refreshNarrationTranslationState();
+  try {
+    const plan = await sendJSON(`/api/studio/${pid}/narration/consent-plan`, "POST", request);
+    const voice = selectedVoice();
+    if (narrationRevisionWarning || narrationDraft.digest !== plan.expected_digest || !voice || voice.id !== request.voice_id || voice.name !== request.voice_name || !narrationCanonicalVoiceMatches()) {
+      narrationVoiceError = "Voice or narration revision changed while preparing consent. Review the current Studio state and retry.";
+      return;
+    }
+    const exact = plan.lines[0];
+    narrationVoiceConsent = {
+      kind: "sample", request: { ...request, ...plan, confirmed: true },
+      voice: { id: voice.id, name: voice.name }, digest: plan.expected_digest,
+      exact: { text: exact.text, output_path: exact.output_path },
+    };
+  } catch (err) { narrationVoiceError = String(err.message || err); }
+  finally {
+    narrationVoicePlanBusy = false;
+    refreshNarrationTranslationState({ focus: "voice-consent" });
+  }
+}
+
+async function executeNarrationVoiceBatch(consent) {
+  const sampleReviewed = consent.kind === "batch";
+  voiceBatchBusy = true;
+  narrationVoiceError = "";
+  narrationError = "";
+  refreshNarrationTranslationState();
+  try {
+    const result = await sendJSON(`/api/studio/${pid}/narration/voice-batch`, "POST", consent.request);
     const updated = await api(`/api/studio/${pid}/narration`);
     applyNarration(updated);
     if (!sampleReviewed && result.generated && result.generated.length) {
       const sampleTake = result.generated[0].take;
       narrationVoiceSample = {
-        voiceId: voice.id, digest: narrationDraft.digest, lineId: lineIds[0],
+        voiceId: consent.voice.id, digest: narrationDraft.digest, lineId: consent.request.line_ids[0],
         takeId: sampleTake.take_id, sha256: sampleTake.sha256,
-        text: request.lines[0].text, outputPath: sampleTake.media_path,
-        settings, generationLanguage, outputLocations,
+        text: consent.exact.text, outputPath: sampleTake.media_path,
+        settings: consent.request.settings, generationLanguage: consent.request.generation_language,
+        outputLocations: consent.request.output_locations,
       };
-      flash(`AI33 sample ready for ${lineIds[0]}. Review its audio, then press Generate AI33 selected lines again to authorize the remaining lines.`, "ok");
+      flash(`AI33 sample ready for ${consent.request.line_ids[0]}. Review its audio and transcript state${sampleTake.transcript_error ? " — transcript unavailable; audio remains playable" : ""}, then authorize the remaining lines separately.`, sampleTake.transcript_error ? "warn" : "ok");
     } else if (sampleReviewed) {
       narrationVoiceSample = null;
     }
     const asrFailures = (result.generated || []).filter((item) => item.take && item.take.transcript_error).length;
-    flash(`Generated ${result.generated.length} AI33 line${result.generated.length === 1 ? "" : "s"}${asrFailures ? ` · ${asrFailures} transcription failure(s)` : ""}${result.failure ? ` · stopped at ${result.failure.line_id}` : ""}`, result.failure || asrFailures ? "warn" : "ok");
-  } catch (err) { narrationError = String(err.message || err); }
+    flash(`Generated ${result.generated.length} AI33 line${result.generated.length === 1 ? "" : "s"}${asrFailures ? ` · ${asrFailures} transcript unavailable; audio playable and needs ASR review` : ""}${result.failure ? ` · stopped at ${result.failure.line_id}` : ""}`, result.failure || asrFailures ? "warn" : "ok");
+  } catch (err) { narrationVoiceError = String(err.message || err); }
   finally { voiceBatchBusy = false; }
-  openNarrationStudio();
+  if (narrationStudioOpen) await openNarrationStudio(); else render();
 }
 
 function renderProjectHeader() {

@@ -72,6 +72,7 @@ MAX_NARRATION_TEXT_CHARS = 8000
 MAX_NARRATION_LINE_UPDATES = 5000
 MAX_NARRATION_ARTIFACT_BYTES = 8 * 1024 * 1024
 MAX_LANGUAGE_CHARS = 40
+MAX_TRANSCRIPT_ERROR_CHARS = 1000
 MAX_FINGERPRINT_FILE_BYTES = 8 * 1024 * 1024
 MAX_BOUND_DOCUMENTS = 50
 MAX_CANONICAL_ARTIFACT_FILES = 50
@@ -1600,6 +1601,10 @@ def _public_take(index: dict, take: dict, project_dir: Path, line_id: str) -> di
         "provenance": take.get("provenance") or {},
         "selected": take.get("take_id") == index.get("selected_take_id"),
         "transcript": transcript,
+        "transcript_error": take.get("transcript_error") or None,
+        "needs_transcript_review": transcript is None or (
+            isinstance(transcript, dict) and transcript.get("reviewed") is not True
+        ),
     }
 
 
@@ -1744,6 +1749,22 @@ def delete_take(project_dir: Path, line_id: str, take_id: str) -> dict:
     return list_line_takes(project_dir, line_id)
 
 
+def save_take_transcript_error(project_dir: Path, line_id: str, take_id: str, error: str) -> dict:
+    line_id = _require_line_id(line_id)
+    take_id = _require_id(take_id, "take id")
+    detail = _clean_text(error, "transcript error", MAX_TRANSCRIPT_ERROR_CHARS, required=True)
+    with _LOCK:
+        _reject_source_only_narration(project_dir)
+        index = _load_line_index(project_dir, line_id)
+        take = next((item for item in index["takes"] if item.get("take_id") == take_id), None)
+        if take is None:
+            raise StudioError(404, f"unknown take: {take_id}")
+        take["transcript_error"] = detail
+        index["updated_at"] = _now_iso()
+        _atomic_write_json(_line_index_path(project_dir, line_id), index)
+    return list_line_takes(project_dir, line_id)
+
+
 def save_take_transcript(project_dir: Path, line_id: str, take_id: str, transcript: dict) -> dict:
     """Attach reviewed ASR evidence to a take without changing narration text."""
     line_id = _require_line_id(line_id)
@@ -1792,6 +1813,7 @@ def save_take_transcript(project_dir: Path, line_id: str, take_id: str, transcri
         if take is None:
             raise StudioError(404, f"unknown take: {take_id}")
         take["transcript"] = result
+        take.pop("transcript_error", None)
         index["updated_at"] = _now_iso()
         _atomic_write_json(_line_index_path(project_dir, line_id), index)
     return list_line_takes(project_dir, line_id)

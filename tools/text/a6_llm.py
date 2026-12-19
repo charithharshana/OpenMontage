@@ -47,7 +47,7 @@ TOKEN_ENV = "A6_API"
 MODEL_ENV = "A6_CHAT_MODEL"
 BASE_ENV = "A6_LLM_BASE"
 
-DEFAULT_BASE_URL = "https://api.a6api.com"
+DEFAULT_BASE_URL = "https://api.a6api.vip"
 DEFAULT_CHAT_MODEL = "gpt-6.3-astra"
 ENDPOINT_PATH = "/v1/chat/completions"
 MODELS_ENDPOINT_PATH = "/v1/models"

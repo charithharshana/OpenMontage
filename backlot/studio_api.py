@@ -740,12 +740,21 @@ async def narration_translation_models(project_id: str, request: Request, refres
     project_dir = _project_dir(project_id)
     if studio._source_only_narration_selected(project_dir):
         raise HTTPException(status_code=409, detail="production narration is not selected for this source-only film")
-    from tools.text.a6_llm import A6LLM
+    from tools.text.a6_llm import A6LLM, TOKEN_ENV
 
+    if not os.environ.get(TOKEN_ENV, "").strip():
+        raise HTTPException(
+            status_code=503,
+            detail=f"A6 model catalog is not configured: set {TOKEN_ENV} in {Path(__file__).resolve().parent.parent / '.env'} or the server environment, then restart Backlot",
+        )
     try:
         models = await asyncio.to_thread(A6LLM().list_models, translation_only=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=f"A6 model catalog configuration error: {exc}") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=f"A6 model catalog unavailable: {exc}") from exc
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="A6 model catalog unavailable") from exc
+        raise HTTPException(status_code=503, detail=f"A6 model catalog unavailable: {type(exc).__name__}") from exc
     if not models:
         raise HTTPException(status_code=503, detail="No verified A6 translation model is available")
     return {
@@ -1036,12 +1045,19 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
         if planned_line and take.get("media_path") != planned_line["output_path"]:
             await _run(studio.delete_take, project_dir, line_id, take["take_id"])
             raise HTTPException(status_code=409, detail="saved sample path differs from the exact consented output path; take rolled back")
+        selected_takes = await _run(studio.select_take, project_dir, line_id, take["take_id"])
+        take = next(item for item in selected_takes["takes"] if item["take_id"] == take["take_id"])
         try:
             transcribed = await _transcribe_take(project_dir, line_id, take["take_id"], take.get("language") or "en")
             take["transcript"] = transcribed["transcript_take"]["transcript"]
-            await _run(studio.select_take, project_dir, line_id, take["take_id"])
+            take["transcript_error"] = None
+            take["needs_transcript_review"] = take["transcript"].get("reviewed") is not True
         except HTTPException as exc:
-            take["transcript_error"] = str(exc.detail)
+            if exc.status_code in {404, 409}:
+                raise
+            take = await _record_transcript_error(project_dir, line_id, take["take_id"], exc)
+        except Exception as exc:
+            take = await _record_transcript_error(project_dir, line_id, take["take_id"], exc)
         generated.append({"line_id": line_id, "take": take, "voice": voice.strip(), "voice_id": voice_id})
     return {"expected_digest": current["artifact_digest"], "voice_id": voice_id, "voice": voice.strip(),
             "decision_id": decision_id, "generated": generated, "consent_scope": consent["consent_scope"]}
@@ -1068,6 +1084,16 @@ async def narration_voices(project_id: str, request: Request) -> dict:
     }
 
 
+async def _record_transcript_error(project_dir: Path, line_id: str, take_id: str, exc: Exception) -> dict:
+    detail = str(exc.detail) if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
+    detail = (detail.strip() or type(exc).__name__)[:studio.MAX_TRANSCRIPT_ERROR_CHARS]
+    try:
+        failed = await _run(studio.save_take_transcript_error, project_dir, line_id, take_id, detail)
+    except studio.StudioError as save_exc:
+        raise _studio_error(save_exc) from save_exc
+    return next(item for item in failed["takes"] if item["take_id"] == take_id)
+
+
 async def _transcribe_take(project_dir: Path, line_id: str, take_id: str, language: str | None) -> dict:
     """Transcribe one existing take locally; failure never discards its audio."""
     if studio._source_only_narration_selected(project_dir):
@@ -1087,12 +1113,15 @@ async def _transcribe_take(project_dir: Path, line_id: str, take_id: str, langua
         digest = take.get("sha256")
     if not take_path.is_file() or await _run(studio._file_sha256, take_path) != digest:
         raise HTTPException(status_code=409, detail="take missing or changed; transcription cancelled")
-    from tools.analysis.transcriber import Transcriber
-    with tempfile.TemporaryDirectory(prefix="backlot-transcript-") as temp_dir:
-        outcome = await asyncio.to_thread(Transcriber().execute, {
-            "input_path": str(take_path), "language": _asr_language(language),
-            "model_size": "base", "diarize": False, "output_dir": temp_dir,
-        })
+    try:
+        from tools.analysis.transcriber import Transcriber
+        with tempfile.TemporaryDirectory(prefix="backlot-transcript-") as temp_dir:
+            outcome = await asyncio.to_thread(Transcriber().execute, {
+                "input_path": str(take_path), "language": _asr_language(language),
+                "model_size": "base", "diarize": False, "output_dir": temp_dir,
+            })
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Local transcription runtime failed: {type(exc).__name__}: {exc}") from exc
     if not outcome.success:
         raise HTTPException(status_code=503, detail=outcome.error or "Local transcription failed")
     data = outcome.data or {}
@@ -1151,8 +1180,14 @@ async def narration_take_transcribe(project_id: str, line_id: str, take_id: str,
     project_dir = _project_dir(project_id)
     line_id = studio._require_line_id(line_id)
     take_id = studio._require_id(take_id, "take id")
-    return await _transcribe_take(project_dir, line_id, take_id,
-                                  payload.get("language") if isinstance(payload, dict) else None)
+    try:
+        return await _transcribe_take(project_dir, line_id, take_id,
+                                      payload.get("language") if isinstance(payload, dict) else None)
+    except HTTPException as exc:
+        if exc.status_code in {404, 409}:
+            raise
+        await _record_transcript_error(project_dir, line_id, take_id, exc)
+        raise
 
 
 @router.post("/{project_id}/narration/{line_id}/takes/{take_id}/review")
