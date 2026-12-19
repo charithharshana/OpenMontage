@@ -713,6 +713,32 @@ function scriptSections(script, limit) {
   return nodes;
 }
 
+function renderNarrationStudioEntry(s, scriptStage) {
+  if (s.pipeline?.pipeline_type !== "openmontage-studio" || !scriptStage
+    || scriptStage.status !== "completed" || scriptStage.human_approved !== true
+    || s.stages.some((stage) => sourceOnlyNarration(stage, s))) return null;
+  const narrationStage = s.stages.find((stage) => stage.name === "narration_lines");
+  const workbenchReady = Boolean(s.artifacts.narration_lines || narrationStage?.status === "in_progress"
+    || needsHumanReview(narrationStage, s));
+  return el("section", {
+    class: "narration-studio-entry",
+    "data-narration-studio-entry": "true",
+    "aria-labelledby": "narration-studio-entry-title",
+  },
+    el("div", {},
+      el("div", { class: "approval-eyebrow" }, "SCRIPT APPROVED · NEXT STEP"),
+      el("h2", { id: "narration-studio-entry-title" }, "Set up production narration"),
+      el("p", {}, workbenchReady
+        ? "Continue in the project Studio at Narration to prepare, review, and produce narration lines."
+        : "Open the project Studio at Narration to choose production narration or continue source-only. The script approval remains unchanged."),
+    ),
+    el("a", {
+      class: "narration-studio-entry-action",
+      href: `/studio/${encodedProjectId}#narration`,
+    }, workbenchReady ? "OPEN NARRATION STUDIO →" : "OPEN NARRATION SETUP →"),
+  );
+}
+
 function renderScriptCard(s) {
   const script = s.artifacts.script;
   if (!script) return null;
@@ -1752,6 +1778,8 @@ function render() {
   if (researchLanding) main.append(researchLanding);
   const script = renderScriptCard(s);
   if (script) main.append(script);
+  const narrationEntry = renderNarrationStudioEntry(s, s.stages.find((stage) => stage.name === "script"));
+  if (narrationEntry) main.append(narrationEntry);
   const aside = el("aside", {});
   const decisions = renderDecisions(s);
   const activity = renderActivity(s);
@@ -1764,7 +1792,7 @@ function render() {
   const found = renderFoundMedia(s);
   const renders = renderRenders(s);
 
-  if (approvalReview || researchLanding || script || decisions || activity) {
+  if (approvalReview || researchLanding || script || narrationEntry || decisions || activity) {
     for (const section of [storyboard, found, renders]) {
       if (section) main.append(section);
     }

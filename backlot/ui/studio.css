@@ -127,6 +127,8 @@
 .narration-modal-toolbar .studio-field { flex: 1 1 180px; min-width: 0; }
 .narration-modal-toolbar .studio-input { width: 100%; min-width: 0; }
 .narration-voice-select { min-width: 0; }
+.narration-voice-status { flex: none; margin: 0; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; line-height: 1.45; overflow-wrap: anywhere; }
+.narration-voice-status.warn { color: var(--amber); border-color: rgba(217, 168, 74, .45); background: var(--amber-dim); }
 .narration-playback {
   flex: none; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px;
   align-items: center; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2);

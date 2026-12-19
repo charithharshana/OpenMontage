@@ -146,6 +146,69 @@ def test_voice_batch_consent_requires_ai33_clone_id(tmp_path):
         })
 
 
+def test_legacy_voice_name_is_stale_and_exact_voice_save_is_canonical(tmp_path):
+    artifact = {"version": "1.0", "source_language": "en", "lines": [{"line_id": "s01-l001", "scene_id": "s01", "source_text": "Hello."}]}
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
+    legacy = {"version": "1.0", "project_id": tmp_path.name, "decisions": [{
+        "decision_id": "d-007", "stage": "proposal", "category": "voice_selection", "subject": "Later production narration provider and delivery",
+        "options_considered": [{"option_id": "ai33_batter_one", "label": "AI33 clone named Batter One", "score": 1, "reason": "Legacy"}],
+        "selected": "ai33_batter_one", "reason": "Legacy", "user_approved": False,
+    }]}
+    for path in (tmp_path / "decision_log.json", tmp_path / "artifacts" / "decision_log.json"):
+        path.write_text(json.dumps(legacy), encoding="utf-8")
+    current = studio.get_narration(tmp_path)
+    assert current["voice_selection"]["stale"] is True
+    assert current["voice_selection"]["voice_name"] == "Batter One"
+    assert current["voice_selection"]["voice_id"] == ""
+    digest = current["artifact_digest"]
+    saved = studio.save_narration_voice(tmp_path, {"expected_digest": digest, "voice_id": "clone_456", "voice_name": "Aaron Ralby"})
+    assert saved["voice_selection"]["stale"] is False
+    assert saved["voice_selection"]["voice_id"] == "clone_456"
+    canonical = json.loads((tmp_path / "artifacts" / "narration_lines.json").read_text(encoding="utf-8"))
+    assert canonical["metadata"]["voice_selection"]["voice_name"] == "Aaron Ralby"
+    for path in (tmp_path / "decision_log.json", tmp_path / "artifacts" / "decision_log.json"):
+        decisions = json.loads(path.read_text(encoding="utf-8"))["decisions"]
+        assert decisions[-1]["selected"] == "clone_456"
+        assert decisions[-1]["subject"] == legacy["decisions"][0]["subject"]
+
+
+def test_reviewed_a6_translation_preserves_generated_and_edited_lineage(tmp_path):
+    (tmp_path / "artifacts").mkdir()
+    generated = "A6 draft"
+    edited = "Human reviewed production text"
+    artifact = {"version": "1.0", "source_language": "en", "lines": [{"line_id": "s01-l001", "scene_id": "s01", "source_text": "Hello."}]}
+    (tmp_path / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
+    digest = studio.get_narration(tmp_path)["artifact_digest"]
+    result = studio.save_narration_translations(tmp_path, {
+        "expected_digest": digest, "target_language": "si",
+        "lines": [{"line_id": "s01-l001", "translated_text": edited}],
+        "translation_provenance": {"provider": "a6", "model": "a6-test", "source_digest": digest, "target_language": "si", "lines": {
+            "s01-l001": {"generated_text": generated, "generated_text_sha256": studio._sha256(generated.encode("utf-8")), "edited_in_backlot": True},
+        }},
+    })
+    saved = json.loads((tmp_path / "artifacts" / "narration_lines.json").read_text(encoding="utf-8"))
+    lineage = saved["metadata"]["production_translation"]["lines"]["s01-l001"]
+    assert lineage["generated_text"] == generated and lineage["edited_in_backlot"] is True
+    assert result["lines"][0]["translated_text"] == edited
+
+
+def test_voice_consent_plan_is_exact_and_single_use(tmp_path):
+    artifact = {"version": "1.0", "source_language": "en", "lines": [{"line_id": "s01-l001", "scene_id": "s01", "source_text": "Exact sample."}]}
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
+    digest = studio.get_narration(tmp_path)["artifact_digest"]
+    digest = studio.save_narration_voice(tmp_path, {"expected_digest": digest, "voice_id": "clone_123", "voice_name": "Narrator"})["artifact_digest"]
+    request = {"confirmed": True, "consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator", "line_ids": ["s01-l001"], "expected_digest": digest, "generation_language": "source", "settings": {"speed": 1.0}, "output_locations": {"takes_root": "narration_takes", "format": "mp3"}}
+    plan = studio.create_voice_consent_plan(tmp_path, request)
+    assert plan["lines"][0]["text"] == "Exact sample."
+    assert plan["lines"][0]["output_path"].endswith(".mp3")
+    consumed = studio.consume_voice_consent_plan(tmp_path, dict(request, **plan))
+    assert consumed["lines"] == plan["lines"]
+    with pytest.raises(studio.StudioError, match="unknown, expired, or already used"):
+        studio.consume_voice_consent_plan(tmp_path, dict(request, **plan))
+
+
 def test_narration_gate_requires_selected_ai33_take_with_word_transcript(tmp_path):
     artifact = {"version": "1.0", "source_language": "en", "target_language": "si", "lines": [
         {"line_id": "s1-l001-en", "scene_id": "s1", "source_text": "Hello.", "translated_text": "හෙලෝ."},

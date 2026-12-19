@@ -219,8 +219,9 @@ const context = {
   },
   localStorage: { getItem() { return null; }, setItem() {} },
   sessionStorage: { getItem() { return null; }, setItem() {} },
-  window: { addEventListener() {}, confirm() { return context.confirmResponse !== false; } },
+  window: { addEventListener() {}, confirm(message) { context.confirmations.push(String(message)); return context.confirmResponse !== false; } },
   confirmResponse: true,
+  confirmations: [],
   setTimeout(callback) { if (callback) setImmediate(callback); return 1; }, clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
   URLSearchParams,
   Date,
@@ -247,7 +248,17 @@ const context = {
       source_language: "en", target_language: "si", model: "test-model",
       sections: [{ section_id: "s01", translated_text: "Ephemeral reading aid." }],
     };
-    if (String(url).endsWith("/narration/voices")) payload = { voices: [{ id: "clone_123", name: "Narrator" }], default_voice_id: "clone_123" };
+    if (String(url).endsWith("/narration/voices")) payload = { voices: [{ id: "clone_123", name: "Narrator" }, { id: "clone_456", name: "Aaron Ralby" }], default_voice_id: "clone_456" };
+    if (String(url).endsWith("/narration/translate") && options.method === "POST") payload = {
+      saved: false, review_required: true, expected_digest: JSON.parse(options.body).expected_digest,
+      source_language: "en", target_language: "si", provider: "a6", model: "test-model", cost_status: "unquoted",
+      lines: JSON.parse(options.body).line_ids.map((lineId) => ({ line_id: lineId, source_text: "Source", translated_text: `A6 ${lineId}` })),
+    };
+    if (String(url).endsWith("/narration/consent-plan") && options.method === "POST") {
+      const body = JSON.parse(options.body);
+      payload = { ...body, plan_id: "plan-test", expires_at: "2030-01-01T00:00:00Z", lines: [{ line_id: body.line_ids[0], take_id: "take-plan-test", text: "Hello world", text_sha256: "a".repeat(64), output_path: "narration_takes/s01-l001/take-plan-test.mp3" }] };
+    }
+    if (String(url).endsWith("/narration/voice-batch") && options.method === "POST") payload = { generated: [], consent_scope: JSON.parse(options.body).consent_scope };
     if (mockNarrationResponse && String(url).includes("/narration")) {
       const response = typeof mockNarrationResponse === "function" ? mockNarrationResponse(url, options) : mockNarrationResponse;
       if (response) payload = response;
@@ -273,7 +284,7 @@ const root = path.resolve(here, "../..");
 const libSource = fs.readFileSync(path.join(root, "backlot/ui/lib.js"), "utf8").replace(/export\s+/g, "");
 const studioSource = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
   .replace('import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";', "");
-vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, recoveryCommand, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
+vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, translateProductionNarration, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, recoveryCommand, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, narrationVoiceSample, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationVoiceSaving, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
 await new Promise((resolve) => setImmediate(resolve));
 
 const api = context.__studioTest;
@@ -359,10 +370,13 @@ assert(workbenchState.narrationAudioLanguage === "source", "Production workbench
 const audioLanguage = elements.modal.querySelectorAll("select").find((node) => node.getAttribute("aria-label") === "Production narration audio language");
 assert(audioLanguage && audioLanguage.value === "source", "Production audio-language selector is not explicitly source");
 const productionLanguage = elements.modal.querySelectorAll("input").find((node) => node.getAttribute("aria-label") === "Production narration language");
-assert(productionLanguage && productionLanguage.disabled, "Production language should be disabled until translated audio is independently selected");
+assert(productionLanguage && !productionLanguage.disabled, "Production target language must be selectable for one-click A6 translation");
+assert(elements.modal.querySelector("[data-narration-translate]"), "One-click production translation action is missing");
 const workbenchButtons = elements.modal.querySelectorAll("button").map((button) => button.textContent);
 assert(!workbenchButtons.some((label) => /save.*translation/i.test(label)), "Source-audio workbench exposes production translation save");
 assert(JSON.stringify(api.getState().narration) === narrationBeforeTranslation, "Opening production workbench after reading preview mutated narration");
+assert(api.getState().selectedNarrationVoiceId === "", "Backend default voice was silently selected without canonical approval");
+assert(elements.modal.querySelector("[data-narration-voice-status]").textContent.includes("No canonical AI33 voice"), "Missing canonical voice is not visible");
 
 const sourceTranscript = {
   available: true, language: "en", reviewed: false,
@@ -380,6 +394,42 @@ const narrationFixture = {
       selected_take_id: null, takes: [] },
   ],
 };
+api.applyNarration({ ...narrationFixture, voice_selection: { provider: "ai33", voice_id: "", voice_name: "Batter One", stale: true, stale_reason: "Legacy name has no exact catalog ID" } });
+await api.openNarrationStudio();
+await new Promise((resolve) => setImmediate(resolve));
+assert(api.getState().selectedNarrationVoiceId === "", "Stale Batter One silently selected a default replacement");
+assert(elements.modal.querySelector("[data-narration-voice-status]").textContent.includes("Batter One"), "Legacy Batter One stale state is not visible");
+const stalePaidRequests = requests.length;
+await api.generateVoiceBatch({ lineId: "s01-l001" });
+assert(requests.length === stalePaidRequests, "Stale voice reached paid generation");
+
+mockNarrationResponse = (url, options) => {
+  if (String(url).endsWith("/narration/voice") && options.method === "PUT") {
+    const body = JSON.parse(options.body);
+    return { ...api.getState().narration, artifact_digest: "f".repeat(64), voice_selection: { provider: "ai33", voice_id: body.voice_id, voice_name: body.voice_name, stale: false } };
+  }
+  return null;
+};
+api.applyNarration(narrationFixture);
+api.setSelectedNarrationVoice("clone_456");
+await api.saveSelectedNarrationVoice();
+await new Promise((resolve) => setImmediate(resolve));
+mockNarrationResponse = null;
+const voiceSave = requests.find((request) => String(request.url).endsWith("/narration/voice"));
+assert(voiceSave && JSON.parse(voiceSave.options.body).voice_id === "clone_456" && JSON.parse(voiceSave.options.body).voice_name === "Aaron Ralby", "Canonical voice save did not persist exact catalog identity");
+assert(api.getState().narration.voice_selection.voice_id === "clone_456", "Saved canonical voice was not applied");
+
+await api.translateProductionNarration();
+await new Promise((resolve) => setImmediate(resolve));
+const translationRequest = requests.find((request) => String(request.url).endsWith("/narration/translate"));
+assert(translationRequest && JSON.parse(translationRequest.options.body).paid_translation_consent.confirmed === true, "A6 production translation lacked explicit paid consent");
+assert(api.getState().narrationAudioLanguage === "translation" && api.getState().narrationDraft.texts["s01-l002"] === "A6 s01-l002", "A6 result did not populate editable production cells");
+assert(api.getState().narrationDirty, "A6 draft was incorrectly treated as saved production translation");
+await api.openNarrationStudio();
+await new Promise((resolve) => setImmediate(resolve));
+assert(elements.modal.querySelectorAll(".narration-line-card")[0].querySelector('[data-line-field="target"]').getAttribute("contenteditable") === "true", "A6 production cells are not editable");
+
+api.setNarrationAudioLanguage("source");
 api.applyNarration(narrationFixture);
 await api.openNarrationStudio();
 await new Promise((resolve) => setImmediate(resolve));
@@ -497,6 +547,31 @@ await api.generateVoiceBatch({ lineId: "s01-l001" });
 await new Promise((resolve) => setImmediate(resolve));
 context.confirmResponse = true;
 assert(JSON.stringify([...api.getState().voiceBatchSelection]) === JSON.stringify(selectionBeforeSingle), "Per-line Re-record changed the global paid batch selection");
+
+mockNarrationResponse = (url, options) => {
+  if (String(url).endsWith("/narration/voice") && options.method === "PUT") {
+    const body = JSON.parse(options.body);
+    return { ...api.getState().narration, voice_selection: { provider: "ai33", voice_id: body.voice_id, voice_name: body.voice_name, stale: false } };
+  }
+  if (String(url).endsWith("/narration/voice-batch")) return { generated: [] };
+  if (String(url).endsWith("/narration")) return api.getState().narration;
+  return null;
+};
+api.setSelectedNarrationVoice("clone_123");
+await api.saveSelectedNarrationVoice();
+context.confirmations = [];
+context.confirmResponse = false;
+const beforeExactConsent = requests.length;
+await api.generateVoiceBatch({ lineId: "s01-l001" });
+await new Promise((resolve) => setImmediate(resolve));
+const planRequest = requests.slice(beforeExactConsent).find((request) => String(request.url).endsWith("/narration/consent-plan"));
+assert(planRequest, "Sample generation did not prepare an exact consent plan");
+assert(!requests.slice(beforeExactConsent).some((request) => String(request.url).endsWith("/narration/voice-batch")), "Declined exact consent still called paid generation");
+const exactConfirmation = context.confirmations.find((message) => message.includes("Exact sample text:"));
+assert(exactConfirmation && exactConfirmation.includes("Hello world") && exactConfirmation.includes("narration_takes/s01-l001/take-plan-test.mp3"), "Sample consent omitted exact text or output path");
+assert(!api.getState().voiceBatchBusy, "Declined sample consent left the workbench busy");
+context.confirmResponse = true;
+mockNarrationResponse = null;
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const decisionRequests = () => requests.filter((request) => String(request.url).includes("/decision"));

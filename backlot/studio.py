@@ -38,7 +38,7 @@ import json
 import os
 import re
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -1628,6 +1628,7 @@ def save_take(
     language: str = "",
     kind: str = "recorded",
     provenance: Optional[dict] = None,
+    take_id: Optional[str] = None,
 ) -> dict:
     line_id = _require_line_id(line_id)
     if not data:
@@ -1646,9 +1647,13 @@ def save_take(
     if kind not in {"recorded", "imported", "synthetic"}:
         raise StudioError(422, "take kind must be recorded, imported, or synthetic")
     raw_provenance = provenance if isinstance(provenance, dict) else {}
-    provenance = {str(key)[:64]: str(value)[:500] for key, value in raw_provenance.items() if key in {
-        "source_tool", "provider", "voice_name", "voice_id", "task_id", "request_id", "decision_id", "narration_digest"
-    }}
+    provenance = {
+        str(key)[:64]: str(value)[:MAX_NARRATION_TEXT_CHARS if key == "generation_text" else 500]
+        for key, value in raw_provenance.items() if key in {
+            "source_tool", "provider", "voice_name", "voice_id", "task_id", "request_id", "decision_id", "narration_digest",
+            "generation_text", "generation_text_sha256", "consent_output_path",
+        }
+    }
     if isinstance(raw_provenance.get("settings"), dict):
         provenance["settings"] = raw_provenance["settings"]
     if isinstance(raw_provenance.get("generation_language"), str):
@@ -1659,10 +1664,13 @@ def save_take(
         index = _load_line_index(project_dir, line_id)
         folder = _takes_root(project_dir) / line_storage_id(line_id)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        filename = f"take_{stamp}{extension}"
+        take_id = _require_id(take_id or f"take-{stamp}", "take id")
+        filename = f"{take_id}{extension}"
+        if (folder / filename).exists() or any(item.get("take_id") == take_id for item in index["takes"]):
+            raise StudioError(409, "take output path already exists; prepare a new consent plan")
         _atomic_write_bytes(folder / filename, data)
         take = {
-            "take_id": f"take-{stamp}",
+            "take_id": take_id,
             "file": filename,
             "created_at": _now_iso(),
             "duration_seconds": round(duration, 3) if duration is not None else None,
@@ -1677,7 +1685,9 @@ def save_take(
         index["takes"].append(take)
         # Bound per-line disk usage; retakes keep the newest captures.
         while len(index["takes"]) > MAX_TAKES_PER_LINE:
-            candidates = [item for item in index["takes"] if item.get("kind") != "synthetic"] or index["takes"]
+            candidates = [item for item in index["takes"] if item.get("kind") != "synthetic" and not (item.get("provenance") or {}).get("consent_output_path")]
+            if not candidates:
+                raise StudioError(409, "take retention limit reached; consented synthetic takes are preserved and cannot be cleaned automatically")
             dropped = candidates[0]
             index["takes"].remove(dropped)
             try:
@@ -1787,6 +1797,130 @@ def save_take_transcript(project_dir: Path, line_id: str, take_id: str, transcri
     return list_line_takes(project_dir, line_id)
 
 
+def _voice_consent_plan_path(project_dir: Path) -> Path:
+    return studio_root(Path(project_dir)) / "narration_consent_plans.json"
+
+
+def _load_voice_consent_plans(project_dir: Path) -> dict[str, dict]:
+    payload = _load_json_limited(_voice_consent_plan_path(project_dir), MAX_CHECKPOINT_BYTES)
+    plans = payload.get("plans") if isinstance(payload, dict) else None
+    return {key: value for key, value in plans.items() if isinstance(key, str) and isinstance(value, dict)} if isinstance(plans, dict) else {}
+
+
+def _purge_voice_consent_plans(project_dir: Path, plans: dict[str, dict]) -> dict[str, dict]:
+    now = datetime.now(timezone.utc)
+    active = {}
+    for plan_id, plan in plans.items():
+        try:
+            expires = datetime.fromisoformat(str(plan.get("expires_at") or ""))
+        except ValueError:
+            continue
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        if expires > now and not plan.get("consumed_at"):
+            active[plan_id] = plan
+    if active != plans:
+        _atomic_write_json(_voice_consent_plan_path(project_dir), {"version": "1.0", "plans": active})
+    return active
+
+
+def create_voice_consent_plan(project_dir: Path, payload: dict) -> dict:
+    project_dir = Path(project_dir)
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
+    consent = validate_voice_batch_consent(dict(payload, confirmed=True))
+    if consent["consent_scope"] != "sample":
+        raise StudioError(422, "a consent plan is prepared for one sample before paid generation")
+    voice_id = _clean_text(payload.get("voice_id"), "voice_id", 120, required=True)
+    voice_name = _clean_text(payload.get("voice_name"), "voice_name", 120, required=True)
+    if not re.fullmatch(r"clone_[A-Za-z0-9_-]{1,100}", voice_id):
+        raise StudioError(422, "voice_id must be an AI33 clone voice id")
+    expected = _clean_text(payload.get("expected_digest"), "expected_digest", 64)
+    if not _DIGEST_RE.match(expected):
+        raise StudioError(422, "expected_digest must be the artifact sha256 digest")
+    line_ids = payload.get("line_ids")
+    if not isinstance(line_ids, list) or len(line_ids) != 1:
+        raise StudioError(422, "sample consent must select exactly one line")
+    line_id = _require_line_id(line_ids[0])
+    with _LOCK:
+        _reject_source_only_narration(project_dir)
+        current = get_narration(project_dir)
+        if not current.get("editable") or current.get("artifact_digest") != expected:
+            raise StudioError(409, "narration revision changed; reload before preparing consent")
+        canonical = current.get("voice_selection")
+        if not isinstance(canonical, dict) or canonical.get("stale") or canonical.get("voice_id") != voice_id or canonical.get("voice_name") != voice_name:
+            raise StudioError(409, "save the exact live-catalog voice as canonical before preparing paid consent")
+        line = next((item for item in current.get("lines", []) if item["line_id"] == line_id), None)
+        if line is None:
+            raise StudioError(422, "unknown narration line")
+        language = consent["generation_language"]
+        text = line.get("source_text") if language == "source" else line.get("translated_text")
+        if not isinstance(text, str) or not text.strip():
+            raise StudioError(409, f"save reviewed {language} text before AI33 generation: {line_id}")
+        plan_id = f"plan-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}-{_sha256(os.urandom(12))[:8]}"
+        take_id = f"take-{plan_id[5:]}"
+        _require_id(plan_id, "consent plan id")
+        _require_id(take_id, "consent take id")
+        extension = consent["output_locations"]["format"]
+        output_path = f"{TAKES_DIRNAME}/{line_storage_id(line_id)}/{take_id}.{extension}"
+        created = datetime.now(timezone.utc)
+        plan = {
+            "plan_id": plan_id, "created_at": created.isoformat(),
+            "expires_at": (created + timedelta(minutes=15)).isoformat(), "consumed_at": None,
+            "provider": "ai33", "voice_id": voice_id, "voice_name": voice_name,
+            "expected_digest": expected, "line_ids": [line_id],
+            "generation_language": language, "settings": consent["settings"],
+            "output_locations": consent["output_locations"], "consent_scope": "sample",
+            "sample_approval": None,
+            "lines": [{
+                "line_id": line_id, "take_id": take_id, "text": text,
+                "text_sha256": _sha256(text.encode("utf-8")), "output_path": output_path,
+            }],
+        }
+        plans = _purge_voice_consent_plans(project_dir, _load_voice_consent_plans(project_dir))
+        plans[plan_id] = plan
+        _atomic_write_json(_voice_consent_plan_path(project_dir), {"version": "1.0", "plans": plans})
+    return _public_voice_consent_plan(plan)
+
+
+def _public_voice_consent_plan(plan: dict) -> dict:
+    return {key: value for key, value in plan.items() if key not in {"consumed_at", "created_at"}}
+
+
+def validate_voice_consent_plan(project_dir: Path, payload: dict) -> dict:
+    project_dir = Path(project_dir)
+    if not isinstance(payload, dict) or payload.get("confirmed") is not True:
+        raise StudioError(422, "explicit AI33 generation consent is required")
+    plan_id = _clean_text(payload.get("plan_id"), "plan_id", 80, required=True)
+    with _LOCK:
+        plans = _purge_voice_consent_plans(project_dir, _load_voice_consent_plans(project_dir))
+        plan = plans.get(plan_id)
+        if plan is None:
+            raise StudioError(409, "consent plan is unknown, expired, or already used; prepare a new one")
+        expected_public = _public_voice_consent_plan(plan)
+        for field in ("voice_id", "voice_name", "expected_digest", "line_ids", "generation_language", "settings", "output_locations", "consent_scope", "lines"):
+            if payload.get(field) != expected_public.get(field):
+                raise StudioError(409, f"consent {field} does not match the reviewed plan; prepare a new one")
+        current = get_narration(project_dir)
+        if current.get("artifact_digest") != plan["expected_digest"]:
+            raise StudioError(409, "narration revision changed; prepare a new consent plan")
+        return copy.deepcopy(plan)
+
+
+def consume_voice_consent_plan(project_dir: Path, payload: dict) -> dict:
+    plan_id = _clean_text(payload.get("plan_id"), "plan_id", 80, required=True)
+    with _LOCK:
+        plan = validate_voice_consent_plan(project_dir, payload)
+        plans = _load_voice_consent_plans(project_dir)
+        current = plans.get(plan_id)
+        if current is None or current.get("consumed_at") or current != plan:
+            raise StudioError(409, "consent plan changed before use; prepare and review a new one")
+        consumed = dict(plan, consumed_at=_now_iso())
+        plans[plan_id] = consumed
+        _atomic_write_json(_voice_consent_plan_path(project_dir), {"version": "1.0", "plans": plans})
+    return consumed
+
+
 def validate_voice_batch_consent(payload: dict) -> dict:
     if not isinstance(payload, dict) or payload.get("confirmed") is not True:
         raise StudioError(422, "explicit AI33 generation consent is required")
@@ -1817,8 +1951,11 @@ def validate_voice_batch_consent(payload: dict) -> dict:
         "output_locations": dict(locations),
         "generation_language": language,
     }
+    line_ids = payload.get("line_ids")
+    if not isinstance(line_ids, list) or not 1 <= len(line_ids) <= MAX_TTS_BATCH_LINES:
+        raise StudioError(422, f"voice batch must contain 1–{MAX_TTS_BATCH_LINES} line ids")
     if scope == "sample":
-        if len(payload.get("line_ids") or []) != 1:
+        if len(line_ids) != 1:
             raise StudioError(422, "sample consent must select exactly one line")
         consent["sample_approval"] = None
     else:
@@ -1850,6 +1987,9 @@ def verify_ai33_sample_approval(project_dir: Path, sample: dict, *, voice_id: st
     return {
         "line_id": line_id, "take_id": take["take_id"], "sha256": take["sha256"],
         "reviewed": True, "media_path": f"{TAKES_DIRNAME}/{line_storage_id(line_id)}/{take.get('file')}",
+        "generation_text": provenance.get("generation_text") or "",
+        "generation_text_sha256": provenance.get("generation_text_sha256") or "",
+        "consent_output_path": provenance.get("consent_output_path") or "",
     }
 
 
@@ -1857,6 +1997,13 @@ def record_voice_batch_consent(project_dir: Path, payload: dict) -> str:
     """Persist the exact per-batch authorization before any TTS request."""
     if not isinstance(payload, dict) or payload.get("confirmed") is not True:
         raise StudioError(422, "explicit voice-batch consent is required")
+    if isinstance(payload.get("lines"), list):
+        for line in payload["lines"]:
+            if not isinstance(line, dict):
+                raise StudioError(422, "consented lines must include exact text and output paths")
+            for field in ("line_id", "take_id", "text", "text_sha256", "output_path"):
+                if not isinstance(line.get(field), str) or not line[field]:
+                    raise StudioError(422, f"consented line is missing {field}")
     digest = _clean_text(payload.get("narration_digest"), "narration_digest", 64)
     if not _DIGEST_RE.match(digest):
         raise StudioError(422, "narration_digest must be an artifact sha256 digest")
@@ -1888,6 +2035,8 @@ def record_voice_batch_consent(project_dir: Path, payload: dict) -> str:
         "sample_approval": payload.get("sample_approval"),
         "settings": payload.get("settings"),
         "output_locations": payload.get("output_locations"),
+        "lines": payload.get("lines"),
+        "plan_id": payload.get("plan_id"),
         "cost_status": "unquoted",
         "confirmed": True,
     }
@@ -2086,6 +2235,129 @@ def _reject_source_only_narration(project_dir: Path) -> None:
         raise StudioError(409, "production narration is not selected for this source-only film")
 
 
+def _voice_decisions(project_dir: Path) -> list[dict]:
+    paths = (Path(project_dir) / "decision_log.json", Path(project_dir) / "artifacts" / "decision_log.json")
+    payload = _load_json_limited(paths[0], MAX_ARTIFACT_PREVIEW_BYTES)
+    if not isinstance(payload, dict) or not isinstance(payload.get("decisions"), list):
+        payload = _load_json_limited(paths[1], MAX_ARTIFACT_PREVIEW_BYTES)
+    decisions = payload.get("decisions") if isinstance(payload, dict) else None
+    return [item for item in reversed(decisions or []) if isinstance(item, dict) and item.get("category") == "voice_selection"] if isinstance(decisions, list) else []
+
+
+def _narration_voice_selection(artifact: dict, project_dir: Path) -> Optional[dict]:
+    metadata = artifact.get("metadata") if isinstance(artifact, dict) and isinstance(artifact.get("metadata"), dict) else {}
+    saved = metadata.get("voice_selection") if isinstance(metadata.get("voice_selection"), dict) else {}
+    latest = next(iter(_voice_decisions(project_dir)), None)
+    voice_id = _first_text(saved.get("voice_id"))
+    voice_name = _first_text(saved.get("voice_name"))
+    if not voice_id and not voice_name and isinstance(latest, dict):
+        selected = latest.get("selected")
+        option = next((item for item in latest.get("options_considered") or [] if isinstance(item, dict) and item.get("option_id") == selected), None)
+        voice_name = "Batter One" if selected == "ai33_batter_one" else _first_text((option or {}).get("label"), selected)
+    if not voice_id and not voice_name:
+        return None
+    matches = isinstance(latest, dict) and latest.get("selected") == voice_id and latest.get("user_approved") is True
+    stale = not matches
+    return {
+        "provider": "ai33", "voice_id": voice_id, "voice_name": voice_name,
+        "status": "stale" if stale else "selected", "stale": stale,
+        "stale_reason": "Saved voice is not the latest explicitly approved decision; choose a live-catalog voice and save it." if stale else "",
+        "selected_at": _first_text(saved.get("selected_at")),
+        "decision_id": latest.get("decision_id") if isinstance(latest, dict) else "",
+        "catalog_verified": False, "paid_call_authorized": False,
+    }
+
+
+def save_narration_voice(project_dir: Path, payload: dict) -> dict:
+    project_dir = Path(project_dir)
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
+    expected = _clean_text(payload.get("expected_digest"), "expected_digest", 64)
+    if not _DIGEST_RE.match(expected):
+        raise StudioError(422, "expected_digest must be the artifact sha256 digest")
+    voice_id = _clean_text(payload.get("voice_id"), "voice_id", 120, required=True)
+    voice_name = _clean_text(payload.get("voice_name"), "voice_name", 120, required=True)
+    if not re.fullmatch(r"clone_[A-Za-z0-9_-]{1,100}", voice_id):
+        raise StudioError(422, "voice_id must be an AI33 clone voice id")
+    with _LOCK:
+        _reject_source_only_narration(project_dir)
+        state = _narration_artifact_state(project_dir)
+        if not state["editable"] or state["digest"] != expected or not isinstance(state["artifact"], dict):
+            raise StudioError(409, "narration revision changed; reload before saving voice")
+        artifact = copy.deepcopy(state["artifact"])
+        previous = next(iter(_voice_decisions(project_dir)), None)
+        current_metadata = artifact.get("metadata") if isinstance(artifact.get("metadata"), dict) else {}
+        current_voice = current_metadata.get("voice_selection") if isinstance(current_metadata.get("voice_selection"), dict) else {}
+        current_selection = _narration_voice_selection(artifact, project_dir)
+        if current_voice.get("voice_id") == voice_id and current_voice.get("voice_name") == voice_name and current_selection and not current_selection.get("stale"):
+            return get_narration(project_dir)
+        selected_at = _now_iso()
+        decision_id = f"studio-voice-{_sha256((expected + voice_id + selected_at).encode('utf-8'))[:16]}"
+        metadata = dict(artifact.get("metadata") or {})
+        metadata["voice_selection"] = {
+            "provider": "ai33", "voice_id": voice_id, "voice_name": voice_name,
+            "status": "selected", "selected_at": selected_at, "decision_id": decision_id,
+            "paid_call_authorized": False,
+        }
+        artifact["metadata"] = metadata
+        error = _validate_narration_artifact(artifact)
+        if error:
+            raise StudioError(422, f"voice selection makes narration_lines invalid: {error}")
+        subject = previous.get("subject") if isinstance(previous, dict) and isinstance(previous.get("subject"), str) else "Production narration AI33 voice"
+        options = [{
+            "option_id": voice_id, "label": f"AI33 clone {voice_name} — {voice_id}", "score": 1,
+            "reason": "Explicitly selected from the AI33 catalog response displayed in Backlot; this save makes no provider call.",
+        }]
+        if isinstance(previous, dict) and previous.get("selected") != voice_id:
+            previous_selected = previous.get("selected")
+            previous_option = next((item for item in previous.get("options_considered") or [] if isinstance(item, dict) and item.get("option_id") == previous_selected), None)
+            superseded = copy.deepcopy(previous_option) if isinstance(previous_option, dict) else {"option_id": str(previous_selected or "unknown"), "label": str(previous_selected or "Previous voice")}
+            superseded["rejected_because"] = f"Superseded by explicit Backlot voice selection {voice_name} ({voice_id}) in decision {decision_id}."
+            superseded["score"] = 0
+            options.append(superseded)
+        decision = {
+            "decision_id": decision_id, "stage": NARRATION_STAGE, "category": "voice_selection", "subject": subject,
+            "options_considered": options,
+            "selected": voice_id,
+            "reason": f"Saved exact live-catalog voice {voice_name} ({voice_id}) for narration revision {expected}. Paid generation consent remains separate.",
+            "user_visible": True, "user_approved": True, "confidence": 1.0,
+        }
+        updated_logs = []
+        for log_path in (project_dir / "decision_log.json", project_dir / "artifacts" / "decision_log.json"):
+            log = _load_json_limited(log_path, MAX_ARTIFACT_PREVIEW_BYTES)
+            if not isinstance(log, dict) or not isinstance(log.get("decisions"), list):
+                log = {"version": "1.0", "project_id": project_dir.name, "decisions": []}
+            log = copy.deepcopy(log)
+            if not any(isinstance(item, dict) and item.get("decision_id") == decision_id for item in log["decisions"]):
+                log["decisions"].append(decision)
+            try:
+                from schemas.artifacts import validate_artifact
+                validate_artifact("decision_log", log)
+            except Exception as exc:
+                raise StudioError(422, f"voice decision is invalid: {exc}") from exc
+            updated_logs.append((log_path, log))
+        encoded = json.dumps(artifact, indent=2, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > MAX_NARRATION_ARTIFACT_BYTES:
+            raise StudioError(413, "updated narration artifact is too large")
+        checkpoint_path = project_dir / f"checkpoint_{NARRATION_STAGE}.json"
+        checkpoint = _load_json_limited(checkpoint_path, MAX_CHECKPOINT_BYTES)
+        if isinstance(checkpoint, dict) and checkpoint.get("human_approved") is True:
+            raise StudioError(409, "narration is already approved; a voice revision requires explicit canonical apply and a new review")
+        _atomic_write_bytes(_narration_artifact_path(project_dir), encoded)
+        for log_path, current_log in updated_logs:
+            _atomic_write_json(log_path, current_log)
+        if isinstance(checkpoint, dict) and checkpoint.get("pipeline_type") == "openmontage-studio":
+            _invalidate_downstream_checkpoints(project_dir, NARRATION_STAGE, "openmontage-studio", {
+                "stage": NARRATION_STAGE, "reason": "AI33 voice selection saved",
+                "artifact_digest": _sha256(encoded), "recorded_at": selected_at,
+            })
+            _refresh_narration_projection(project_dir, artifact)
+    result = get_narration(project_dir)
+    result["voice_decision_id"] = decision_id
+    result["review_notice"] = "Narration revision and decision log changed. Reload and re-approve any affected narration or proposal review; prior approvals are not carried forward."
+    return result
+
+
 def get_narration(project_dir: Path) -> dict:
     if _source_only_narration_selected(project_dir):
         return {
@@ -2102,6 +2374,7 @@ def get_narration(project_dir: Path) -> dict:
             "artifact_revision": "",
             "editable": False,
             "edit_blocked_reason": "production narration is not selected for this source-only film",
+            "voice_selection": None,
         }
     artifact = _find_narration_artifact(project_dir)
     canonical = _narration_artifact_state(project_dir)
@@ -2122,6 +2395,7 @@ def get_narration(project_dir: Path) -> dict:
             "updated_at": None,
             "line_count": 0,
             "lines": [],
+            "voice_selection": None,
             **meta,
         }
     path = project_dir / "artifacts" / "narration_lines.json"
@@ -2173,6 +2447,7 @@ def get_narration(project_dir: Path) -> dict:
         "updated_at": updated_at,
         "line_count": len(lines),
         "lines": lines,
+        "voice_selection": _narration_voice_selection(artifact, project_dir),
         **meta,
     }
 
@@ -2413,12 +2688,45 @@ def save_narration_translations(project_dir: Path, payload: dict) -> dict:
                 "target_language is required while any line carries a translation",
             )
 
+        translation_provenance = payload.get("translation_provenance")
+        provenance_lines = {}
+        if translation_provenance is not None:
+            if not isinstance(translation_provenance, dict) or translation_provenance.get("provider") != "a6" or translation_provenance.get("source_digest") != expected:
+                raise StudioError(422, "A6 translation provenance must match the rendered source revision")
+            if translation_provenance.get("target_language") != target_language:
+                raise StudioError(422, "A6 translation provenance target language does not match the saved lines")
+            raw_provenance_lines = translation_provenance.get("lines")
+            if not isinstance(raw_provenance_lines, dict) or set(raw_provenance_lines) != {line_id for line_id, text in changes.items() if text}:
+                raise StudioError(422, "A6 provenance must cover every non-empty saved translation line")
+            for line_id, item in raw_provenance_lines.items():
+                if line_id not in changes or not isinstance(item, dict):
+                    raise StudioError(422, "A6 provenance contains an unknown line")
+                generated_text = item.get("generated_text")
+                generated_hash = item.get("generated_text_sha256")
+                if not isinstance(generated_text, str) or not isinstance(generated_hash, str) or not _DIGEST_RE.match(generated_hash) or _sha256(generated_text.encode("utf-8")) != generated_hash:
+                    raise StudioError(422, f"A6 provenance hash does not match generated text for {line_id}")
+                edited = item.get("edited_in_backlot")
+                if not isinstance(edited, bool) or edited != (changes[line_id] != generated_text):
+                    raise StudioError(422, f"A6 provenance edit state does not match saved text for {line_id}")
+                provenance_lines[line_id] = {
+                    "generated_text": generated_text, "generated_text_sha256": generated_hash,
+                    "edited_in_backlot": edited,
+                }
         for line_id, translated_text in changes.items():
             raw = known[line_id]
             if translated_text:
                 raw["translated_text"] = translated_text
             else:
                 raw.pop("translated_text", None)
+        if isinstance(translation_provenance, dict):
+            metadata = dict(artifact.get("metadata") or {})
+            metadata["production_translation"] = {
+                "provider": "a6", "model": _clean_text(translation_provenance.get("model"), "model", 120),
+                "source_digest": expected, "target_language": target_language,
+                "reviewed_in_backlot": True, "saved_at": _now_iso(),
+                "line_ids": sorted(changes), "lines": provenance_lines,
+            }
+            artifact["metadata"] = metadata
         if target_language:
             artifact["target_language"] = target_language
         else:

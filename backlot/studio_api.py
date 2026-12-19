@@ -724,6 +724,93 @@ async def narration_translations_save(project_id: str, request: Request) -> dict
         raise _studio_error(exc) from exc
 
 
+@router.put("/{project_id}/narration/voice")
+async def narration_voice_save(project_id: str, request: Request) -> dict:
+    _guard(request)
+    payload = await _json_body(request, 4096)
+    try:
+        return await _run(studio.save_narration_voice, _project_dir(project_id), payload)
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+
+
+@router.post("/{project_id}/narration/translate")
+async def narration_translation_preview(project_id: str, request: Request) -> dict:
+    _guard(request)
+    project_dir = _project_dir(project_id)
+    payload = await _json_body(request, 32 * 1024)
+    expected = payload.get("expected_digest")
+    target = payload.get("target_language")
+    consent = payload.get("paid_translation_consent")
+    if not isinstance(consent, dict) or consent.get("confirmed") is not True:
+        raise HTTPException(status_code=422, detail="explicit paid A6 translation consent is required")
+    if consent.get("provider") != "a6" or consent.get("operation") != "narration_translation" or consent.get("cost_acknowledged") is not True:
+        raise HTTPException(status_code=422, detail="consent must name A6 narration translation and acknowledge unquoted cost")
+    if not isinstance(target, str) or not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*|[A-Za-z][A-Za-z ]{1,31}(?: \([A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*\))?", target.strip()):
+        raise HTTPException(status_code=422, detail="target_language must be a language tag or name")
+    target = target.strip()
+    try:
+        current = await _run(studio.get_narration, project_dir)
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+    if not current.get("editable") or expected != current.get("artifact_digest"):
+        raise HTTPException(status_code=409, detail="narration revision changed; reload before translation")
+    if consent.get("expected_digest") != expected or consent.get("target_language") != target:
+        raise HTTPException(status_code=409, detail="translation consent does not match this narration revision and target language")
+    source_language = str(current.get("source_language") or "en")
+    if source_language.lower() not in {"en", "en-us", "en-gb", "english"}:
+        raise HTTPException(status_code=422, detail="one-click production translation currently requires English source text")
+    if target.lower() in {"en", "en-us", "en-gb", "english"}:
+        raise HTTPException(status_code=422, detail="target language must differ from English")
+    selected_ids = payload.get("line_ids") or [line["line_id"] for line in current.get("lines", [])]
+    if not isinstance(selected_ids, list) or not 1 <= len(selected_ids) <= studio.MAX_NARRATION_LINE_UPDATES:
+        raise HTTPException(status_code=422, detail="select at least one narration line")
+    selected = {line["line_id"]: line for line in current.get("lines", []) if line["line_id"] in selected_ids}
+    if len(selected_ids) != len(set(selected_ids)) or len(selected) != len(selected_ids):
+        raise HTTPException(status_code=422, detail="selected lines include an unknown or duplicate line id")
+    request_lines = []
+    for line_id in selected_ids:
+        text = selected[line_id].get("source_text")
+        if not isinstance(text, str) or not text.strip() or len(text) > studio.MAX_NARRATION_TEXT_CHARS:
+            raise HTTPException(status_code=422, detail=f"source text is missing or too long for {line_id}")
+        request_lines.append({"line_id": line_id, "source_text": text})
+    from tools.text.a6_llm import A6LLM
+    result = await asyncio.to_thread(A6LLM().execute, {
+        "system_prompt": (
+            "Translate production narration from English into the requested target language. "
+            "Preserve line_id, proper names, quantities, meaning, and narration tone. Return only JSON "
+            "{\"translations\":[{\"line_id\":string,\"translated_text\":string}]} with one item per input line."
+        ),
+        "prompt": json.dumps({"target_language": target, "lines": request_lines}, ensure_ascii=False),
+        "temperature": 0.2,
+        "max_tokens": min(12000, max(1000, sum(len(line["source_text"]) for line in request_lines) * 3)),
+    })
+    if not result.success:
+        raise HTTPException(status_code=503, detail=result.error or "A6 translation unavailable")
+    latest = await _run(studio.get_narration, project_dir)
+    if latest.get("artifact_digest") != expected:
+        raise HTTPException(status_code=409, detail="narration changed during A6 translation; discard this draft and reload")
+    try:
+        raw_text = (result.data or {}).get("text") or ""
+        raw_text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw_text, flags=re.IGNORECASE)
+        decoded = json.loads(raw_text)
+        translations = decoded["translations"]
+        if not isinstance(translations, list) or len(translations) != len(request_lines):
+            raise ValueError("translation count mismatch")
+        by_id = {item["line_id"]: item["translated_text"] for item in translations}
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+        raise HTTPException(status_code=502, detail="A6 returned an invalid translation response") from None
+    if set(by_id) != set(selected_ids) or not all(isinstance(value, str) and value.strip() and len(value) <= studio.MAX_NARRATION_TEXT_CHARS for value in by_id.values()):
+        raise HTTPException(status_code=502, detail="A6 translation did not return every narration line")
+    return {
+        "saved": False, "review_required": True, "expected_digest": expected,
+        "source_language": "en", "target_language": target,
+        "provider": "a6", "model": (result.data or {}).get("model") or "",
+        "cost_status": "unquoted",
+        "lines": [{"line_id": line["line_id"], "source_text": line["source_text"], "translated_text": by_id[line["line_id"]], "translated_text_sha256": studio._sha256(by_id[line["line_id"]].encode("utf-8"))} for line in request_lines],
+    }
+
+
 @router.post("/{project_id}/narration/branch")
 async def narration_branch(project_id: str, request: Request) -> dict:
     _guard(request)
@@ -748,13 +835,29 @@ async def narration_prepare(project_id: str, request: Request) -> dict:
         raise _studio_error(exc) from exc
 
 
+@router.post("/{project_id}/narration/consent-plan")
+async def narration_consent_plan(project_id: str, request: Request) -> dict:
+    _guard(request)
+    payload = await _json_body(request, 8192)
+    try:
+        return await _run(studio.create_voice_consent_plan, _project_dir(project_id), payload)
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+
+
 @router.post("/{project_id}/narration/voice-batch")
 async def narration_voice_batch(project_id: str, request: Request) -> dict:
     """Generate one consented AI33 sample or a sample-approved batch, without retries."""
     _guard(request)
     payload = await _json_body(request, 32 * 1024)
+    project_dir = _project_dir(project_id)
+    planned = None
     try:
         consent = studio.validate_voice_batch_consent(payload)
+        if consent["consent_scope"] == "sample" and not payload.get("plan_id"):
+            raise HTTPException(status_code=422, detail="prepare and review an exact sample consent plan before paid generation")
+        if consent["consent_scope"] == "batch" and payload.get("plan_id"):
+            raise HTTPException(status_code=422, detail="sample plans cannot authorize a remaining-line batch")
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
     voice_id = payload.get("voice_id")
@@ -766,10 +869,12 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
         raise HTTPException(status_code=422, detail="AI33 voice name is required")
     if not isinstance(line_ids, list) or not line_ids or len(line_ids) > studio.MAX_TTS_BATCH_LINES:
         raise HTTPException(status_code=422, detail=f"select 1–{studio.MAX_TTS_BATCH_LINES} narration lines")
-    project_dir = _project_dir(project_id)
     current = await _run(studio.get_narration, project_dir)
     if not current.get("editable") or payload.get("expected_digest") != current.get("artifact_digest"):
         raise HTTPException(status_code=409, detail="narration revision changed; reload before generating audio")
+    canonical_voice = current.get("voice_selection")
+    if not isinstance(canonical_voice, dict) or canonical_voice.get("stale") or canonical_voice.get("voice_id") != voice_id or canonical_voice.get("voice_name") != voice.strip():
+        raise HTTPException(status_code=409, detail="save the exact live-catalog voice as canonical before paid generation")
     selected = {line["line_id"]: line for line in current.get("lines", []) if line["line_id"] in line_ids}
     if len(line_ids) != len(set(line_ids)) or len(selected) != len(line_ids):
         raise HTTPException(status_code=422, detail="selected lines include an unknown or duplicate line id")
@@ -784,6 +889,17 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
                 voice_id=voice_id, narration_digest=current["artifact_digest"],
                 settings=consent["settings"], generation_language=language,
             )
+            sample_line = selected.get(consent["sample_approval"]["line_id"]) or next((line for line in current.get("lines", []) if line["line_id"] == consent["sample_approval"]["line_id"]), None)
+            sample_text = sample_line.get("source_text" if language == "source" else "translated_text") if sample_line else None
+            if consent["sample_approval"].get("generation_text") != sample_text or consent["sample_approval"].get("generation_text_sha256") != studio._sha256(str(sample_text or "").encode("utf-8")):
+                raise HTTPException(status_code=409, detail="approved sample was not generated from the exact current line text")
+            if consent["sample_approval"].get("consent_output_path") != consent["sample_approval"].get("media_path"):
+                raise HTTPException(status_code=409, detail="approved sample path does not match its exact consent record")
+        except studio.StudioError as exc:
+            raise _studio_error(exc) from exc
+    if payload.get("plan_id"):
+        try:
+            planned = await _run(studio.validate_voice_consent_plan, project_dir, payload)
         except studio.StudioError as exc:
             raise _studio_error(exc) from exc
     from tools.audio.ai33_tts import AI33TTS
@@ -794,6 +910,15 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
                if item.get("id") == voice_id and item.get("name") == voice.strip()]
     if len(matches) != 1:
         raise HTTPException(status_code=422, detail="voice ID and name must match one live AI33 clone catalog entry")
+    latest_voice_state = await _run(studio.get_narration, project_dir)
+    latest_canonical = latest_voice_state.get("voice_selection")
+    if latest_voice_state.get("artifact_digest") != current.get("artifact_digest") or not isinstance(latest_canonical, dict) or latest_canonical.get("stale") or latest_canonical.get("voice_id") != voice_id or latest_canonical.get("voice_name") != voice.strip():
+        raise HTTPException(status_code=409, detail="canonical voice or narration revision changed; save and review the exact voice again")
+    if payload.get("plan_id"):
+        try:
+            planned = await _run(studio.consume_voice_consent_plan, project_dir, payload)
+        except studio.StudioError as exc:
+            raise _studio_error(exc) from exc
     try:
         decision_id = await _run(studio.record_voice_batch_consent, project_dir, dict(
             payload, voice_id=voice_id, voice_name=voice.strip(), line_ids=line_ids,
@@ -803,6 +928,7 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
         raise _studio_error(exc) from exc
     from tools.audio.tts_selector import TTSSelector
     generated = []
+    planned_lines = {line["line_id"]: line for line in (planned.get("lines") or [])} if payload.get("plan_id") else {}
     for line_id in line_ids:
         latest_before_call = await _run(studio.get_narration, project_dir)
         if latest_before_call.get("artifact_digest") != current["artifact_digest"]:
@@ -812,6 +938,9 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
                     "stopped_after_failure": True}
         line = selected[line_id]
         text = line.get("source_text") if language == "source" else line.get("translated_text")
+        planned_line = planned_lines.get(line_id)
+        if planned_line and (planned_line["text"] != text or planned_line["text_sha256"] != studio._sha256(text.encode("utf-8"))):
+            raise HTTPException(status_code=409, detail="sample text changed after consent; generation stopped")
         extension = consent["output_locations"]["format"]
         voice_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", voice.strip()).strip("-_")[:48] or "voice"
         with tempfile.TemporaryDirectory(prefix="backlot-voice-") as temp_dir:
@@ -829,6 +958,11 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
                 return {"expected_digest": current["artifact_digest"], "voice_id": voice_id, "voice": voice.strip(),
                         "decision_id": decision_id, "generated": generated,
                         "failure": {"line_id": line_id, "detail": result.error or "AI33 voice generation failed; acceptance is unknown, do not retry automatically"},
+                        "stopped_after_failure": True}
+            if planned_line and output_path.suffix.lower() != f".{extension}":
+                return {"expected_digest": current["artifact_digest"], "voice_id": voice_id, "voice": voice.strip(),
+                        "decision_id": decision_id, "generated": generated,
+                        "failure": {"line_id": line_id, "detail": "AI33 output format differs from the exact consented path; no file was saved"},
                         "stopped_after_failure": True}
             audio_bytes = output_path.read_bytes()
             mime = "audio/wav" if output_path.suffix.lower() == ".wav" else "audio/mpeg"
@@ -851,10 +985,15 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
                                "voice_id": (result.data or {}).get("voice_id") or voice_id,
                                "task_id": (result.data or {}).get("task_id") or "",
                                "request_id": (result.data or {}).get("request_id") or "",
-                               "decision_id": decision_id, "narration_digest": current["artifact_digest"],
-                               "settings": consent["settings"], "generation_language": language,
-                            })
+                                "decision_id": decision_id, "narration_digest": current["artifact_digest"],
+                                "settings": consent["settings"], "generation_language": language,
+                                "generation_text": text, "generation_text_sha256": studio._sha256(text.encode("utf-8")),
+                                "consent_output_path": planned_line["output_path"] if planned_line else "",
+                             }, take_id=planned_line["take_id"] if planned_line else None)
         take = saved["take"]
+        if planned_line and take.get("media_path") != planned_line["output_path"]:
+            await _run(studio.delete_take, project_dir, line_id, take["take_id"])
+            raise HTTPException(status_code=409, detail="saved sample path differs from the exact consented output path; take rolled back")
         try:
             transcribed = await _transcribe_take(project_dir, line_id, take["take_id"], take.get("language") or "en")
             take["transcript"] = transcribed["transcript_take"]["transcript"]
