@@ -98,10 +98,25 @@ def _payload(url: str, snapshot: dict) -> dict | None:
     return None
 
 
+POPUP_CLASSES = {
+    "controls": "narration-studio-controls",
+    "review": "narration-review",
+    "settings": "narration-utility",
+}
+PLAYBACK_ATTRIBUTES = (
+    "play",
+    "previous",
+    "next",
+    "restart",
+    "save",
+    "seek",
+    "time",
+)
+
+
 def _measure(page) -> dict:
     return page.evaluate("""() => {
-      const rect = (selector) => {
-        const element = document.querySelector(selector);
+      const rect = (element) => {
         if (!element) return null;
         const box = element.getBoundingClientRect();
         const style = getComputedStyle(element);
@@ -115,36 +130,43 @@ def _measure(page) -> dict:
           clientWidth: element.clientWidth, scrollWidth: element.scrollWidth,
         };
       };
-      const dialog = document.querySelector('.narration-studio-dialog');
-      const heading = document.querySelector('.narration-studio-heading');
-      const content = document.querySelector('.narration-dialog-content');
-      const footer = document.querySelector('.narration-disclosure-footer');
-      const footerBox = footer.getBoundingClientRect();
-      const disclosures = [...footer.children].map((element) => {
-        const box = element.getBoundingClientRect();
-        return { className: element.className, x: box.x, y: box.y, width: box.width, height: box.height, right: box.right };
-      });
-      const panel = document.querySelector('.narration-translation-panel');
-      const headingRow = panel.querySelector('.narration-translation-heading').getBoundingClientRect();
-      const fieldsRow = panel.querySelector('.narration-translation-fields').getBoundingClientRect();
-      const actions = [...panel.querySelector('.narration-translation-actions').children];
-      const actionsRow = panel.querySelector('.narration-translation-actions').getBoundingClientRect();
-      const actionButtons = actions.filter((element) => element.tagName === 'BUTTON');
-      const contentBox = content.getBoundingClientRect();
-      const headingBox = heading.getBoundingClientRect();
-      const dialogBox = dialog.getBoundingClientRect();
-      const tableBox = document.querySelector('.narration-script-list').getBoundingClientRect();
-      const chromeBox = document.querySelector('.narration-compare-chrome').getBoundingClientRect();
-      const compareHeadBox = document.querySelector('.narration-compare-head').getBoundingClientRect();
-      const playbackBox = document.querySelector('.narration-playback').getBoundingClientRect();
-      const playbackControls = [...document.querySelector('.narration-playback').children].filter((element) => {
+      const selectorRect = (selector) => rect(document.querySelector(selector));
+      const panelBar = document.querySelector('.narration-panel-bar');
+      const triggers = [...document.querySelectorAll('.narration-panel-bar [data-narration-panel]')].map((element) => ({
+        key: element.dataset.narrationPanel,
+        tagName: element.tagName,
+        controls: element.getAttribute('aria-controls'),
+        hasPopup: element.getAttribute('aria-haspopup'),
+        ...rect(element),
+      }));
+      const popups = [...document.querySelectorAll('dialog.narration-popup')].map((element) => ({
+        id: element.id,
+        className: element.className,
+        open: element.open,
+        modal: element.matches(':modal'),
+        closeCount: element.querySelectorAll('.narration-popup-close').length,
+        bodyCount: element.querySelectorAll(':scope > .narration-popup-body').length,
+        toolbarCount: element.querySelectorAll('.narration-popup-body .narration-modal-toolbar').length,
+        recordBodyCount: element.querySelectorAll('.narration-popup-body .narration-record-body').length,
+        ...rect(element),
+        body: rect(element.querySelector(':scope > .narration-popup-body')),
+      }));
+      const playback = document.querySelector('.narration-playback');
+      const playbackControls = playback ? [...playback.querySelectorAll('[data-narration-play], [data-narration-previous], [data-narration-next], [data-narration-restart], [data-narration-save], [data-narration-seek], [data-narration-time]')].filter((element) => {
         const style = getComputedStyle(element);
         const box = element.getBoundingClientRect();
         return style.display !== 'none' && !element.classList.contains('narration-sr-only') && box.width > 0 && box.height > 0;
       }).map((element) => {
         const box = element.getBoundingClientRect();
-        return { key: element.dataset.narrationPlay !== undefined ? 'play' : element.dataset.narrationPrevious !== undefined ? 'previous' : element.dataset.narrationNext !== undefined ? 'next' : element.dataset.narrationRestart !== undefined ? 'restart' : element.dataset.narrationSave !== undefined ? 'save' : element.dataset.narrationSeek !== undefined ? 'seek' : element.dataset.narrationTime !== undefined ? 'time' : element.className, x: box.x, y: box.y, right: box.right, bottom: box.bottom, width: box.width, height: box.height };
-      });
+        const key = ['play', 'previous', 'next', 'restart', 'save', 'seek', 'time'].find((name) => element.dataset[`narration${name[0].toUpperCase()}${name.slice(1)}`] !== undefined);
+        return { key: key || element.className, x: box.x, y: box.y, right: box.right, bottom: box.bottom, width: box.width, height: box.height };
+      }) : [];
+      const firstRow = document.querySelector('.narration-script-list .narration-line-card');
+      const sourceCell = firstRow?.querySelector('.narration-source-cell');
+      const targetCell = firstRow?.querySelector('.narration-target-cell');
+      const content = document.querySelector('.narration-dialog-content');
+      const workspace = document.querySelector('.narration-workspace');
+      const table = document.querySelector('.narration-script-list');
       return {
         viewport: { width: innerWidth, height: innerHeight },
         document: {
@@ -153,111 +175,123 @@ def _measure(page) -> dict:
           clientHeight: document.documentElement.clientHeight,
           scrollHeight: document.documentElement.scrollHeight,
         },
-        dialog: rect('.narration-studio-dialog'),
-        heading: rect('.narration-studio-heading'),
-        content: rect('.narration-dialog-content'),
-        workspace: rect('.narration-workspace'),
-        compare: rect('.narration-compare'),
-        editor: rect('.narration-editor'),
-        table: rect('.narration-script-list'),
-        controls: rect('.narration-studio-controls'),
-        controlsBody: rect('.narration-controls-body'),
-        chrome: rect('.narration-compare-chrome'),
-        compareHead: rect('.narration-compare-head'),
-        playback: rect('.narration-playback'),
+        dialog: selectorRect('.narration-studio-dialog'),
+        content: selectorRect('.narration-dialog-content'),
+        workspace: rect(workspace),
+        compare: selectorRect('.narration-compare'),
+        editor: selectorRect('.narration-editor'),
+        table: rect(table),
+        panelBar: rect(panelBar),
+        triggers,
+        popups,
+        compareHead: selectorRect('.narration-compare-head'),
+        playback: rect(playback),
         playbackControls,
-        compareMain: rect('.narration-compare-main'),
-        workspaceBrief: rect('.narration-workspace-brief'),
-        footer: rect('.narration-disclosure-footer'),
-        disclosures,
-        contentHeightExcludingTitle: contentBox.height,
-        modalContentHeightExcludingTitle: dialogBox.height - headingBox.height,
-        editorRatioOfContent: tableBox.height / (contentBox.height - footerBox.height),
-        editorRatioOfModal: tableBox.height / (dialogBox.height - headingBox.height - footerBox.height),
-        translationRows: {
-          heading: { y: headingRow.y, bottom: headingRow.bottom, width: headingRow.width },
-          fields: { y: fieldsRow.y, bottom: fieldsRow.bottom, width: fieldsRow.width },
-          actions: { y: actionsRow.y, bottom: actionsRow.bottom, width: actionsRow.width },
-          actionButtonCount: actionButtons.length,
-          actionButtonsWidth: actionButtons.reduce((total, element) => total + element.getBoundingClientRect().width, 0),
-          actionButtonTops: actionButtons.map((element) => element.getBoundingClientRect().y),
+        bilingual: {
+          heading: document.querySelector('#narration-compare-title')?.textContent || '',
+          source: rect(sourceCell),
+          target: rect(targetCell),
+          sourceText: sourceCell?.textContent || '',
+          targetText: targetCell?.textContent || '',
         },
-        controlsOpen: document.querySelector('.narration-studio-controls').open,
+        editorRatioOfContent: table && content ? table.getBoundingClientRect().height / content.getBoundingClientRect().height : 0,
+        legacy: {
+          footer: Boolean(document.querySelector('.narration-disclosure-footer')),
+          comparePrimary: Boolean(document.querySelector('.narration-compare-primary')),
+          compareMain: Boolean(document.querySelector('.narration-compare-main')),
+        },
         colorScheme: getComputedStyle(document.querySelector('.modal-bg')).colorScheme,
       };
     }""")
 
 
-def _assert_layout(measurement: dict, width: int, height: int, expanded: bool) -> None:
-    label = f"{width}x{height} {'expanded' if expanded else 'collapsed'}"
+def _assert_layout(measurement: dict, width: int, height: int) -> None:
+    label = f"{width}x{height}"
     desktop = width >= 1100
-    minimum = 0.70 if expanded else 0.80
     assert measurement["document"]["scrollWidth"] <= width, (label, "horizontal page overflow", measurement["document"])
     assert measurement["colorScheme"] == "dark", (label, "Narration Studio lost its dark theme")
     assert measurement["dialog"]["width"] >= width - 18, (label, "dialog does not fill viewport width", measurement["dialog"])
     assert measurement["dialog"]["height"] >= height - 26, (label, "dialog does not fill viewport height", measurement["dialog"])
-    if desktop:
-        assert measurement["editorRatioOfContent"] >= minimum, (label, "editor below required content-height ratio", measurement)
-        assert measurement["compare"]["width"] >= measurement["workspace"]["width"] - 2, (label, "editor does not use workspace width", measurement)
-    assert measurement["chrome"]["bottom"] <= measurement["table"]["y"] + 1, (label, "controls overlap or sit below the table", measurement)
+    assert measurement["panelBar"]["bottom"] <= measurement["editor"]["y"] + 1, (label, "panel triggers are not above the editor", measurement)
+    assert measurement["playback"]["y"] >= measurement["editor"]["bottom"] - 1, (label, "playback is not below the editor", measurement)
     assert measurement["table"]["height"] > 80, (label, "editor table is too thin", measurement["table"])
     assert measurement["table"]["overflowY"] == "auto", (label, "table is not independently scrollable", measurement["table"])
     assert measurement["table"]["scrollHeight"] > measurement["table"]["clientHeight"], (label, "fixture does not exercise table scrolling", measurement["table"])
+    if desktop:
+        assert measurement["editorRatioOfContent"] >= 0.50, (label, "editor below required content-height ratio", measurement)
+        assert measurement["compare"]["width"] >= measurement["workspace"]["width"] - 2, (label, "editor does not use workspace width", measurement)
+    assert not any(measurement["legacy"].values()), (label, "legacy footer/compare layout remains", measurement["legacy"])
+    triggers = measurement["triggers"]
+    assert [trigger["key"] for trigger in triggers] == ["controls", "review", "settings"], (label, "panel triggers changed", triggers)
+    assert all(trigger["tagName"] == "BUTTON" and trigger["hasPopup"] == "dialog" for trigger in triggers), (label, "panel triggers are not dialog buttons", triggers)
+    assert max(trigger["y"] for trigger in triggers) - min(trigger["y"] for trigger in triggers) < 2, (label, "panel triggers are not one row", triggers)
+    popups = {popup["id"]: popup for popup in measurement["popups"]}
+    assert set(popups) == {f"narration-popup-{key}" for key in POPUP_CLASSES}, (label, "native popup set changed", popups)
+    for key, class_name in POPUP_CLASSES.items():
+        popup = popups[f"narration-popup-{key}"]
+        assert class_name in popup["className"].split(), (label, "popup class changed", key, popup)
+        assert not popup["open"] and not popup["modal"], (label, "popup did not start closed", key, popup)
+        assert popup["closeCount"] == 1 and popup["bodyCount"] == 1, (label, "popup close/body structure changed", key, popup)
+    settings = popups["narration-popup-settings"]
+    assert settings["toolbarCount"] == 1 and settings["recordBodyCount"] == 1, (label, "settings popup lost its toolbar or AI narration body", settings)
+    bilingual = measurement["bilingual"]
+    assert bilingual["heading"] == "English / Sinhala lines", (label, "bilingual heading changed", bilingual)
+    assert "English narration line 1" in bilingual["sourceText"] and "සිංහල පෙළ 1" in bilingual["targetText"], (label, "English/Sinhala fixture text missing", bilingual)
+    if desktop:
+        source = bilingual["source"]
+        target = bilingual["target"]
+        assert abs(source["y"] - target["y"]) < 2 and source["right"] <= target["x"] + 1, (label, "English/Sinhala editors are not left-right", bilingual)
+        assert source["width"] > 0 and target["width"] > 0, (label, "bilingual editor column collapsed", bilingual)
+    else:
+        source = bilingual["source"]
+        target = bilingual["target"]
+        assert source["bottom"] <= target["y"] + 1, (label, "mobile English/Sinhala editors are not stacked", bilingual)
     playback_controls = measurement["playbackControls"]
+    keys = {control["key"] for control in playback_controls}
+    assert set(PLAYBACK_ATTRIBUTES) <= keys, (label, "playback data attributes changed", playback_controls)
     for index, first in enumerate(playback_controls):
         for second in playback_controls[index + 1:]:
             overlap_x = min(first["right"], second["right"]) - max(first["x"], second["x"])
             overlap_y = min(first["bottom"], second["bottom"]) - max(first["y"], second["y"])
             assert overlap_x <= 1 or overlap_y <= 1, (label, "playback controls overlap", first, second)
-    assert measurement["controls"]["position"] == "relative", (label, "controls are overlaid", measurement["controls"])
-    assert measurement["controlsBody"]["position"] == "static", (label, "controls body is overlaid", measurement["controlsBody"])
+    seek = next(control for control in playback_controls if control["key"] == "seek")
     if desktop:
-        assert measurement["controls"]["width"] < measurement["workspace"]["width"], (label, "controls became a full-width viewport bar", measurement)
-        if expanded:
-            assert measurement["compareHead"]["bottom"] <= measurement["playback"]["y"] + 1, (label, "expanded title and playback are not stacked without collisions", measurement)
-            assert measurement["playback"]["width"] >= measurement["compareMain"]["width"] - 4, (label, "expanded playback is squeezed beside the title", measurement)
-        else:
-            assert abs(measurement["compareHead"]["y"] - measurement["playback"]["y"]) < 2, (label, "collapsed title and playback do not share one compact row", measurement)
-            assert measurement["compareHead"]["right"] <= measurement["playback"]["x"] + 1, (label, "collapsed title and playback overlap", measurement)
-        assert abs(measurement["compareMain"]["y"] - measurement["controls"]["y"]) < 2, (label, "workspace and controls do not start together", measurement)
-        assert abs(measurement["compareMain"]["height"] - measurement["controls"]["height"]) < 2, (label, "integrated header leaves an unequal empty column", measurement)
-        assert measurement["compareMain"]["right"] <= measurement["controls"]["x"] + 1, (label, "workspace and controls overlap", measurement)
-        assert measurement["compareMain"]["width"] >= measurement["workspace"]["width"] * 0.35, (label, "workspace column is squeezed", measurement)
-        if expanded:
-            assert measurement["controls"]["width"] >= measurement["workspace"]["width"] * 0.40, (label, "expanded controls column is squeezed", measurement)
-        else:
-            assert 300 <= measurement["controls"]["width"] <= 500, (label, "collapsed controls summary is not compact", measurement)
-        assert measurement["compareHead"]["height"] <= 48 and measurement["playback"]["height"] <= 64, (label, "title/playback stretched into empty cards", measurement)
-        assert measurement["controls"]["bottom"] <= measurement["table"]["y"] + 1, (label, "controls occupy a bottom/dead panel", measurement)
-        if expanded:
-            assert measurement["workspaceBrief"]["display"] == "grid" and measurement["workspaceBrief"]["height"] >= 28, (label, "expanded workspace status strip is missing", measurement)
-            assert abs(measurement["workspaceBrief"]["bottom"] - measurement["controls"]["bottom"]) <= 2, (label, "workspace status strip leaves an empty bottom block", measurement)
-        else:
-            assert measurement["workspaceBrief"]["display"] == "none", (label, "collapsed controls retain unnecessary editor-height notes", measurement)
-            assert measurement["controls"]["height"] <= 48, (label, "collapsed controls left an empty tall block", measurement)
-            assert abs(measurement["controls"]["height"] - measurement["compareMain"]["height"]) < 2, (label, "collapsed header rows are unequal", measurement)
-            assert measurement["compareMain"]["height"] <= 64, (label, "collapsed workspace left an empty tall block", measurement)
-    footer = measurement["footer"]
-    disclosures = measurement["disclosures"]
-    assert len(disclosures) == 3, (label, "footer disclosure count changed", disclosures)
-    assert footer["flexDirection"] == "row" and footer["flexWrap"] == "nowrap", (label, "footer wraps or stacks", footer)
-    assert max(item["y"] for item in disclosures) - min(item["y"] for item in disclosures) < 2, (label, "footer items are not one row", disclosures)
-    if width < 1100:
-        assert measurement["compareHead"]["bottom"] <= measurement["playback"]["y"] + 1, (label, "narrow title/playback are squeezed side by side", measurement)
-        assert measurement["playback"]["width"] >= measurement["compareMain"]["width"] - 4, (label, "narrow playback does not use full width", measurement)
-    if width < 640:
-        assert footer["overflowX"] == "auto", (label, "mobile footer cannot scroll horizontally", footer)
-        assert footer["scrollWidth"] > footer["clientWidth"], (label, "mobile footer fixture does not exercise horizontal scrolling", footer)
-    if expanded:
-        rows = measurement["translationRows"]
-        assert rows["heading"]["bottom"] <= rows["fields"]["y"] + 1, (label, "title/help and fields are not separate rows", rows)
-        assert rows["fields"]["bottom"] <= rows["actions"]["y"] + 1, (label, "fields and actions are not separate rows", rows)
-        assert rows["actionButtonCount"] == 2, (label, "Translate and Refresh are not a grouped action pair", rows)
-        assert max(rows["actionButtonTops"]) - min(rows["actionButtonTops"]) < 2, (label, "Translate and Refresh are a singleton/stacked row", rows)
-        if desktop:
-            assert rows["actionButtonsWidth"] < width * 0.5, (label, "actions form an awkward full-width row", rows)
-        else:
-            assert rows["actions"]["width"] <= measurement["controlsBody"]["width"], (label, "mobile actions overflow their controls", rows)
+        assert seek["width"] > measurement["playback"]["width"] * 0.50, (label, "desktop seek is not the long playback track", seek, measurement["playback"])
+    assert measurement["compareHead"]["height"] > 0 and measurement["playback"]["height"] > 0, (label, "compare heading or playback disappeared", measurement)
+
+
+def _assert_popup_without_reflow(page, key: str, before: dict, width: int, height: int) -> dict:
+    label = f"{width}x{height} {key}"
+    selector = f"#narration-popup-{key}"
+    popup = page.locator(selector)
+    popup.wait_for(state="visible")
+    assert popup.evaluate("element => element.open && !element.matches(':modal')"), (label, "dropdown must not be a lightbox")
+    trigger = page.locator(f"[data-narration-panel='{key}']")
+    assert trigger.get_attribute("aria-expanded") == "true"
+    anchor = trigger.bounding_box()
+    box = popup.bounding_box()
+    assert 0 <= box["y"] - anchor["y"] - anchor["height"] <= 10, (label, "dropdown detached from trigger", anchor, box)
+    assert box["x"] <= anchor["x"] + anchor["width"] / 2 <= box["x"] + box["width"], (label, "dropdown not under trigger")
+    assert box["y"] + box["height"] <= height, (label, "dropdown exceeds viewport")
+    assert popup.locator(".narration-popup-close").count() == 1, (label, "popup close button missing")
+    assert popup.locator(":scope > .narration-popup-body").count() == 1, (label, "popup body missing")
+    during = _measure(page)
+    assert during["document"]["scrollWidth"] <= width, (label, "popup caused horizontal overflow", during["document"])
+    opened = next(popup for popup in during["popups"] if popup["id"] == selector.removeprefix("#"))
+    assert opened["x"] >= -1 and opened["right"] <= width + 1, (label, "popup overflows the viewport", opened)
+    assert opened["body"]["scrollWidth"] <= opened["body"]["clientWidth"] + 1, (label, "popup body overflows horizontally", opened["body"])
+    for region in ("table", "editor", "panelBar", "playback"):
+        for edge in ("x", "y", "width", "height"):
+            assert abs(during[region][edge] - before[region][edge]) < 1, (label, "popup reflowed the editor", region, edge, before[region], during[region])
+    popup.locator(".narration-popup-close").click()
+    popup.wait_for(state="hidden")
+    assert trigger.get_attribute("aria-expanded") == "false"
+    assert not popup.evaluate("element => element.open"), (label, "close button left the native dialog open")
+    after = _measure(page)
+    for region in ("table", "editor", "panelBar", "playback"):
+        for edge in ("x", "y", "width", "height"):
+            assert abs(after[region][edge] - before[region][edge]) < 1, (label, "closing popup reflowed the editor", region, edge, before[region], after[region])
+    return during
 
 
 def test_narration_studio_computed_layout_and_screenshots(tmp_path):
@@ -316,42 +350,81 @@ def test_narration_studio_computed_layout_and_screenshots(tmp_path):
                 page.goto("http://narration.layout/studio/layout-fixture#narration", wait_until="networkidle")
                 page.get_by_role("button", name="Open production narration workbench").click()
                 page.locator(".narration-studio-dialog").wait_for(state="visible")
-                page.locator(".narration-studio-controls").evaluate("element => { element.open = true; }")
-                page.wait_for_timeout(100)
-                expanded = _measure(page)
+                page.locator(".narration-panel-bar").wait_for(state="visible")
+                baseline = _measure(page)
                 stem = f"narration-{width}x{height}"
-                page.screenshot(path=str(artifact_dir / f"{stem}-expanded.png"), full_page=False)
+                page.screenshot(path=str(artifact_dir / f"{stem}-editor.png"), full_page=False)
                 try:
-                    _assert_layout(expanded, width, height, True)
+                    _assert_layout(baseline, width, height)
                 except AssertionError as error:
                     failures.append(str(error))
-                measurements.append({"state": "expanded", **expanded})
+                measurements.append({"state": "editor", **baseline})
                 table = page.locator(".narration-script-list")
                 scroll_proof = table.evaluate("element => { const before = element.scrollTop; element.scrollTop = before + 120; return { before, after: element.scrollTop, max: element.scrollHeight - element.clientHeight }; }")
                 assert scroll_proof["after"] > scroll_proof["before"] and scroll_proof["max"] > 0, (width, height, "table did not scroll independently", scroll_proof)
-                scroll_results.append({"viewport": [width, height], "state": "expanded", "kind": "table", **scroll_proof})
+                scroll_results.append({"viewport": [width, height], "state": "editor", "kind": "table", **scroll_proof})
                 table.evaluate("element => { element.scrollTop = 0; }")
 
-                page.locator(".narration-studio-controls > summary").click()
-                page.wait_for_timeout(100)
-                collapsed = _measure(page)
-                page.screenshot(path=str(artifact_dir / f"{stem}-collapsed.png"), full_page=False)
-                try:
-                    _assert_layout(collapsed, width, height, False)
-                    assert collapsed["table"]["height"] >= expanded["table"]["height"], (width, height, "collapsing controls shrank the editor", expanded, collapsed)
-                    assert abs(collapsed["table"]["width"] - expanded["table"]["width"]) < 1, (width, height, "collapsing controls changed editor width", expanded, collapsed)
-                    assert abs(collapsed["table"]["x"] - expanded["table"]["x"]) < 1, (width, height, "collapsing controls moved the editor horizontally", expanded, collapsed)
-                    if width >= 1100:
-                        assert collapsed["editorRatioOfContent"] >= 0.80, (width, height, "collapsed editor below 80%", collapsed)
-                except AssertionError as error:
-                    failures.append(str(error))
-                measurements.append({"state": "collapsed", **collapsed})
-                if width < 640:
-                    footer = page.locator(".narration-disclosure-footer")
-                    footer_scroll = footer.evaluate("element => { const before = element.scrollLeft; element.scrollLeft = element.scrollWidth; return { before, after: element.scrollLeft, max: element.scrollWidth - element.clientWidth }; }")
-                    assert footer_scroll["after"] > footer_scroll["before"] and footer_scroll["max"] > 0, (width, height, "footer did not scroll horizontally", footer_scroll)
-                    scroll_results.append({"viewport": [width, height], "state": "collapsed", "kind": "footer", **footer_scroll})
-                    page.screenshot(path=str(artifact_dir / f"{stem}-footer-scrolled.png"), full_page=False)
+                for key in POPUP_CLASSES:
+                    trigger = page.locator(f".narration-panel-bar [data-narration-panel='{key}']")
+                    assert trigger.get_attribute("aria-controls") == f"narration-popup-{key}", (width, height, key, "trigger does not reference its popup")
+                    trigger.click()
+                    popup = page.locator(f"#narration-popup-{key}")
+                    popup.wait_for(state="visible")
+                    page.screenshot(path=str(artifact_dir / f"{stem}-{key}.png"), full_page=False)
+                    try:
+                        opened = _assert_popup_without_reflow(page, key, baseline, width, height)
+                        measurements.append({"state": key, **opened})
+                    except AssertionError as error:
+                        failures.append(str(error))
+                        page.locator(f"#narration-popup-{key}").evaluate("element => { if (element.open) element.close(); }")
+
+                controls_trigger = page.locator(".narration-panel-bar [data-narration-panel='controls']")
+                settings_trigger = page.locator("[data-narration-panel='settings']")
+                settings_trigger.click()
+                controls_trigger.click()
+                assert settings_trigger.get_attribute("aria-expanded") == "false"
+                assert controls_trigger.get_attribute("aria-expanded") == "true"
+                controls_trigger.click()
+                assert page.locator(".narration-popup[open]").count() == 0
+                settings_trigger.click()
+                page.locator("#narration-compare-title").click()
+                assert page.locator(".narration-popup[open]").count() == 0
+                controls_trigger.click()
+                controls = page.locator("#narration-popup-controls")
+                controls.wait_for(state="visible")
+                controls.locator("[data-narration-translate]").click()
+                confirmation = controls.locator("[data-narration-translation-consent]")
+                confirmation.wait_for(state="visible")
+                confirmation_text = confirmation.inner_text()
+                assert "Confirm paid A6 translation" in confirmation_text, (width, height, "controls confirmation missing", confirmation_text)
+                assert "24 English production narration lines" in confirmation_text, (width, height, "controls confirmation is not exact", confirmation_text)
+                assert "fixture-model" in confirmation_text, (width, height, "controls confirmation omitted the model", confirmation_text)
+                assert "a" * 64 in confirmation_text, (width, height, "controls confirmation omitted the revision", confirmation_text)
+                during_confirmation = _measure(page)
+                for region in ("table", "editor", "panelBar", "playback"):
+                    for edge in ("x", "y", "width", "height"):
+                        assert abs(during_confirmation[region][edge] - baseline[region][edge]) < 1, (width, height, "confirmation reflowed the editor", region, edge)
+                page.screenshot(path=str(artifact_dir / f"{stem}-controls-confirmation.png"), full_page=False)
+                controls.locator("[data-narration-cancel-translation]").click()
+                confirmation.wait_for(state="hidden")
+                assert controls.evaluate("element => element.open"), (width, height, "cancelling confirmation unexpectedly closed controls")
+                page.keyboard.press("Escape")
+                controls.wait_for(state="hidden")
+                after_escape = _measure(page)
+                for region in ("table", "editor", "panelBar", "playback"):
+                    for edge in ("x", "y", "width", "height"):
+                        assert abs(after_escape[region][edge] - baseline[region][edge]) < 1, (width, height, "keyboard dismissal reflowed the editor", region, edge)
+
+                controls_trigger.click()
+                controls.wait_for(state="visible")
+                controls.locator("[data-narration-translate]").click()
+                confirmation.wait_for(state="visible")
+                page.keyboard.press("Escape")
+                confirmation.wait_for(state="hidden")
+                assert controls.evaluate("element => element.open"), (width, height, "first Escape did not preserve controls after cancelling consent")
+                page.keyboard.press("Escape")
+                controls.wait_for(state="hidden")
         finally:
             browser.close()
 

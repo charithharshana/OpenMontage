@@ -101,6 +101,11 @@ function setBadge(text, tone = "") {
 
 function flash(text, tone = "ok") {
   setBadge(text, tone);
+  const feedback = narrationStudioOpen && activeNarrationPopup()?.querySelector(".narration-popup-feedback");
+  if (feedback) {
+    feedback.textContent = text;
+    feedback.dataset.tone = tone;
+  }
   setTimeout(() => { if (!docDirty && !channelDirty && !narrationDirty) setBadge("READY"); }, 2600);
 }
 
@@ -1449,6 +1454,12 @@ modalHost?.addEventListener("click", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (narrationStudioOpen) {
+    const dropdown = activeNarrationPopup();
+    if (dropdown && event.key === "Escape") {
+      event.preventDefault();
+      dismissNarrationPopup(dropdown, { cancelOnly: true, returnFocus: true });
+      return;
+    }
     if (event.key === "Escape") { closeNarrationStudio(); return; }
     if (event.key !== "Tab") return;
     const panel = modalHost?.querySelector(".narration-studio-dialog");
@@ -2209,7 +2220,14 @@ function narrationLineIcon(kind) {
   svg.setAttribute("viewBox", "0 0 16 16");
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("focusable", "false");
-  const paths = kind === "play" ? [{ d: "M5 3.5 12.5 8 5 12.5Z", filled: true }]
+  const paths = kind === "controls" ? [{ d: "M2 5h3m3 0h6M2 11h6m3 0h3M5 3.5h3v3H5zM8 9.5h3v3H8z" }]
+    : kind === "close" ? [{ d: "M4 4l8 8M12 4l-8 8" }]
+    : kind === "review" ? [{ d: "M2 7v2m3-5v8m3-10v12m3-9v6m3-4v2" }]
+    : kind === "previous" ? [{ d: "M3 3v10M13 3 6 8l7 5Z" }]
+    : kind === "next" ? [{ d: "M13 3v10M3 3l7 5-7 5Z" }]
+    : kind === "stop" ? [{ d: "M3.5 3.5h9v9h-9z", filled: true }]
+    : kind === "settings" ? [{ d: "M5.5 4a2.5 2.5 0 0 1 5 0v4a2.5 2.5 0 0 1-5 0zM3 8a5 5 0 0 0 10 0M8 13v1.5" }]
+    : kind === "play" ? [{ d: "M5 3.5 12.5 8 5 12.5Z", filled: true }]
     : kind === "pause" ? [{ d: "M5 3.5v9M11 3.5v9" }]
       : [{ d: "M12.7 6.1A5 5 0 1 0 13 9.6" }, { d: "M12.7 2.8v3.4H9.3" }];
   paths.forEach((shape) => {
@@ -2387,7 +2405,7 @@ function takeChips(line) {
         type: "button", class: "st-play", title: `Play take ${number}`, "aria-label": `Play take ${number} for ${line.line_id}`,
         disabled: !take.media_path ? "disabled" : null,
         onclick: () => playTake(line.line_id, take),
-      }, "▶"),
+      }, narrationLineIcon("play")),
       el("button", {
         type: "button", class: "st-pick", title: take.selected ? "Selected take" : "Use this take",
         "aria-pressed": take.selected ? "true" : "false", disabled: mutationBlocked ? "disabled" : null,
@@ -2431,7 +2449,7 @@ function takeChips(line) {
             if (narrationStudioOpen) openNarrationStudio(); else render();
           } catch (err) { flash(String(err.message || err), "err"); }
         },
-      }, "✕"),
+      }, narrationLineIcon("close")),
     ));
   });
   return wrap;
@@ -2470,6 +2488,8 @@ function syncNarrationDirtyState() {
   const translationInteractionBlocked = narrationInteractionBlocked();
   const save = document.querySelector("[data-narration-save]");
   if (save && !narrationSaving) save.disabled = translationInteractionBlocked || !narrationDirty || setupBlocked;
+  const dirty = modalHost.querySelector(".narration-unsaved");
+  if (dirty) dirty.hidden = !narrationDirty;
   const saveVoice = document.querySelector("[data-narration-save-voice]");
   if (saveVoice && !narrationVoiceSaving) saveVoice.disabled = translationInteractionBlocked || setupBlocked || !selectedVoice();
   const translate = document.querySelector("[data-narration-translate]");
@@ -2760,7 +2780,9 @@ function updateNarrationPlayer() {
   let absolute = trackIndex >= 0 ? current : 0;
   for (let index = 0; index < trackIndex; index += 1) absolute += narrationTrackDurations[index] || 0;
   const playing = Boolean(playerAudio && !playerAudio.paused && activeNarrationLine);
-  play.textContent = playing ? "Pause" : "Play";
+  if (play.getAttribute("aria-pressed") !== String(playing)) {
+    play.replaceChildren(narrationLineIcon(playing ? "pause" : "play"), el("span", {}, playing ? "Pause" : "Play"));
+  }
   play.setAttribute("aria-label", playing ? "Pause narration" : "Play narration");
   play.setAttribute("aria-pressed", playing ? "true" : "false");
   play.disabled = !narrationTrackLineIds.length && !activeNarrationLine;
@@ -2815,11 +2837,9 @@ async function loadNarrationVoices() {
       return narrationVoices;
     } finally {
       narrationVoiceCatalogLoading = null;
-      if (narrationStudioOpen) openNarrationStudio();
     }
   })();
   narrationVoiceCatalogLoading = request;
-  if (narrationStudioOpen) openNarrationStudio();
   return request;
 }
 
@@ -2836,8 +2856,10 @@ async function saveSelectedNarrationVoice() {
 
 function cancelNarrationVoiceConsent() {
   if (narrationConsentConflictBlocked()) return;
+  const selector = narrationVoiceConsent?.kind === "voice" ? "[data-narration-save-voice]" : "[data-narration-generate-batch]";
   narrationVoiceConsent = null;
   refreshNarrationTranslationState();
+  modalHost.querySelector(selector)?.focus();
 }
 
 async function confirmNarrationVoiceConsent() {
@@ -2911,12 +2933,19 @@ async function loadNarrationTranslationModels(force = false) {
       return narrationTranslationModels;
     } finally {
       narrationTranslationModelsLoading = null;
-      if (narrationStudioOpen) openNarrationStudio();
     }
   })();
   narrationTranslationModelsLoading = request;
-  if (narrationStudioOpen) openNarrationStudio();
   return request;
+}
+
+async function refreshNarrationModels(event) {
+  if (narrationTranslationModelsLoading || narrationInteractionBlocked()) return;
+  const request = loadNarrationTranslationModels(true);
+  event.target.textContent = "Refreshing…";
+  refreshNarrationTranslationState();
+  await request;
+  if (narrationStudioOpen) await openNarrationStudio();
 }
 
 function narrationVoiceConsentContent(consent) {
@@ -2933,9 +2962,12 @@ function narrationVoiceConsentContent(consent) {
   }
   if (consent.kind === "sample-review") {
     const sample = consent.sample;
+    const line = narration.lines.find((item) => item.line_id === sample.lineId);
+    const take = line?.takes?.find((item) => item.take_id === sample.takeId);
     return el("section", { class: "narration-translation-consent", role: "dialog", "aria-modal": "false", "aria-labelledby": "narration-voice-consent-title", "data-narration-voice-consent": "sample-review" },
       el("h3", { id: "narration-voice-consent-title" }, "Review AI33 sample performance"),
       el("p", {}, "Listen to the saved sample in the player before authorizing any remaining paid lines."),
+      take?.media_path ? el("button", { type: "button", class: "studio-btn", onclick: () => playTake(sample.lineId, take) }, "Play saved sample") : null,
       el("dl", { class: "narration-translation-consent-details" },
         detail("Sample line", sample.lineId), detail("Take", sample.takeId), detail("SHA-256", sample.sha256),
         detail("Exact text", sample.text), detail("Saved output", sample.outputPath)),
@@ -3008,6 +3040,18 @@ function refreshNarrationTranslationState({ focus = "none" } = {}) {
   if (host) {
     const content = narrationTranslationStateContent();
     host.replaceChildren(...(content ? [content] : []));
+    // Per-line generation starts in the table, not in the settings popup.
+    if (narrationVoiceConsent || narrationVoicePlanBusy || narrationVoiceSaving || voiceBatchBusy) {
+      showNarrationPopup("settings");
+    } else if (narrationTranslationConsent || narrationTranslationBusy) {
+      showNarrationPopup("controls");
+    }
+    const popup = activeNarrationPopup();
+    if (popup) {
+      popup.querySelector(".narration-popup-feedback").textContent = "";
+      popup.querySelector(".narration-popup-close").disabled = narrationInteractionBlocked() && !narrationVoiceConsent && !narrationTranslationConsent;
+      popup.querySelector(".narration-popup-body").scrollTop = 0;
+    }
   }
   const interactionBlocked = narrationInteractionBlocked();
   const setupBlocked = narrationSetupChangeBlocked();
@@ -3022,7 +3066,10 @@ function refreshNarrationTranslationState({ focus = "none" } = {}) {
   const target = modalHost.querySelector('[aria-label="Target language"]');
   if (target) target.disabled = interactionBlocked || setupBlocked;
   const audio = modalHost.querySelector('[aria-label="Production narration audio language"]');
-  if (audio) audio.disabled = interactionBlocked;
+  if (audio) {
+    audio.disabled = interactionBlocked;
+    audio.value = narrationAudioLanguage;
+  }
   const voice = modalHost.querySelector(".narration-voice-select");
   if (voice) voice.disabled = interactionBlocked || setupBlocked || narrationVoiceSaving;
   const close = modalHost.querySelector(".narration-close");
@@ -3044,13 +3091,20 @@ function refreshNarrationTranslationState({ focus = "none" } = {}) {
     cell.setAttribute("data-placeholder", editable ? `${narrationLanguageName(targetLanguage)} line…` : "No saved translation");
     cell.setAttribute("tabindex", editable ? "0" : "-1");
   });
-  if (focus === "consent") modalHost.querySelector("[data-narration-confirm-translation]")?.focus();
-  if (focus === "voice-consent") modalHost.querySelector("[data-narration-confirm-voice], [data-narration-confirm-sample-review], [data-narration-confirm-paid-voice]")?.focus();
+  // Start at the terms, not the paid action, even when the details need scrolling.
+  if (focus === "consent" || focus === "voice-consent") {
+    const heading = host?.querySelector("h3");
+    if (heading) {
+      heading.setAttribute("tabindex", "-1");
+      heading.focus();
+    }
+  }
   if (focus === "translate" && translate) translate.focus();
 }
 
 async function translateProductionNarration() {
   if (narrationInteractionBlocked()) return;
+  narrationVoiceError = "";
   if (narrationRevisionWarning) { flash("Reload the changed narration revision before translating", "warn"); return; }
   if (!narration || narration.editable !== true || narration.setup_locked === true) { flash(narration && narration.setup_locked_reason || "Narration setup is not editable", "warn"); return; }
   const targetLanguage = narrationDraft && narrationDraft.targetLanguage.trim();
@@ -3247,6 +3301,90 @@ function stopNarrationTrack() {
   updateNarrationPlayer();
 }
 
+function activeNarrationPopup() {
+  return [...modalHost.querySelectorAll(".narration-popup")].find((popup) => popup.open);
+}
+
+function narrationPopupTrigger(popup) {
+  return modalHost.querySelector(`[aria-controls="${popup.id}"]`);
+}
+
+function positionNarrationPopup(popup) {
+  const anchor = narrationPopupTrigger(popup).getBoundingClientRect();
+  const top = anchor.bottom + 6;
+  popup.style.top = `${top}px`;
+  popup.style.right = `${Math.max(12, Math.min(window.innerWidth - anchor.right, window.innerWidth - popup.offsetWidth - 12))}px`;
+  popup.style.maxHeight = `calc(100dvh - ${top + 12}px)`;
+}
+
+function dismissNarrationPopup(popup, { cancelOnly = false, returnFocus = false } = {}) {
+  const confirming = narrationTranslationConsent || narrationVoiceConsent;
+  if (narrationTranslationConsent) cancelNarrationTranslation();
+  if (narrationVoiceConsent) cancelNarrationVoiceConsent();
+  if ((confirming && cancelOnly) || narrationInteractionBlocked()) return;
+  const trigger = narrationPopupTrigger(popup);
+  popup.close();
+  trigger.setAttribute("aria-expanded", "false");
+  popup.querySelector(".narration-popup-feedback").textContent = "";
+  if (returnFocus) trigger.focus();
+}
+
+window.addEventListener("resize", () => {
+  const popup = narrationStudioOpen && activeNarrationPopup();
+  if (popup) positionNarrationPopup(popup);
+});
+
+document.addEventListener("pointerdown", (event) => {
+  if (!narrationStudioOpen || event.target.closest("[data-narration-panel]")) return;
+  const popup = activeNarrationPopup();
+  if (popup && !popup.contains(event.target)) dismissNarrationPopup(popup);
+});
+
+function showNarrationPopup(key) {
+  const popup = modalHost.querySelector(`#narration-popup-${key}`);
+  if (!popup) return;
+  const current = activeNarrationPopup();
+  if (current && current !== popup) {
+    current.close();
+    narrationPopupTrigger(current).setAttribute("aria-expanded", "false");
+  }
+  const state = modalHost.querySelector("[data-narration-translation-state]");
+  const voiceState = narrationVoiceConsent || narrationVoiceSaving || voiceBatchBusy || narrationVoicePlanBusy || narrationVoiceError;
+  if (key === (voiceState ? "settings" : "controls")) {
+    popup.querySelector(".narration-popup-body").append(state);
+  }
+  if (!popup.open) {
+    narrationPopupTrigger(popup).setAttribute("aria-expanded", "true");
+    popup.show();
+    positionNarrationPopup(popup);
+    popup.querySelector(".narration-popup-body").scrollTop = 0;
+  }
+}
+
+function narrationPopup(key, className, label, shortLabel, ...children) {
+  const id = `narration-popup-${key}`;
+  const trigger = el("button", {
+    type: "button", class: "studio-btn narration-panel-trigger", "data-narration-panel": key,
+    "aria-haspopup": "dialog", "aria-expanded": "false", "aria-controls": id, "aria-label": label, title: label,
+    onclick: () => {
+      const current = activeNarrationPopup();
+      if (current) dismissNarrationPopup(current);
+      if (current !== popup && !narrationInteractionBlocked()) showNarrationPopup(key);
+    },
+  }, narrationLineIcon(key), el("span", { class: "narration-panel-label" }, label),
+    el("span", { class: "narration-panel-short", "aria-hidden": "true" }, shortLabel));
+  const dismiss = () => dismissNarrationPopup(popup, { returnFocus: true, cancelOnly: true });
+  const popup = el("dialog", {
+    id, class: `narration-popup ${className}`, "aria-labelledby": `${id}-title`,
+  },
+    el("div", { class: "narration-popup-heading" }, narrationLineIcon(key),
+      el("h3", { id: `${id}-title` }, label),
+      el("button", { type: "button", class: "narration-popup-close", "aria-label": `Close ${label}`, onclick: dismiss }, narrationLineIcon("close"))),
+    el("div", { class: "narration-popup-feedback", role: "status" }),
+    el("div", { class: "narration-popup-body" }, el("div", { class: "narration-popup-options" }, ...children)));
+  return { trigger, popup };
+}
+
 function closeNarrationStudio() {
   if (narrationInteractionBlocked()) return;
   if (narrationDirty && !window.confirm("Close with unsaved production translation edits?")) return;
@@ -3268,19 +3406,21 @@ async function openNarrationStudio() {
     if (narrationStudioOpen) closeNarrationStudio();
     return;
   }
+  if (!narrationStudioOpen) narrationBodyOverflow = document.body.style.overflow || "";
   narrationStudioOpen = true;
-  narrationVoiceCatalogError = "";
   narrationError = "";
-  await loadNarrationVoices();
+  await Promise.all([loadNarrationVoices(), loadNarrationTranslationModels()]);
   if (narrationVoiceCatalogError) narrationError = `AI33 voice catalog unavailable: ${narrationVoiceCatalogError}`;
-  await loadNarrationTranslationModels();
-  if (!narrationStudioOpen || !narrationDraft) return;
+  if (!narrationStudioOpen || !narrationDraft || narrationInteractionBlocked()) return;
+  const previousPopup = activeNarrationPopup();
+  const previousScroll = previousPopup?.querySelector(".narration-popup-body").scrollTop;
+  const editorScroll = modalHost.querySelector(".narration-script-list")?.scrollTop;
   const setupBlocked = narrationSetupChangeBlocked();
   const revisionDocument = narration.revision_document;
   const projectCount = (narration.lines || []).length ? 1 : 0;
   const projectServiceState = narrationVoiceCatalogError || narrationTranslationModelError ? "error" : (narrationVoiceCatalogLoading || narrationTranslationModelsLoading) ? "loading" : "ready";
   const projectServiceText = projectServiceState === "error" ? "Catalog unavailable" : projectServiceState === "loading" ? "Loading…" : `${projectCount} ${projectCount === 1 ? "project" : "projects"}`;
-  const close = el("button", { type: "button", class: "narration-close", onclick: closeNarrationStudio, "aria-label": "Close local narration", title: "Close local narration" }, "×");
+  const close = el("button", { type: "button", class: "narration-close", onclick: closeNarrationStudio, "aria-label": "Close local narration", title: "Close local narration" }, narrationLineIcon("close"));
   const target = el("select", {
     class: "studio-input st-language-input", "aria-label": "Target language",
     disabled: setupBlocked || narrationInteractionBlocked() ? "disabled" : null,
@@ -3308,6 +3448,8 @@ async function openNarrationStudio() {
     for (const model of narrationTranslationModels) translationModel.append(el("option", { value: model.id }, model.name));
     translationModel.value = selectedNarrationTranslationModel;
   }
+  const sourceName = narrationLanguageName(narration.source_language || "en");
+  const targetName = narrationLanguageName(narrationDraft.targetLanguage || "si");
   const audioLanguage = el("select", {
     class: "studio-input", "aria-label": "Production narration audio language",
     disabled: narrationInteractionBlocked() ? "disabled" : null,
@@ -3321,8 +3463,8 @@ async function openNarrationStudio() {
       openNarrationStudio();
     },
   },
-    el("option", { value: "source" }, `Source audio · ${narration.source_language || "source language"}`),
-    el("option", { value: "translation" }, `Translated audio · ${narrationDraft.targetLanguage || narration.target_language || "choose production language"}`));
+    el("option", { value: "source" }, `Source audio · ${sourceName}`),
+    el("option", { value: "translation" }, `Translated audio · ${targetName}`));
   audioLanguage.value = narrationAudioLanguage;
   const voicePicker = el("select", { class: "studio-input narration-voice-select", "aria-label": "AI33 clone voice ID", disabled: setupBlocked || narrationVoiceSaving || narrationInteractionBlocked() ? "disabled" : null, onchange: (event) => { selectedNarrationVoiceId = event.target.value; syncNarrationDirtyState(); } });
   voicePicker.append(el("option", { value: "" }, narrationVoices && narrationVoices.length ? "Choose AI33 clone voice" : "AI33 catalog unavailable"));
@@ -3338,62 +3480,66 @@ async function openNarrationStudio() {
     disabled: narrationSaving || narrationInteractionBlocked() || setupBlocked || !narrationDirty ? "disabled" : null,
     onclick: saveNarration,
   }, "Save lines");
-  const sourceName = narrationLanguageName(narration.source_language || "en");
-  const targetName = narrationLanguageName(narrationDraft.targetLanguage || "si");
   const projectName = projectId || (snapshot && snapshot.project_id) || (boardState && boardState.title) || "No project selected";
   const lineCount = (narration.lines || []).length;
   const wordCount = (narration.lines || []).reduce((total, line) => total + String(narrationDraft.sources[line.line_id] || line.source_text || "").trim().split(/\s+/).filter(Boolean).length, 0);
   const estimatedDuration = fmtDuration(Math.round((wordCount / 2.6) * 10) / 10);
-  const voice = selectedVoice() || narration.voice_selection;
-  const voiceName = narration.voice_selection && narration.voice_selection.voice_name || voice && (voice.name || voice.voice_name);
-  const voiceId = narration.voice_selection && narration.voice_selection.voice_id || voice && (voice.id || voice.voice_id);
-  const generateBatchButton = el("button", { type: "button", class: "studio-btn primary", "data-narration-generate-batch": "1", disabled: narrationBatchBlocked() ? "disabled" : null, onclick: () => generateVoiceBatch({}) }, voiceBatchBusy ? "Generating…" : "Generate AI33 selected lines…");
+  if (voiceBatchSelection === null) voiceBatchSelection = new Set((narration.lines || []).slice(0, 200).map((line) => line.line_id));
+  const batchSummary = el("p", { class: "studio-muted narration-record-summary", role: "status" });
+  function updateBatchSummary() {
+    const count = narration.lines.filter((line) => voiceBatchSelection.has(line.line_id)).length;
+    batchSummary.textContent = `${count} of ${lineCount} lines selected. Change the selection in Takes and transcripts.`;
+  }
+  updateBatchSummary();
+  const generateBatchButton = el("button", { type: "button", class: "studio-btn primary", "data-narration-generate-batch": "1", disabled: narrationBatchBlocked() ? "disabled" : null, onclick: () => generateVoiceBatch({}) }, voiceBatchBusy ? "Generating…" : "Generate selected lines…");
   if (narrationInteractionBlocked()) close.disabled = true;
   const generationConsent = el("div", { class: "narration-consent", role: "note", "aria-label": "Paid AI narration consent boundary" },
-    el("strong", {}, "Paid AI33 generation — no microphone recording in this workflow."),
-    el("p", {}, "Generate or Regenerate uses paid AI33 voice synthesis only after exact per-line or per-batch confirmation. Nothing is generated without that consent. No microphone upload or recording is exposed."));
+    el("strong", {}, "Paid AI33 generation"),
+    el("p", {}, "Confirm a single sample first. After listening, confirm the remaining lines separately. No microphone recording or upload is needed."));
   const voiceStatus = narration.voice_selection ? el("p", { class: `studio-muted narration-voice-status${narration.voice_selection.stale ? " warn" : ""}`, "data-narration-voice-status": "1" },
     narration.voice_selection.stale
-      ? `Saved voice needs explicit correction: ${narration.voice_selection.voice_name || "unresolved name"}${narration.voice_selection.voice_id ? ` (${narration.voice_selection.voice_id})` : " (no exact voice ID)"}. ${narration.voice_selection.stale_reason} No default voice will be substituted.`
+      ? `Choose a voice and save it before generating audio. Saved voice: ${narration.voice_selection.voice_name || "unresolved name"}${narration.voice_selection.voice_id ? ` (${narration.voice_selection.voice_id})` : " (no exact voice ID)"}. ${narration.voice_selection.stale_reason || ""} No default voice will be substituted.`
       : `Canonical AI33 voice: ${narration.voice_selection.voice_name} (${narration.voice_selection.voice_id}). Live catalog must verify it again before paid generation.`)
     : el("p", { class: "studio-muted narration-voice-status warn", "data-narration-voice-status": "1" }, "No canonical AI33 voice is saved. Choose a live-catalog voice and Save canonical voice; no default will be substituted.");
-  const toolbar = el("details", { class: "narration-utility" },
-    el("summary", { "aria-label": "Project settings" }, el("span", { class: "narration-utility-label", "data-compact-label": "Settings" }, "Project settings"), " ", el("span", { class: "studio-muted narration-utility-meta" }, `${projectName} · ${voiceName || "choose AI33 voice"}${voiceId ? ` (${voiceId})` : ""}`)),
+  const settings = narrationPopup("settings", "narration-utility", "Project settings & AI narration", "Settings & AI",
+    el("p", { class: "studio-muted narration-project-name" }, projectName),
     el("div", { class: "studio-row narration-modal-toolbar" },
       el("label", { class: "studio-field" }, el("span", {}, "Audio language"), audioLanguage),
       el("label", { class: "studio-field narration-voice-field" }, el("span", {}, "Voice"), voicePicker),
       el("button", { type: "button", class: "studio-btn", "data-narration-save-voice": "1", disabled: narrationVoiceSaving || narrationInteractionBlocked() || setupBlocked || !selectedVoice() ? "disabled" : null, onclick: saveSelectedNarrationVoice }, narrationVoiceSaving ? "Saving voice…" : "Save canonical voice"),
       el("button", { type: "button", class: "studio-btn", "data-narration-reload": "1", disabled: narrationInteractionBlocked() ? "disabled" : null, onclick: reloadNarration }, "Reload"),
-      voiceStatus));
-  const generation = el("details", { class: "narration-record" },
-    el("summary", { "aria-label": "AI narration" }, el("span", { class: "narration-record-label", "data-compact-label": "AI audio" }, "AI narration"), " ", el("span", { class: "studio-muted narration-record-summary", role: "status", "aria-live": "polite" }, narrationDraft.translationProvenance || narrationDirty ? "Save lines to keep the edited rows before generating AI narration." : `${lineCount} saved ${lineCount === 1 ? "line" : "lines"} ready; about ${estimatedDuration} of speech.`)),
-    el("div", { class: "narration-record-body" }, generationConsent, voiceStatus, generateBatchButton));
+      voiceStatus),
+    el("div", { class: "narration-record-body" },
+      el("h4", {}, "AI narration"),
+      batchSummary,
+      generationConsent, generateBatchButton));
   const translationPanel = el("section", { class: "narration-translation-panel", "aria-labelledby": "narration-translation-title" },
     el("div", { class: "narration-translation-heading" },
       el("h3", { id: "narration-translation-title" }, `Translate ${sourceName} source → ${targetName}`),
       el("details", { class: "narration-translation-help" },
         el("summary", { class: "studio-muted" }, "Translation and consent notes"),
-        el("p", { class: "studio-muted" }, `A6 fills the editable ${targetName} cells. Review them, then use `, el("strong", {}, "Save lines"), ` to store ${sourceName} and ${targetName} together. Paid translation requires explicit model-specific consent. Only ${sourceName} is voiced.`)),
+        el("p", { class: "studio-muted" }, `A6 fills the editable ${targetName} cells. Review them, then use `, el("strong", {}, "Save lines"), ` to store ${sourceName} and ${targetName} together. Paid translation requires explicit model-specific consent.`)),
       el("details", { class: "narration-editor-help narration-help" },
         el("summary", { class: "studio-muted" }, "Editing, saving, and paid-generation notes"),
-        el("p", { class: "studio-muted" }, `Edit ${sourceName} and ${targetName} in place; ${sourceName} source and line IDs are read-only. Save lines stores both languages together for this project and is digest-bound, not stage approval; only the ${sourceName} cells are voiced. Each row's Play uses that generated take; Generate or Regenerate starts one paid AI33 request after confirmation. No microphone upload or recording in this workflow.`))),
+        el("p", { class: "studio-muted" }, `Edit ${targetName} in place. ${sourceName} source and line IDs are read-only. Save lines stores both languages together for this project and is digest-bound, not stage approval. Choose the audio language in Project settings & AI narration. Each row's Play uses that generated take; Generate or Regenerate starts one paid AI33 request after confirmation. No microphone upload or recording in this workflow.`))),
     el("div", { class: "narration-translation-toolbar", role: "group", "aria-label": `${sourceName} to ${targetName} translation controls` },
       el("div", { class: "narration-translation-fields" },
         el("label", { class: "studio-field" }, el("span", {}, "A6 translation model"), translationModel),
         el("label", { class: "studio-field st-language-field" }, el("span", {}, "Target language"), target)),
       el("div", { class: "narration-translation-actions" },
         el("button", { type: "button", class: "studio-btn primary", "data-narration-translate": "1", disabled: narrationInteractionBlocked() || setupBlocked || !narrationDraft.targetLanguage.trim() || !selectedNarrationTranslationModel || narrationTranslationModelsLoading ? "disabled" : null, onclick: translateProductionNarration }, narrationTranslationBusy ? "Translating…" : narrationTranslationError ? "Retry translation" : `Translate ${sourceName} to ${targetName}`),
-        el("button", { type: "button", class: "studio-btn", "data-narration-refresh-models": "1", disabled: narrationTranslationModelsLoading || narrationInteractionBlocked() ? "disabled" : null, onclick: () => loadNarrationTranslationModels(true) }, narrationTranslationModelsLoading ? "Refreshing…" : "Refresh models"))),
+        el("button", { type: "button", class: "studio-btn", "data-narration-refresh-models": "1", disabled: narrationTranslationModelsLoading || narrationInteractionBlocked() ? "disabled" : null, onclick: refreshNarrationModels }, narrationTranslationModelsLoading ? "Refreshing…" : "Refresh models"))),
     narrationTranslationModelError ? el("p", { class: "studio-error", role: "alert", "data-narration-model-error": "1" }, narrationTranslationModelError) : null);
   const playback = el("div", { class: "narration-playback", role: "group", "aria-label": "Narration playback controls" },
-    el("button", { type: "button", class: "studio-btn", "data-narration-play": "1", "aria-label": "Play narration", "aria-pressed": "false", onclick: toggleNarrationPlayback }, "Play"),
-    el("button", { type: "button", class: "studio-btn", "data-narration-previous": "1", "aria-label": "Previous narration line", onclick: () => stepNarrationTrack(-1) }, "Previous line"),
-    el("button", { type: "button", class: "studio-btn", "data-narration-next": "1", "aria-label": "Next narration line", onclick: () => stepNarrationTrack(1) }, "Next line"),
-    el("button", { type: "button", class: "studio-btn", "data-narration-restart": "1", "aria-label": "Restart the full narration track", onclick: restartNarrationTrack }, "Restart"),
-    saveButton,
+    el("div", { class: "narration-transport" },
+      el("button", { type: "button", class: "studio-btn", "data-narration-play": "1", "aria-label": "Play narration", "aria-pressed": "false", onclick: toggleNarrationPlayback }, narrationLineIcon("play"), el("span", {}, "Play")),
+      el("button", { type: "button", class: "studio-btn", "data-narration-previous": "1", "aria-label": "Previous narration line", title: "Previous line", onclick: () => stepNarrationTrack(-1) }, narrationLineIcon("previous"), el("span", {}, "Previous line")),
+      el("button", { type: "button", class: "studio-btn", "data-narration-next": "1", "aria-label": "Next narration line", title: "Next line", onclick: () => stepNarrationTrack(1) }, narrationLineIcon("next"), el("span", {}, "Next line")),
+      el("button", { type: "button", class: "studio-btn", "data-narration-restart": "1", "aria-label": "Restart the full narration track", title: "Restart", onclick: restartNarrationTrack }, narrationLineIcon("restart"), el("span", {}, "Restart")),
+      el("button", { type: "button", class: "studio-btn narration-track-stop", "aria-label": "Stop narration track", title: "Stop", onclick: stopNarrationTrack }, narrationLineIcon("stop"), el("span", {}, "Stop"))),
     el("input", { type: "range", min: "0", max: "1000", value: "0", "aria-label": "Seek full narration track", "data-narration-seek": "1", oninput: seekNarrationTrack }),
     el("span", { class: "studio-muted narration-track-time", "data-narration-time": "1" }, `0:00 / ${fmtDuration(totalDuration)}`),
-    el("button", { type: "button", class: "studio-btn narration-track-stop", "aria-label": "Stop narration track", onclick: stopNarrationTrack }, "Stop"),
+    saveButton,
     el("span", { class: "studio-muted narration-track-position narration-sr-only", "data-narration-position": "1" }, `${narrationTrackLineIds.length} playable takes`));
   const sourceLanguage = sourceName;
   const targetLanguage = targetName;
@@ -3402,6 +3548,7 @@ async function openNarrationStudio() {
     : narration.translation_provenance && narration.translation_provenance.model ? `Saved A6 translation · ${narration.translation_provenance.model} · reviewed in Backlot` : "No translation draft";
   const compareHead = el("div", { class: "narration-compare-head" },
     el("h3", { id: "narration-compare-title" }, `${sourceLanguage} / ${targetLanguage} lines`),
+    el("span", { class: "narration-unsaved", role: "status", hidden: narrationDirty ? null : "hidden" }, "Unsaved edits"),
     el("p", { class: "studio-muted narration-sr-only", role: "status", "data-narration-compare-status": "1" }, compareStatus),
     narrationDraft.translationProvenance || narration.translation_provenance && narration.translation_provenance.model ? el("p", { class: "studio-muted narration-sr-only", role: "status", "data-narration-translation-provenance": "1" }, translationProvenance) : null);
   const workspaceBrief = el("div", { class: "narration-workspace-brief", "data-narration-workspace-brief": "1" },
@@ -3412,7 +3559,6 @@ async function openNarrationStudio() {
     el("span", { role: "columnheader" }, "Generated Audio"));
   const list = el("div", { class: "narration-script-list", "data-narration-script": "1", role: "table", "aria-label": `${sourceLanguage} and ${targetLanguage} narration lines` }, head);
   const reviewItems = [];
-  if (voiceBatchSelection === null) voiceBatchSelection = new Set((narration.lines || []).slice(0, 200).map((line) => line.line_id));
   (narration.lines || []).forEach((line, lineIndex) => {
     const selected = selectedNarrationTake(line);
     const displayed = displayNarrationTake(line);
@@ -3427,6 +3573,7 @@ async function openNarrationStudio() {
       onchange: (event) => {
         if (event.target.checked && voiceBatchSelection.size >= 200) { event.target.checked = false; flash("AI33 batches are capped at 200 lines", "warn"); return; }
         if (event.target.checked) voiceBatchSelection.add(line.line_id); else voiceBatchSelection.delete(line.line_id);
+        updateBatchSummary();
       },
     });
     const generationBlocked = narrationLineGenerationBlocked(line);
@@ -3494,27 +3641,29 @@ async function openNarrationStudio() {
       reviewItems.push({ line, lineIndex, transcriptDetails });
     }
     const reviewControls = el("div", { class: "narration-review-controls" },
-      el("div", { class: `narration-line-status${attention.length ? " warn" : ""}` }, attention.length ? `Needs attention: ${attention.join(" · ")}` : "Ready for review"),
-      takeChips(line),
+      el("div", { class: `narration-line-status${attention.length ? " warn" : ""}` }, attention.length ? `Needs attention: ${attention.join(" · ")}` : displayed ? "Ready for review" : "No takes yet"),
+      line.takes?.length ? takeChips(line) : null,
       el("label", { class: "narration-batch-select" }, batchSelect, el("span", {}, "Paid batch")));
     reviewItems.push({ line, lineIndex, reviewControls });
     list.append(row);
   });
-  const review = el("details", { class: "narration-review" },
-    el("summary", { class: "narration-review-summary-line", "aria-label": "Takes and transcripts" }, el("span", { class: "narration-review-title", "data-compact-label": "Takes" }, "Takes and transcripts"), " ", el("span", { class: "narration-review-summary", "data-narration-summary": "1", role: "status", "aria-live": "polite" }, narrationSummary())),
+  const controls = narrationPopup("controls", "narration-studio-controls", "Studio controls", "Controls", translationPanel, workspaceBrief);
+  const review = narrationPopup("review", "narration-review", "Takes and transcripts", "Takes",
+    el("span", { class: "narration-sr-only", "data-narration-summary": "1", role: "status" }, narrationSummary()),
     el("div", { class: "narration-review-body" },
       el("p", { class: "studio-muted narration-review-status", "data-narration-detailed-summary": "1", role: "status" }, narrationDetailedSummary()),
       (narration.lines || []).map((line, lineIndex) => el("section", { class: "narration-review-line", "data-review-line-id": line.line_id },
       el("h4", {}, `Line ${String(lineIndex + 1).padStart(2, "0")} · ${line.line_id}`),
       el("p", { class: "studio-muted" }, narrationDraft.sources[line.line_id] || line.source_text || ""),
       reviewItems.filter((item) => item.line === line && item.lineIndex === lineIndex).map((item) => item.transcriptDetails || item.reviewControls)))));
+  const panels = [controls, review, settings];
+  const panelBar = el("div", { class: "narration-panel-bar", role: "group", "aria-label": "Narration tools" }, panels.map((item) => item.trigger));
   const panel = el("details", { class: "modal-page narration-studio-dialog", open: "open", ontoggle: (event) => { if (!event.target.open) event.target.open = true; } },
     el("summary", { class: "narration-studio-heading", onclick: (event) => event.preventDefault() },
       el("span", { class: "narration-workspace-chevron", "aria-hidden": "true" }),
       el("h2", { id: "narrationStudioTitle" }, "Local narration"),
       el("span", { class: "studio-muted narration-project-count", role: "status", "aria-live": "polite", "data-state": projectServiceState }, projectServiceText)),
     close,
-    translationState,
     el("section", { class: "narration-dialog-content", role: "dialog", "aria-modal": "true", "aria-labelledby": "narrationStudioTitle" },
       el("div", { class: "narration-workspace" },
         el("div", { class: "narration-notices" },
@@ -3534,23 +3683,25 @@ async function openNarrationStudio() {
             }, "Open canonical narration revision") : el("p", {}, "Open Documents and create or select the narration_lines projection to apply an explicit canonical revision and re-review it.")) : null,
           narrationReviewNotice ? el("p", { class: "studio-muted", role: "status", "data-narration-review-notice": "1" }, narrationReviewNotice) : null),
         el("div", { class: "narration-compare" },
-          el("div", { class: "narration-compare-chrome" },
-            el("div", { class: "narration-compare-main" },
-              el("div", { class: "narration-compare-primary" }, compareHead, playback),
-              workspaceBrief),
-            el("details", { class: "narration-studio-controls" },
-              el("summary", { "aria-label": "Studio controls: translation and editing notes" }, el("span", { class: "narration-controls-label", "data-compact-label": "Controls" }, "Studio controls"), el("span", { class: "studio-muted narration-controls-summary" }, `${sourceName} / ${targetName} · translation and editing notes`)),
-              el("div", { class: "narration-controls-body" }, translationPanel))),
-          el("div", { class: "narration-editor" }, list))),
-      el("div", { class: "narration-disclosure-footer", role: "group", "aria-label": "Narration disclosures" }, review, toolbar, generation)));
+          el("div", { class: "narration-compare-chrome" }, compareHead, panelBar),
+          el("div", { class: "narration-editor" }, list),
+          playback)),
+      panels.map((item) => item.popup)));
+  const statePopup = narrationVoiceError ? settings : controls;
+  statePopup.popup.querySelector(".narration-popup-body").append(translationState);
+  previousPopup?.close();
   modalHost.replaceChildren(panel);
   modalHost.classList.add("open");
   modalHost.classList.add("narration-open");
-  if (!narrationStudioOpen) narrationBodyOverflow = document.body.style.overflow;
-  narrationStudioOpen = true;
   document.body.style.overflow = "hidden";
   updateNarrationPlayer();
-  close.focus();
+  if (editorScroll) list.scrollTop = editorScroll;
+  const restored = panels.find((item) => item.popup.id === previousPopup?.id);
+  if (restored) {
+    restored.trigger.focus();
+    showNarrationPopup(restored.trigger.dataset.narrationPanel);
+    if (previousScroll && !narrationVoiceError) restored.popup.querySelector(".narration-popup-body").scrollTop = previousScroll;
+  } else close.focus();
 }
 
 // ---------------------------------------------------------------------------
