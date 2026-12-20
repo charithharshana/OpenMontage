@@ -338,7 +338,7 @@ const studioCSS = fs.readFileSync(path.join(root, "backlot/ui/studio.css"), "utf
 const libSource = fs.readFileSync(path.join(root, "backlot/ui/lib.js"), "utf8").replace(/export\s+/g, "");
 const studioSource = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
   .replace('import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";', "");
-vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, closeNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, confirmNarrationVoiceConsent, cancelNarrationVoiceConsent, saveNarration, translateProductionNarration, confirmNarrationTranslation, cancelNarrationTranslation, loadNarrationTranslationModels, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, recoveryCommand, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, selectedNarrationTranslationModel, narrationTranslationModels, narrationVoiceSample, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationTranslationConsent, narrationTranslationStatus, narrationTranslationError, narrationVoiceSaving, narrationVoiceConsent, narrationVoicePlanBusy, narrationVoiceError, narrationStudioOpen, narrationBodyOverflow, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
+vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, closeNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, confirmNarrationVoiceConsent, cancelNarrationVoiceConsent, saveNarration, translateProductionNarration, confirmNarrationTranslation, cancelNarrationTranslation, loadNarrationTranslationModels, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, recoveryCommand, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, selectedNarrationTranslationModel, narrationTranslationModels, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationTranslationConsent, narrationTranslationStatus, narrationTranslationError, narrationVoiceSaving, narrationVoiceConsent, narrationVoicePlanBusy, narrationVoiceError, narrationStudioOpen, narrationBodyOverflow, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
 await new Promise((resolve) => setImmediate(resolve));
 
 const api = context.__studioTest;
@@ -1049,6 +1049,53 @@ assertSharedTranslationState("Cancelled direct line consent", "settings");
 assert(!requests.slice(beforeExactConsent).some((request) => String(request.url).endsWith("/narration/voice-batch")), "Declined exact consent still called paid generation");
 assert(!api.getState().voiceBatchBusy && !api.getState().narrationVoiceConsent, "Declined sample consent left the workbench busy");
 mockNarrationResponse = null;
+
+// A fresh page has only the persisted take, not the sample POST response.
+{
+  const previous = api.getState().narration;
+  const selection = api.getState().voiceBatchSelection;
+  const oldSelection = [...selection];
+  const lines = Array.from({ length: 15 }, (_, i) => ({ ...previous.lines[0], line_id: `line-${i + 1}`,
+    source_text: `Line ${i + 1}`, translated_text: `සිංහල වාක්‍යය ${i + 1}`, takes: [], selected_take_id: null }));
+  const sample = { kind: "synthetic", take_id: "take-first", sha256: "b".repeat(64), media_path: "narration_takes/line-1/take-first.mp3",
+    provenance: { provider: "ai33", voice_id: "clone_123", voice_name: "Narrator", generation_language: "translation",
+      settings: { speed: 1 }, generation_text: lines[0].translated_text, narration_digest: previous.artifact_digest,
+      consent_output_path: "narration_takes/line-1/take-first.mp3" }, transcript_error: "Local transcription unavailable" };
+  lines[0].selected_take_id = sample.take_id;
+  lines[0].takes = [sample];
+  selection.clear();
+  lines.forEach(line => selection.add(line.line_id));
+  const fixture = { ...previous, lines, target_language: "si" };
+  api.applyNarration(fixture, { preserveDraft: false });
+  api.setNarrationAudioLanguage("translation");
+  await api.openNarrationStudio();
+  const start = requests.length;
+  const generate = () => elements.modal.querySelector("[data-narration-generate-batch]").dispatch("click");
+  await generate();
+  assert(api.getState().narrationVoiceConsent?.kind === "sample-review", "Reload with saved Sinhala take restarted one-line paid sample instead of reviewing remaining 14");
+  assert(!requests.slice(start).some(r => /consent-plan|voice-batch/.test(r.url)), "Reopening a sample must not submit it again");
+  const missingTranscriptConfirm = elements.modal.querySelector("[data-narration-confirm-sample-review]");
+  assert(sample.transcript_error && missingTranscriptConfirm && missingTranscriptConfirm.disabled, "Translated sample review enabled confirmation without a local transcript");
+  await elements.modal.querySelector("[data-narration-cancel-voice]").dispatch("click");
+  sample.transcript_error = null;
+  sample.transcript = { segments: [{ text: lines[0].translated_text }] };
+  await generate();
+  const transcriptConfirm = elements.modal.querySelector("[data-narration-confirm-sample-review]");
+  assert(transcriptConfirm && !transcriptConfirm.disabled, "Translated sample review stayed disabled after a local transcript arrived");
+  await transcriptConfirm.dispatch("click");
+  assert(!requests.slice(start).some(r => r.url.endsWith("/voice-batch")), "Sample approval alone started the paid batch");
+  mockNarrationResponse = url => url.endsWith("/narration") ? fixture : null;
+  await elements.modal.querySelector("[data-narration-confirm-paid-voice]").dispatch("click");
+  const batches = requests.slice(start).filter(r => r.url.endsWith("/voice-batch")).map(r => JSON.parse(r.options.body));
+  assert(batches.length === 1 && batches[0].consent_scope === "batch" && batches[0].generation_language === "translation"
+    && batches[0].sample_approval.take_id === sample.take_id && !batches[0].plan_id
+    && JSON.stringify(batches[0].line_ids) === JSON.stringify(lines.slice(1).map(line => line.line_id)), "Expected a single confirmed request for Sinhala lines 02–15 only");
+  mockNarrationResponse = null;
+  selection.clear();
+  oldSelection.forEach(id => selection.add(id));
+  api.setNarrationAudioLanguage("source");
+  api.applyNarration(previous, { preserveDraft: false });
+}
 
 const approvedNarration = {
   ...api.getState().narration,

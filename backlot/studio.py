@@ -38,6 +38,7 @@ import json
 import os
 import re
 import threading
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -1577,6 +1578,29 @@ def _load_line_index(project_dir: Path, line_id: str) -> dict:
     return data
 
 
+def speech_mismatch(take: dict) -> bool:
+    """Flag clearly unrelated ASR, not ordinary spelling or punctuation differences."""
+    provenance = take.get("provenance") or {}
+    transcript = take.get("transcript") or {}
+    if provenance.get("provider") != "ai33" or not transcript:
+        return False
+
+    def letters(text):
+        return "".join(c for c in unicodedata.normalize("NFC", text).casefold() if c.isalpha())
+
+    expected = letters(provenance.get("generation_text") or "")
+    heard = letters(" ".join(item.get("text") or "" for item in transcript.get("segments", [])))
+    if not expected:
+        return False
+    if not heard or (len(expected) >= 3 and set(expected).isdisjoint(heard)):
+        return True
+    # Names, numbers and very short phrases can have multiple valid spellings.
+    if min(len(expected), len(heard)) < 12:
+        return False
+    fragments = {expected[i:i+3] for i in range(len(expected) - 2)}
+    return not any(heard[i:i+3] in fragments for i in range(len(heard) - 2))
+
+
 def _public_take(index: dict, take: dict, project_dir: Path, line_id: str) -> dict:
     folder = line_storage_id(line_id)
     transcript = take.get("transcript")
@@ -1602,6 +1626,7 @@ def _public_take(index: dict, take: dict, project_dir: Path, line_id: str) -> di
         "selected": take.get("take_id") == index.get("selected_take_id"),
         "transcript": transcript,
         "transcript_error": take.get("transcript_error") or None,
+        "speech_mismatch": speech_mismatch(take),
         "needs_transcript_review": transcript is None or (
             isinstance(transcript, dict) and transcript.get("reviewed") is not True
         ),
@@ -2001,6 +2026,12 @@ def verify_ai33_sample_approval(project_dir: Path, sample: dict, *, voice_id: st
     take = next((item for item in index.get("takes", []) if item.get("take_id") == sample["take_id"]), None)
     if not isinstance(take, dict) or take.get("kind") != "synthetic":
         raise StudioError(422, "sample approval must reference an existing AI33 synthetic take")
+    if speech_mismatch(take):
+        raise StudioError(409, "The sample transcript does not match the requested words. Check the voice and language before generating more lines.")
+    if generation_language == "translation":
+        transcript = take.get("transcript") if isinstance(take.get("transcript"), dict) else None
+        if not isinstance(transcript, dict) or not transcript.get("segments"):
+            raise StudioError(409, "Check the translated sample's speech locally before generating the remaining lines.")
     provenance = take.get("provenance") if isinstance(take.get("provenance"), dict) else {}
     if take.get("sha256") != sample["sha256"] or provenance.get("voice_id") != voice_id or provenance.get("narration_digest") != narration_digest:
         raise StudioError(409, "sample take digest, voice, or narration revision does not match this batch")

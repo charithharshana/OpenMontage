@@ -2123,7 +2123,8 @@ let selectedNarrationVoiceId = "";
 let narrationTrackLineIds = [];
 let narrationTrackDurations = [];
 let narrationTrackIndex = -1;
-let narrationVoiceSample = null;
+const narrationVoiceSettings = { speed: 1 };
+const narrationOutputLocations = { takes_root: "narration_takes", format: "mp3" };
 let narrationTranslationBusy = false;
 let narrationTranslationConsent = null;
 let narrationTranslationStatus = "";
@@ -2310,6 +2311,7 @@ function formatNarrationTakeDuration(take) {
 
 function narrationTakeStateLabel(line, take) {
   if (!take || !take.media_path) return { text: "Not generated", state: "empty" };
+  if (take.speech_mismatch) return { text: "Speech mismatch · check voice and language", state: "warn" };
   if (take.status === "failed") return { text: "Generation failed", state: "error" };
   if (take.transcript_error || take.transcript && take.transcript.error) return { text: "Generated — transcript unavailable", state: "warn" };
   if (!narrationHasTranscript(take)) return { text: "Generated — transcript unavailable", state: "warn" };
@@ -2331,7 +2333,8 @@ function narrationAttention(line) {
   for (const take of relevantTakes) {
     const number = takes.indexOf(take) + 1;
     const isSelected = selected && take.take_id === selected.take_id;
-    if (take.transcript_error || take.transcript && take.transcript.error) reasons.push(`T${number} transcript unavailable; retry ASR`);
+    if (take.speech_mismatch) reasons.push(`T${number} speech differs from the sentence`);
+    else if (take.transcript_error || take.transcript && take.transcript.error) reasons.push(`T${number} transcript unavailable; retry ASR`);
     else if (!narrationHasTranscript(take)) reasons.push(`T${number} transcript missing`);
     else if (isSelected && (take.transcript.reviewed !== true || take.needs_transcript_review)) reasons.push(`T${number} review transcript`);
   }
@@ -2470,6 +2473,54 @@ function narrationBatchBlocked() {
   return narrationInteractionBlocked() || !narration || narration.editable !== true || Boolean(narrationRevisionWarning);
 }
 
+// Rebuild the batch from the saved takes, never from an earlier paid response.
+// A matching take is not an approval: listening and both confirmations still apply.
+function narrationBatchPlan(language = narrationAudioLanguage) {
+  const voice = selectedVoice();
+  const remaining = [];
+  let sample = null;
+  let count = 0;
+  let mismatch = null;
+  for (const line of narration.lines) {
+    const take = selectedNarrationTake(line);
+    const p = take?.provenance;
+    const selected = voiceBatchSelection?.has(line.line_id);
+    if (selected) count++;
+    const text = language === "translation" ? line.translated_text : line.source_text;
+    const matches = voice && take?.kind === "synthetic" && take.sha256 && take.media_path
+      && p?.provider === "ai33" && p.voice_id === voice.id && p.voice_name === voice.name
+      && p.narration_digest === narrationDraft.digest && p.generation_language === language
+      && p.generation_text === text && p.settings?.speed === narrationVoiceSettings.speed
+      && take.media_path.endsWith(`.${narrationOutputLocations.format}`);
+    if (selected && (!matches || take.speech_mismatch)) remaining.push(line.line_id);
+    if (matches && take.speech_mismatch) {
+      if (selected && !mismatch) mismatch = line.line_id;
+      continue;
+    }
+    if (matches && p.consent_output_path === take.media_path && (!sample || take.created_at > sample.createdAt)) {
+      sample = { lineId: line.line_id, takeId: take.take_id, sha256: take.sha256, text, outputPath: take.media_path, createdAt: take.created_at };
+    }
+  }
+  return { sample, remaining, count, mismatch };
+}
+
+function updateNarrationBatchControls(button, summary) {
+  const { sample, remaining, count, mismatch } = narrationBatchPlan();
+  const pending = remaining.length;
+  const language = narrationLanguageName(narrationAudioLanguage === "translation" ? narrationDraft.targetLanguage : narration.source_language);
+  summary.textContent = `${count} of ${narration.lines.length} lines selected · ${language} · ${pending} remaining. Change selection in Takes and transcripts.`;
+  if (mismatch) {
+    const number = narration.lines.findIndex(line => line.line_id === mismatch) + 1;
+    summary.textContent = `Line ${number} does not match the ${language} script. Check the voice and language, then use Regenerate on that line before continuing.`;
+    button.disabled = true;
+    button.textContent = "Check the mismatched take first";
+    return;
+  }
+  button.disabled = narrationBatchBlocked() || !pending;
+  button.textContent = !count ? "Select lines first" : !pending ? "All selected lines generated"
+    : sample ? `Review sample & continue (${pending} remaining)…` : `Generate ${language} sample (1 of ${pending})…`;
+}
+
 function narrationLineGenerationBlocked(line) {
   const requiredText = narrationAudioLanguage === "translation"
     ? narrationDraft.texts[line.line_id] ?? line.translated_text ?? ""
@@ -2497,7 +2548,7 @@ function syncNarrationDirtyState() {
   const refreshModels = document.querySelector("[data-narration-refresh-models]");
   if (refreshModels) refreshModels.disabled = Boolean(narrationTranslationModelsLoading) || translationInteractionBlocked;
   const generateBatch = document.querySelector("[data-narration-generate-batch]");
-  if (generateBatch) generateBatch.disabled = narrationBatchBlocked();
+  if (generateBatch) updateNarrationBatchControls(generateBatch, modalHost.querySelector(".narration-record-summary"));
   document.querySelectorAll(".narration-line-card[data-line-id]").forEach((row) => {
     const line = (narration.lines || []).find((item) => item.line_id === row.dataset.lineId);
     const button = row.querySelector(".narration-rerecord");
@@ -2964,16 +3015,24 @@ function narrationVoiceConsentContent(consent) {
     const sample = consent.sample;
     const line = narration.lines.find((item) => item.line_id === sample.lineId);
     const take = line?.takes?.find((item) => item.take_id === sample.takeId);
+    const heard = take?.transcript?.segments?.map(segment => segment.text).join(" ");
+    const language = narrationTakeLanguage(line, take);
+    const verifyFirst = !heard && consent.request.generation_language === "translation";
     return el("section", { class: "narration-translation-consent", role: "dialog", "aria-modal": "false", "aria-labelledby": "narration-voice-consent-title", "data-narration-voice-consent": "sample-review" },
-      el("h3", { id: "narration-voice-consent-title" }, "Review AI33 sample performance"),
-      el("p", {}, "Listen to the saved sample in the player before authorizing any remaining paid lines."),
+      el("h3", { id: "narration-voice-consent-title" }, `Review ${narrationLanguageName(language)} sample · ${consent.request.line_ids.length} remaining`),
+      el("p", { lang: language }, sample.text),
       take?.media_path ? el("button", { type: "button", class: "studio-btn", onclick: () => playTake(sample.lineId, take) }, "Play saved sample") : null,
+      el("p", { class: "studio-muted" }, heard ? `Local transcript: ${heard}` : "No transcript. Check the saved audio locally before continuing."),
+      !heard && take ? el("button", { type: "button", class: "studio-btn", onclick: () => {
+        cancelNarrationVoiceConsent();
+        return transcribeTake(line, take);
+      } }, "Check speech locally") : null,
       el("dl", { class: "narration-translation-consent-details" },
         detail("Sample line", sample.lineId), detail("Take", sample.takeId), detail("SHA-256", sample.sha256),
-        detail("Exact text", sample.text), detail("Saved output", sample.outputPath)),
-      el("p", { class: "narration-translation-consent-warning" }, "Confirm only after listening and approving this exact voice performance. This approval applies only to the remaining-line consent shown next."),
+        detail("Saved output", sample.outputPath)),
+      el("p", { class: "narration-translation-consent-warning" }, "Listen before continuing. If the words or language are wrong, cancel and change the voice or regenerate this line. Continuing shows the remaining lines without starting generation."),
       el("div", { class: "narration-translation-consent-actions" },
-        el("button", { type: "button", class: "studio-btn primary", "data-narration-confirm-sample-review": "1", onclick: () => prepareNarrationVoiceBatch(consent.request, { sampleReviewed: true }) }, "Sample reviewed; continue"),
+        el("button", { type: "button", class: "studio-btn primary", disabled: verifyFirst ? "disabled" : null, "data-narration-confirm-sample-review": "1", onclick: () => prepareNarrationVoiceBatch(consent.request, { sampleReviewed: true }) }, "I heard the correct sentence · Continue"),
         el("button", { type: "button", class: "studio-btn", "data-narration-cancel-voice": "1", onclick: cancelNarrationVoiceConsent }, "Cancel")));
   }
   const paid = consent.kind === "sample";
@@ -2989,7 +3048,7 @@ function narrationVoiceConsentContent(consent) {
       ...(!paid && consent.sample ? [detail("Approved sample take", consent.sample.takeId), detail("Approved sample SHA-256", consent.sample.sha256), detail("Approved sample text", consent.sample.text), detail("Saved sample path", consent.sample.outputPath)] : [])),
     el("p", { class: "studio-muted" }, "Each completed take is selected immediately and remains playable even if local ASR fails. Transcription failure requires review; it does not discard audio or authorize a retry."),
     el("div", { class: "narration-translation-consent-actions" },
-      el("button", { type: "button", class: "studio-btn primary", "data-narration-confirm-paid-voice": "1", onclick: confirmNarrationVoiceConsent }, paid ? "Generate paid sample" : "Generate paid batch"),
+       el("button", { type: "button", class: "studio-btn primary", "data-narration-confirm-paid-voice": "1", onclick: confirmNarrationVoiceConsent }, paid ? "Generate paid sample" : `Generate ${consent.request.line_ids.length} remaining lines (paid)`),
       el("button", { type: "button", class: "studio-btn", "data-narration-cancel-voice": "1", onclick: cancelNarrationVoiceConsent }, "Cancel")));
 }
 
@@ -3448,6 +3507,11 @@ async function openNarrationStudio() {
     for (const model of narrationTranslationModels) translationModel.append(el("option", { value: model.id }, model.name));
     translationModel.value = selectedNarrationTranslationModel;
   }
+  if (voiceBatchSelection === null) {
+    voiceBatchSelection = new Set(narration.lines.slice(0, 200).map((line) => line.line_id));
+    const translated = narrationBatchPlan("translation");
+    if ((translated.sample || translated.mismatch) && !narrationBatchPlan("source").sample) narrationAudioLanguage = "translation";
+  }
   const sourceName = narrationLanguageName(narration.source_language || "en");
   const targetName = narrationLanguageName(narrationDraft.targetLanguage || "si");
   const audioLanguage = el("select", {
@@ -3484,14 +3548,9 @@ async function openNarrationStudio() {
   const lineCount = (narration.lines || []).length;
   const wordCount = (narration.lines || []).reduce((total, line) => total + String(narrationDraft.sources[line.line_id] || line.source_text || "").trim().split(/\s+/).filter(Boolean).length, 0);
   const estimatedDuration = fmtDuration(Math.round((wordCount / 2.6) * 10) / 10);
-  if (voiceBatchSelection === null) voiceBatchSelection = new Set((narration.lines || []).slice(0, 200).map((line) => line.line_id));
   const batchSummary = el("p", { class: "studio-muted narration-record-summary", role: "status" });
-  function updateBatchSummary() {
-    const count = narration.lines.filter((line) => voiceBatchSelection.has(line.line_id)).length;
-    batchSummary.textContent = `${count} of ${lineCount} lines selected. Change the selection in Takes and transcripts.`;
-  }
-  updateBatchSummary();
-  const generateBatchButton = el("button", { type: "button", class: "studio-btn primary", "data-narration-generate-batch": "1", disabled: narrationBatchBlocked() ? "disabled" : null, onclick: () => generateVoiceBatch({}) }, voiceBatchBusy ? "Generating…" : "Generate selected lines…");
+  const generateBatchButton = el("button", { type: "button", class: "studio-btn primary", "data-narration-generate-batch": "1", onclick: () => generateVoiceBatch({}) });
+  updateNarrationBatchControls(generateBatchButton, batchSummary);
   if (narrationInteractionBlocked()) close.disabled = true;
   const generationConsent = el("div", { class: "narration-consent", role: "note", "aria-label": "Paid AI narration consent boundary" },
     el("strong", {}, "Paid AI33 generation"),
@@ -3573,7 +3632,7 @@ async function openNarrationStudio() {
       onchange: (event) => {
         if (event.target.checked && voiceBatchSelection.size >= 200) { event.target.checked = false; flash("AI33 batches are capped at 200 lines", "warn"); return; }
         if (event.target.checked) voiceBatchSelection.add(line.line_id); else voiceBatchSelection.delete(line.line_id);
-        updateBatchSummary();
+        updateNarrationBatchControls(generateBatchButton, batchSummary);
       },
     });
     const generationBlocked = narrationLineGenerationBlocked(line);
@@ -3884,40 +3943,40 @@ async function generateVoiceBatch({ lineId = null } = {}) {
   const generationLanguage = narrationAudioLanguage;
   if (generationLanguage === "translation" && !narrationDraft.targetLanguage.trim()) { flash("Choose the production narration language for translated audio", "warn"); return; }
   if (narrationDirty && generationLanguage === "translation") { flash("Save the production translation before generating paid audio", "warn"); return; }
-  const settings = { speed: 1.0 };
-  const outputLocations = { takes_root: "narration_takes", format: "mp3" };
+  const settings = narrationVoiceSettings;
+  const outputLocations = narrationOutputLocations;
   const voice = selectedVoice();
   if (!voice) { flash("Choose a voice from the live AI33 clone catalog", "warn"); return; }
   if (!narrationCanonicalVoiceMatches()) { flash("Save this exact live-catalog voice as canonical before paid generation", "warn"); return; }
-  const chosenIds = lineId ? [lineId] : (narration.lines || []).map((line) => line.line_id).filter((id) => voiceBatchSelection.has(id));
-  if (!chosenIds.length) { flash("Select at least one line for the paid voice batch", "warn"); return; }
+  const { sample, remaining, mismatch } = narrationBatchPlan();
+  if (!singleLine && mismatch) { flash("Resolve the mismatched recording before continuing.", "warn"); return; }
+  const chosenIds = lineId ? [lineId] : remaining;
+  if (!chosenIds.length) { flash("No selected lines need audio. Use Regenerate on a specific line to replace its take.", "warn"); return; }
   if (chosenIds.length > 200) { flash("AI33 batches are capped at 200 lines; select a subset first", "warn"); return; }
   const request = {
     confirmed: true, consent_scope: "sample", voice_id: voice.id, voice_name: voice.name,
     line_ids: [chosenIds[0]], expected_digest: narrationDraft.digest,
     generation_language: generationLanguage, settings, output_locations: outputLocations, sample_approval: null,
   };
-  const sampleMatches = !singleLine && narrationVoiceSample && narrationVoiceSample.voiceId === voice.id
-    && narrationVoiceSample.digest === narrationDraft.digest
-    && narrationVoiceSample.generationLanguage === generationLanguage
-    && JSON.stringify(narrationVoiceSample.settings) === JSON.stringify(settings)
-    && JSON.stringify(narrationVoiceSample.outputLocations) === JSON.stringify(outputLocations);
-  if (sampleMatches) {
+  if (!singleLine && sample) {
     narrationVoiceConsent = {
-      kind: "sample-review", sample: { ...narrationVoiceSample }, request: { ...request, line_ids: chosenIds },
+      kind: "sample-review", sample, request: { ...request, line_ids: chosenIds },
       voice: { id: voice.id, name: voice.name }, digest: narrationDraft.digest,
     };
     refreshNarrationTranslationState({ focus: "voice-consent" });
     return;
   }
-  await prepareNarrationVoiceBatch(request, { sampleReviewed: false });
+  await prepareNarrationVoiceBatch(request, { continueBatch: !singleLine && chosenIds.length > 1 });
 }
 
-async function prepareNarrationVoiceBatch(request, { sampleReviewed = false } = {}) {
+async function prepareNarrationVoiceBatch(request, { sampleReviewed = false, continueBatch = false } = {}) {
   if (narrationConsentConflictBlocked() || !narrationDraft) return;
   if (sampleReviewed) {
     const review = narrationVoiceConsent;
-    if (!review || review.kind !== "sample-review" || narrationRevisionWarning || narrationDraft.digest !== review.digest) {
+    const current = narrationBatchPlan();
+    if (!review || review.kind !== "sample-review" || narrationRevisionWarning || narrationDraft.digest !== review.digest
+      || current.sample?.takeId !== review.sample.takeId || current.sample?.sha256 !== review.sample.sha256
+      || JSON.stringify(current.remaining) !== JSON.stringify(request.line_ids)) {
       narrationVoiceConsent = null;
       narrationVoiceError = "The sample or narration revision changed. Review the current Studio state and retry.";
       refreshNarrationTranslationState();
@@ -3953,7 +4012,7 @@ async function prepareNarrationVoiceBatch(request, { sampleReviewed = false } = 
     }
     const exact = plan.lines[0];
     narrationVoiceConsent = {
-      kind: "sample", request: { ...request, ...plan, confirmed: true },
+      kind: "sample", continueBatch, request: { ...request, ...plan, confirmed: true },
       voice: { id: voice.id, name: voice.name }, digest: plan.expected_digest,
       exact: { text: exact.text, output_path: exact.output_path },
     };
@@ -3965,7 +4024,7 @@ async function prepareNarrationVoiceBatch(request, { sampleReviewed = false } = 
 }
 
 async function executeNarrationVoiceBatch(consent) {
-  const sampleReviewed = consent.kind === "batch";
+  let showReview = false;
   voiceBatchBusy = true;
   narrationVoiceError = "";
   narrationError = "";
@@ -3974,24 +4033,16 @@ async function executeNarrationVoiceBatch(consent) {
     const result = await sendJSON(`/api/studio/${pid}/narration/voice-batch`, "POST", consent.request);
     const updated = await api(`/api/studio/${pid}/narration`);
     applyNarration(updated);
-    if (!sampleReviewed && result.generated && result.generated.length) {
-      const sampleTake = result.generated[0].take;
-      narrationVoiceSample = {
-        voiceId: consent.voice.id, digest: narrationDraft.digest, lineId: consent.request.line_ids[0],
-        takeId: sampleTake.take_id, sha256: sampleTake.sha256,
-        text: consent.exact.text, outputPath: sampleTake.media_path,
-        settings: consent.request.settings, generationLanguage: consent.request.generation_language,
-        outputLocations: consent.request.output_locations,
-      };
-      flash(`AI33 sample ready for ${consent.request.line_ids[0]}. Review its audio and transcript state${sampleTake.transcript_error ? " — transcript unavailable; audio remains playable" : ""}, then authorize the remaining lines separately.`, sampleTake.transcript_error ? "warn" : "ok");
-    } else if (sampleReviewed) {
-      narrationVoiceSample = null;
-    }
+    if (result.failure) narrationVoiceError = `Stopped at ${result.failure.line_id}: ${result.failure.detail || "Generation failed"}. No automatic retry.`;
+    const plan = narrationBatchPlan();
+    showReview = consent.continueBatch && !result.failure && plan.remaining.length > 0
+      && plan.sample && plan.sample.takeId === result.generated?.[0]?.take?.take_id;
     const asrFailures = (result.generated || []).filter((item) => item.take && item.take.transcript_error).length;
     flash(`Generated ${result.generated.length} AI33 line${result.generated.length === 1 ? "" : "s"}${asrFailures ? ` · ${asrFailures} transcript unavailable; audio playable and needs ASR review` : ""}${result.failure ? ` · stopped at ${result.failure.line_id}` : ""}`, result.failure || asrFailures ? "warn" : "ok");
   } catch (err) { narrationVoiceError = String(err.message || err); }
   finally { voiceBatchBusy = false; }
   if (narrationStudioOpen) await openNarrationStudio(); else render();
+  if (showReview && narrationStudioOpen) await generateVoiceBatch();
 }
 
 function renderProjectHeader() {

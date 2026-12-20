@@ -506,7 +506,7 @@ class TestBacklotServerApi:
         assert response.status_code == 422
         assert "sample" in response.json()["detail"]
 
-    def _mock_ai33_sample(self, client, project, monkeypatch, tmp_path, artifact, settings=None, generation_language="source"):
+    def _mock_ai33_sample(self, client, project, monkeypatch, tmp_path, artifact, settings=None, generation_language="source", transcription_fails: bool = False):
         from tools.audio.ai33_tts import AI33TTS
         from tools.audio.tts_selector import TTSSelector
         from tools.analysis.transcriber import Transcriber
@@ -534,10 +534,15 @@ class TestBacklotServerApi:
             "output": str(audio_file), "voice_id": "clone_123", "voice_name": "Narrator",
             "task_id": "sample-task", "request_id": "sample-request",
         }))
-        monkeypatch.setattr(Transcriber, "execute", lambda self, payload: ToolResult(success=True, data={
-            "language": "en", "duration_seconds": 1.0,
-            "segments": [{"start": 0, "end": 1, "text": artifact["lines"][0]["source_text" if generation_language == "source" else "translated_text"], "words": []}],
-        }))
+        if transcription_fails:
+            monkeypatch.setattr(Transcriber, "execute", lambda self, payload: ToolResult(
+                success=False, error="synthetic transcript unavailable",
+            ))
+        else:
+            monkeypatch.setattr(Transcriber, "execute", lambda self, payload: ToolResult(success=True, data={
+                "language": "en", "duration_seconds": 1.0,
+                "segments": [{"start": 0, "end": 1, "text": artifact["lines"][0]["source_text" if generation_language == "source" else "translated_text"], "words": []}],
+            }))
         settings = settings or {"speed": 1.0}
         request = {"confirmed": True, "consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator",
                    "line_ids": [artifact["lines"][0]["line_id"]], "expected_digest": digest,
@@ -562,6 +567,64 @@ class TestBacklotServerApi:
             "sha256": take["sha256"], "reviewed": True,
         }
 
+    def test_ai33_batch_requires_translated_sample_transcript(self, client, projects_root, monkeypatch, tmp_path):
+        from tools.audio.tts_selector import TTSSelector
+        from backlot import studio
+
+        project = _make_project(projects_root, "film")
+        artifact = {"version": "1.0", "source_language": "en", "target_language": "si", "lines": [
+            {"line_id": "s01-l001", "scene_id": "s01", "source_text": "First.", "translated_text": "පළමුව."},
+            {"line_id": "s01-l002", "scene_id": "s01", "source_text": "Second.", "translated_text": "දෙවනුව."},
+        ]}
+        digest, settings, sample = self._mock_ai33_sample(
+            client, project, monkeypatch, tmp_path, artifact,
+            generation_language="translation", transcription_fails=True,
+        )
+        sample_take = studio.get_narration(project)["lines"][0]["takes"][0]
+        assert sample_take["take_id"] == sample["take_id"]
+        assert sample_take["transcript"] is None
+        assert sample_take["transcript_error"] == "synthetic transcript unavailable"
+        monkeypatch.setattr(TTSSelector, "execute", lambda self, payload: pytest.fail("TTS must not run without a translated sample transcript"))
+
+        response = client.post("/api/studio/film/narration/voice-batch", headers={
+            "X-Backlot-Token": local_guard.SESSION_TOKEN,
+        }, json={"confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+                 "line_ids": ["s01-l002"], "expected_digest": digest,
+                 "generation_language": "translation", "sample_approval": sample, "settings": settings,
+                 "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})
+
+        assert response.status_code == 409
+        detail = response.json()["detail"].lower()
+        assert "speech" in detail or "transcript" in detail
+
+    def test_ai33_batch_rejects_mismatched_sample_transcript(self, client, projects_root, monkeypatch, tmp_path):
+        from tools.audio.tts_selector import TTSSelector
+        from backlot import studio
+
+        project = _make_project(projects_root, "film")
+        artifact = {"version": "1.0", "source_language": "en", "target_language": "si", "lines": [
+            {"line_id": "s01-l001", "scene_id": "s01", "source_text": "First.", "translated_text": "පළමුව."},
+            {"line_id": "s01-l002", "scene_id": "s01", "source_text": "Second.", "translated_text": "දෙවනුව."},
+        ]}
+        digest, settings, sample = self._mock_ai33_sample(
+            client, project, monkeypatch, tmp_path, artifact, generation_language="translation",
+        )
+        studio.save_take_transcript(project, sample["line_id"], sample["take_id"], {
+            "language": "en", "duration_seconds": 1.0,
+            "segments": [{"start": 0, "end": 1, "text": "Hmm, me, commercials.", "words": []}],
+        })
+        monkeypatch.setattr(TTSSelector, "execute", lambda self, payload: pytest.fail("TTS must not run for a mismatched sample transcript"))
+
+        response = client.post("/api/studio/film/narration/voice-batch", headers={
+            "X-Backlot-Token": local_guard.SESSION_TOKEN,
+        }, json={"confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+                 "line_ids": ["s01-l002"], "expected_digest": digest,
+                 "generation_language": "translation", "sample_approval": sample, "settings": settings,
+                 "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})
+
+        assert response.status_code == 409
+        assert "transcript" in response.json()["detail"].lower()
+
     def test_ai33_sample_consent_rejects_tampering_without_tts(self, client, projects_root, monkeypatch):
         from tools.audio.ai33_tts import AI33TTS
         from tools.audio.tts_selector import TTSSelector
@@ -580,6 +643,118 @@ class TestBacklotServerApi:
         tampered["lines"] = [dict(plan["lines"][0], text="Different paid text")]
         response = client.post("/api/studio/film/narration/voice-batch", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}, json=tampered)
         assert response.status_code == 409
+
+    @pytest.mark.parametrize("wrong_speech", [False, True])
+    def test_ai33_translation_batch_checks_speech_before_next_line(self, client, projects_root, monkeypatch, tmp_path, wrong_speech):
+        from tools.audio.ai33_tts import AI33TTS
+        from tools.audio.tts_selector import TTSSelector
+        from tools.analysis.transcriber import Transcriber
+        from tools.base_tool import ToolResult
+        from backlot import studio
+
+        project = _make_project(projects_root, "film")
+        artifact = {"version": "1.0", "source_language": "en", "target_language": "si", "lines": [
+            {"line_id": "s01-l001", "scene_id": "s01", "source_text": "First.", "translated_text": "පළමුව."},
+            {"line_id": "s01-l002", "scene_id": "s01", "source_text": "Second.", "translated_text": "දෙවනුව."},
+            {"line_id": "s01-l003", "scene_id": "s01", "source_text": "Third.", "translated_text": "තෙවනුව."},
+        ]}
+        artifact["metadata"] = {"voice_selection": {
+            "provider": "ai33", "voice_id": "clone_123", "voice_name": "Narrator", "status": "selected",
+        }}
+        _write_json(project / "artifacts" / "decision_log.json", {
+            "version": "1.0", "project_id": "film", "decisions": [{
+                "decision_id": "voice-1", "stage": "narration_lines", "category": "voice_selection",
+                "subject": "Production narration AI33 voice", "options_considered": [{
+                    "option_id": "clone_123", "label": "Narrator", "score": 1, "reason": "Test canonical selection",
+                }], "selected": "clone_123", "reason": "Test canonical selection", "user_approved": True,
+            }],
+        })
+        _write_json(project / "artifacts" / "narration_lines.json", artifact)
+        headers = {"X-Backlot-Token": local_guard.SESSION_TOKEN}
+        digest = client.get("/api/studio/film/narration", headers=headers).json()["artifact_digest"]
+        settings = {"speed": 1.0}
+        sample_request = {
+            "confirmed": True, "consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator",
+            "line_ids": ["s01-l001"], "expected_digest": digest, "generation_language": "translation",
+            "settings": settings, "output_locations": {"takes_root": "narration_takes", "format": "mp3"},
+        }
+        monkeypatch.setattr(AI33TTS, "execute", lambda self, payload: ToolResult(success=True, data={
+            "voices": [{"id": "clone_123", "name": "Narrator"}],
+        }))
+        generation_calls = []
+
+        def generate(self, payload):
+            generation_calls.append(payload)
+            audio_file = tmp_path / f"voice-{len(generation_calls)}.mp3"
+            audio_file.write_bytes(f"mock AI33 bytes {len(generation_calls)}".encode("utf-8"))
+            return ToolResult(success=True, data={
+                "output": str(audio_file), "voice_id": "clone_123", "voice_name": "Narrator",
+                "task_id": f"task-{len(generation_calls)}", "request_id": f"request-{len(generation_calls)}",
+            })
+
+        monkeypatch.setattr(TTSSelector, "execute", generate)
+
+        def transcribe(self, payload):
+            text = next(line["translated_text"] for line in artifact["lines"] if line["source_text"] == "First.")
+            return ToolResult(success=True, data={
+                "language": "si", "duration_seconds": 1.0,
+                "segments": [{"start": 0, "end": 1, "text": text, "words": [{"word": text, "start": 0, "end": 1}]}],
+            })
+
+        monkeypatch.setattr(Transcriber, "execute", transcribe)
+        plan_response = client.post("/api/studio/film/narration/consent-plan", headers=headers, json=sample_request)
+        assert plan_response.status_code == 200, plan_response.text
+        sample_response = client.post("/api/studio/film/narration/voice-batch", headers=headers, json=dict(sample_request, **plan_response.json()))
+        assert sample_response.status_code == 200, sample_response.text
+        sample_take = sample_response.json()["generated"][0]["take"]
+        review_response = client.post(
+            f"/api/studio/film/narration/s01-l001/takes/{sample_take['take_id']}/review",
+            headers=headers, json={"reviewed": True, "actor": "synthetic-reviewer"},
+        )
+        assert review_response.status_code == 200, review_response.text
+        sample = {"line_id": "s01-l001", "take_id": sample_take["take_id"], "sha256": sample_take["sha256"], "reviewed": True}
+        generation_calls.clear()
+        if wrong_speech:
+            monkeypatch.setattr(Transcriber, "execute", lambda self, payload: ToolResult(success=True, data={
+                "language": "si", "duration_seconds": 1.0,
+                "segments": [{"start": 0, "end": 1, "text": "Hello commercials.", "words": []}],
+            }))
+        else:
+            monkeypatch.setattr(Transcriber, "execute", lambda self, payload: ToolResult(
+                success=False, error="synthetic transcript unavailable",
+            ))
+
+        response = client.post("/api/studio/film/narration/voice-batch", headers=headers, json={
+            "confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+            "line_ids": ["s01-l002", "s01-l003"], "expected_digest": digest,
+            "generation_language": "translation", "sample_approval": sample, "settings": settings,
+            "output_locations": {"takes_root": "narration_takes", "format": "mp3"},
+        })
+
+        assert response.status_code == 200, response.text
+        result = response.json()
+        if wrong_speech:
+            assert [call["text"] for call in generation_calls] == ["දෙවනුව."]
+            assert result["stopped_after_failure"] and result["failure"]["line_id"] == "s01-l002"
+            assert result["generated"][0]["take"]["speech_mismatch"]
+            assert studio.get_narration(project)["lines"][1]["takes"][0]["speech_mismatch"]
+            return
+        assert [call["text"] for call in generation_calls] == ["දෙවනුව.", "තෙවනුව."]
+        assert all(call["sample_mode"] is False for call in generation_calls)
+        assert [item["line_id"] for item in result["generated"]] == ["s01-l002", "s01-l003"]
+        assert "failure" not in result and "stopped_after_failure" not in result
+        for item in result["generated"]:
+            take = item["take"]
+            assert take["selected"] is True
+            assert take["transcript"] is None
+            assert take["transcript_error"] == "synthetic transcript unavailable"
+            assert take["needs_transcript_review"] is True
+            assert (project / take["media_path"]).is_file()
+            line = next(line for line in studio.get_narration(project)["lines"] if line["line_id"] == item["line_id"])
+            assert line["selected_take_id"] == take["take_id"]
+        sample_line = next(line for line in studio.get_narration(project)["lines"] if line["line_id"] == "s01-l001")
+        assert sample_line["selected_take_id"] == sample_take["take_id"]
+        assert len(sample_line["takes"]) == 1
 
     def test_ai33_source_language_batch_uses_source_and_preserves_consented_settings(self, client, projects_root, monkeypatch, tmp_path):
         from tools.audio.ai33_tts import AI33TTS
@@ -713,6 +888,64 @@ class TestBacklotServerApi:
         passthrough = client.get("/thumb/film/artifacts/note.txt")
         assert passthrough.status_code == 200
         assert passthrough.content == b"hello"
+
+
+class TestLocalTakeTranscript:
+    def test_windows_torch_winerror_fallback_uses_child_process(self, monkeypatch):
+        import subprocess
+        import sys
+
+        from backlot import studio, studio_api
+        from tools.analysis.transcriber import Transcriber
+
+        torch_error = OSError("torch shared library shm.dll could not be loaded")
+        torch_error.winerror = 126
+
+        def fail_transcription(self, payload):
+            raise torch_error
+
+        monkeypatch.setattr(Transcriber, "execute", fail_transcription)
+        calls = []
+
+        def run_child(command, **kwargs):
+            calls.append((command, kwargs))
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps({
+                "language": "si",
+                "segments": [{"start": 0, "end": 1, "text": "ok", "words": []}],
+            }), stderr="")
+
+        monkeypatch.setattr(studio_api.subprocess, "run", run_child)
+        inputs = {"input_path": "x.mp3"}
+        result = studio_api._local_take_transcript(inputs)
+
+        assert result == {
+            "language": "si",
+            "segments": [{"start": 0, "end": 1, "text": "ok", "words": []}],
+        }
+        assert len(calls) == 1
+        command, kwargs = calls[0]
+        assert command[:4] == [sys.executable, "-X", "utf8", "-c"]
+        assert len(command) == 5
+        assert "sys.modules['torch']=None" in command[4]
+        assert kwargs["cwd"] == studio.REPO_ROOT
+        assert kwargs["env"]["HF_HUB_OFFLINE"] == "1"
+        assert json.loads(kwargs["input"]) == inputs
+        assert kwargs["capture_output"] is True
+        assert kwargs["encoding"] == "utf-8"
+        assert kwargs["timeout"] == 120
+
+        for winerror, message in [(5, "torch shm.dll could not be loaded"), (126, "shm.dll could not be loaded")]:
+            error = OSError(message)
+            error.winerror = winerror
+
+            def raise_error(self, payload, error=error):
+                raise error
+
+            monkeypatch.setattr(Transcriber, "execute", raise_error)
+            monkeypatch.setattr(studio_api.subprocess, "run", lambda *args, **kwargs: pytest.fail("unrelated OSError must not start a child process"))
+            with pytest.raises(OSError) as caught:
+                studio_api._local_take_transcript(inputs)
+            assert caught.value is error
 
 
 class TestBacklotHostValidation:

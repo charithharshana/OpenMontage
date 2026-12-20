@@ -18,6 +18,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import stat
 import threading
@@ -1059,6 +1061,14 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
         except Exception as exc:
             take = await _record_transcript_error(project_dir, line_id, take["take_id"], exc)
         generated.append({"line_id": line_id, "take": take, "voice": voice.strip(), "voice_id": voice_id})
+        take["speech_mismatch"] = studio.speech_mismatch(take)
+        if take["speech_mismatch"]:
+            return {
+                "expected_digest": current["artifact_digest"], "voice_id": voice_id, "voice": voice.strip(),
+                "decision_id": decision_id, "generated": generated, "consent_scope": consent["consent_scope"],
+                "failure": {"line_id": line_id, "detail": "The local transcript does not match the requested sentence. Listen to the saved take and check the voice and language before continuing."},
+                "stopped_after_failure": True,
+            }
     return {"expected_digest": current["artifact_digest"], "voice_id": voice_id, "voice": voice.strip(),
             "decision_id": decision_id, "generated": generated, "consent_scope": consent["consent_scope"]}
 
@@ -1094,6 +1104,37 @@ async def _record_transcript_error(project_dir: Path, line_id: str, take_id: str
     return next(item for item in failed["takes"] if item["take_id"] == take_id)
 
 
+def _local_take_transcript(inputs: dict) -> dict:
+    """Use CTranslate2 even if an optional Windows PyTorch DLL cannot load."""
+    from tools.analysis.transcriber import Transcriber
+
+    try:
+        outcome = Transcriber().execute(inputs)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 126 or "torch" not in str(exc).lower():
+            raise
+        # CTranslate2 imports torch for its model converters, not inference. Keep
+        # the optional import disabled only in this child, never in the server.
+        worker = (
+            "import json,sys; sys.modules['torch']=None; "
+            "from tools.analysis.transcriber import Transcriber; "
+            "r=Transcriber().execute(json.load(sys.stdin)); "
+            "print(json.dumps(r.data if r.success else None))"
+        )
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", worker], cwd=studio.REPO_ROOT,
+            input=json.dumps(inputs), capture_output=True, encoding="utf-8", timeout=120,
+            env={**os.environ, "HF_HUB_OFFLINE": "1"},
+        )
+        data = json.loads(result.stdout) if result.returncode == 0 else None
+        if not isinstance(data, dict):
+            raise RuntimeError("Offline transcription failed. Check the local Whisper base model and PyTorch installation.") from exc
+        return data
+    if not outcome.success:
+        raise RuntimeError(outcome.error or "Local transcription failed")
+    return outcome.data or {}
+
+
 async def _transcribe_take(project_dir: Path, line_id: str, take_id: str, language: str | None) -> dict:
     """Transcribe one existing take locally; failure never discards its audio."""
     if studio._source_only_narration_selected(project_dir):
@@ -1114,17 +1155,15 @@ async def _transcribe_take(project_dir: Path, line_id: str, take_id: str, langua
     if not take_path.is_file() or await _run(studio._file_sha256, take_path) != digest:
         raise HTTPException(status_code=409, detail="take missing or changed; transcription cancelled")
     try:
-        from tools.analysis.transcriber import Transcriber
         with tempfile.TemporaryDirectory(prefix="backlot-transcript-") as temp_dir:
-            outcome = await asyncio.to_thread(Transcriber().execute, {
+            data = await asyncio.to_thread(_local_take_transcript, {
                 "input_path": str(take_path), "language": _asr_language(language),
                 "model_size": "base", "diarize": False, "output_dir": temp_dir,
             })
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Local transcription runtime failed: {type(exc).__name__}: {exc}") from exc
-    if not outcome.success:
-        raise HTTPException(status_code=503, detail=outcome.error or "Local transcription failed")
-    data = outcome.data or {}
     transcript = {
         "language": data.get("language", ""),
         "segments": data.get("segments", []),
