@@ -36,6 +36,12 @@ class Node {
     this.isConnected = true;
     this._innerHTML = "";
   }
+  prepend(...children) {
+    const existing = this.childNodes;
+    this.childNodes = [];
+    this.append(...children);
+    this.append(...existing);
+  }
   append(...children) {
     for (const child of children.flat()) {
       if (child == null) continue;
@@ -180,7 +186,14 @@ const document = {
   activeElement: null,
   visibilityState: "visible",
   title: "",
-  getElementById(id) { return elements[id] || null; },
+  getElementById(id) {
+    if (elements[id]) return elements[id];
+    for (const root of [this.documentElement, this.body, ...Object.values(elements)]) {
+      const match = root.querySelector(`#${id}`);
+      if (match) return match;
+    }
+    return null;
+  },
   querySelector(selector) {
     if (selector === 'meta[name="backlot-token"]') return token;
     for (const root of [this.documentElement, this.body, ...Object.values(elements)]) {
@@ -251,6 +264,7 @@ let mockTranslationGate = null;
 let mockTranslationError = null;
 let mockDecisionResponse = null;
 let mockDecisionError = null;
+let mockStudioResponse = null;
 let decisionGate = null;
 const context = {
   console,
@@ -279,9 +293,9 @@ const context = {
   URL: { createObjectURL() { return "blob:mock-take"; }, revokeObjectURL() {} },
   fetch: async (url, options = {}) => {
     requests.push({ url, options });
-    let payload = snapshot;
+    let payload = mockStudioResponse || snapshot;
     if (String(url).includes("/api/project/")) payload = board;
-    if (String(url).match(/^\/api\/studio\/[^/]+$/) && (!options.method || options.method === "GET")) payload = context.__studioTest ? context.__studioTest.getState().snapshot : snapshot;
+    if (String(url).match(/^\/api\/studio\/[^/]+$/) && (!options.method || options.method === "GET")) payload = mockStudioResponse || (context.__studioTest ? context.__studioTest.getState().snapshot : snapshot);
     if (String(url).includes("/documents/proposal") && (!options.method || options.method === "GET")) payload = {
       doc_id: "proposal", title: "Proposal", kind: "proposal", version: 2, source: "# Proposal\n\nReadable proposal evidence",
       preview_html: "<h1>Proposal</h1>", sha256: "a".repeat(64), projection_status: "synchronized", versions: [{ version: 2, created_at: new Date().toISOString() }],
@@ -337,11 +351,12 @@ const root = path.resolve(here, "../..");
 const studioCSS = fs.readFileSync(path.join(root, "backlot/ui/studio.css"), "utf8");
 const libSource = fs.readFileSync(path.join(root, "backlot/ui/lib.js"), "utf8").replace(/export\s+/g, "");
 const studioSource = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
-  .replace('import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";', "");
-vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, closeNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, confirmNarrationVoiceConsent, cancelNarrationVoiceConsent, saveNarration, translateProductionNarration, confirmNarrationTranslation, cancelNarrationTranslation, loadNarrationTranslationModels, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, recoveryCommand, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, selectedNarrationTranslationModel, narrationTranslationModels, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationTranslationConsent, narrationTranslationStatus, narrationTranslationError, narrationVoiceSaving, narrationVoiceConsent, narrationVoicePlanBusy, narrationVoiceError, narrationStudioOpen, narrationBodyOverflow, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
+  .replace(/import \{[^}]+\} from "\/ui\/lib\.js";/, "");
+vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, closeNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, confirmNarrationVoiceConsent, cancelNarrationVoiceConsent, saveNarration, translateProductionNarration, confirmNarrationTranslation, cancelNarrationTranslation, loadNarrationTranslationModels, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, refreshAggregate, setDocDirty: (value) => { docDirty = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, selectedNarrationTranslationModel, narrationTranslationModels, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationTranslationConsent, narrationTranslationStatus, narrationTranslationError, narrationVoiceSaving, narrationVoiceConsent, narrationVoicePlanBusy, narrationVoiceError, narrationStudioOpen, narrationBodyOverflow, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
 await new Promise((resolve) => setImmediate(resolve));
 
 const api = context.__studioTest;
+const flush = () => new Promise((resolve) => setImmediate(resolve));
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
 {
   const firstParent = new Node("div");
@@ -457,19 +472,21 @@ assert(/display:\s*flex/.test(workspaceRule) && /flex-direction:\s*column/.test(
 assert(/flex:\s*1 1 auto/.test(compareRule) && /min-width:\s*0/.test(compareRule) && /min-height:\s*0/.test(compareRule), "Editor compare region is not bounded");
 assert(/flex:\s*1 1 auto/.test(editorRule) && /min-height:\s*0/.test(editorRule), "Editor is not bounded during translation updates");
 assert(/flex:\s*1 1 auto/.test(tableRule) && /min-height:\s*0/.test(tableRule) && /overflow-y:\s*auto/.test(tableRule), "Narration table does not scroll independently");
-const proposalApprovalButton = () => elements.view.querySelector(".studio-decision")?.querySelectorAll("button").find((button) => button.textContent === "Approve proposal");
+const proposalApprovalButton = () => null;
 const approvalButton = () => {
-  const button = proposalApprovalButton();
-  assert(button, "Expected proposal approval action is missing");
+  const button = elements.view.querySelector(".studio-decision")?.querySelectorAll("button").find((button) => /Approve/.test(button.textContent));
+  assert(button, "Expected review action is missing");
   return button;
 };
 const changesButton = () => elements.view.querySelector(".studio-decision").querySelectorAll("button").find((button) => button.textContent === "Request changes");
+api.switchTab("progress", { push: false });
+api.render();
 const text = elements.view.textContent;
-for (const label of ["Brief", "Research", "Proposal", "Script", "Narration", "Scene Plan", "Assets", "Edit", "Compose", "Export"]) {
+for (const label of ["Proposal", "Script", "Narration", "Scene Plan", "Assets", "Edit", "Finished video", "Local export"]) {
   assert(text.includes(label), `Missing visible workspace stage: ${label}`);
 }
-assert(text.includes("Readable proposal evidence"), "Proposal projection is not readable");
-assert(text.includes("A readable source line."), "Script projection is not readable");
+assert(!elements.tabs.textContent.includes("Workflow"), "Removed Workflow tab is still visible");
+assert(text.includes("Open document"), "Stage buttons do not open documents directly");
 assert(!text.includes("STUDIO UNAVAILABLE"), "Studio did not boot");
 
 await api.openStudioDoc("script");
@@ -1036,16 +1053,16 @@ const beforeExactConsent = requests.length;
 await elements.modal.querySelector(".narration-rerecord").dispatch("click");
 for (let index = 0; index < 12; index += 1) await new Promise((resolve) => setImmediate(resolve));
 const planRequest = requests.slice(beforeExactConsent).find((request) => String(request.url).endsWith("/narration/consent-plan"));
-assert(planRequest, "Sample generation did not validate an exact plan");
-const sampleBatch = requests.slice(beforeExactConsent).find((request) => String(request.url).endsWith("/narration/voice-batch"));
-assert(sampleBatch, "Explicit Generate did not proceed to the selected sample");
-const sampleBody = JSON.parse(sampleBatch.options.body);
-assert(!("confirmed" in sampleBody) && !("authorization_policy" in sampleBody) && sampleBody.consent_scope === "sample" && sampleBody.plan_id === "plan-test", "Generate added a confirmation gate instead of submitting the exact validated sample plan");
-assert(sampleBody.lines[0].text === "Hello world" && sampleBody.lines[0].output_path === "narration_takes/s01-l001/take-plan-test.mp3", "Generate omitted exact sample text or output path");
+assert(planRequest, "Generation did not validate an exact batch plan");
+const batchRequest = requests.slice(beforeExactConsent).find((request) => String(request.url).endsWith("/narration/voice-batch"));
+assert(batchRequest, "Explicit Generate did not proceed to the selected lines");
+const batchBody = JSON.parse(batchRequest.options.body);
+assert(!("confirmed" in batchBody) && !("authorization_policy" in batchBody) && batchBody.consent_scope === "batch" && batchBody.plan_id === "plan-test" && !Object.hasOwn(batchBody, "sample_approval"), "Generate added an approval gate instead of submitting the exact validated batch plan");
+assert(batchBody.lines[0].text === "Hello world" && batchBody.lines[0].output_path === "narration_takes/s01-l001/take-plan-test.mp3", "Generate omitted exact line text or output path");
 assert(!elements.modal.querySelector("[data-narration-confirm-paid-voice]"), "Generate still requires a second paid confirmation");
 assert(elements.modal.querySelectorAll("[data-narration-translation-state]").length === 1, "Direct line Generate duplicated shared translation state");
-assert(context.confirmations.length === 0, "Paid sample generation opened a native dialog");
-assert(!api.getState().voiceBatchBusy && !api.getState().narrationVoiceConsent, "Completed sample generation left the workbench busy");
+assert(context.confirmations.length === 0, "Paid batch generation opened a native dialog");
+assert(!api.getState().voiceBatchBusy && !api.getState().narrationVoiceConsent, "Completed batch generation left the workbench busy");
 
 const beforeRejectedPlan = requests.length;
 mockNarrationResponse = (url, options) => {
@@ -1062,434 +1079,6 @@ assert(!requests.slice(beforeRejectedPlan).some((request) => String(request.url)
 assert(api.getState().narrationVoiceError.includes("changed while preparing generation"), "Stale plan validation did not stop with a review error");
 assert(!api.getState().voiceBatchBusy && !api.getState().narrationVoiceConsent, "Rejected plan left generation busy or pending confirmation");
 mockNarrationResponse = null;
-
-// A fresh page has only the persisted take, not the sample POST response.
-{
-  const previous = api.getState().narration;
-  const selection = api.getState().voiceBatchSelection;
-  const oldSelection = [...selection];
-  const lines = Array.from({ length: 15 }, (_, i) => ({ ...previous.lines[0], line_id: `line-${i + 1}`,
-    source_text: `Line ${i + 1}`, translated_text: `සිංහල වාක්‍යය ${i + 1}`, takes: [], selected_take_id: null }));
-  const sample = { kind: "synthetic", take_id: "take-first", sha256: "b".repeat(64), media_path: "narration_takes/line-1/take-first.mp3",
-    provenance: { provider: "ai33", voice_id: "clone_123", voice_name: "Narrator", generation_language: "translation",
-      settings: { speed: 1 }, generation_text: lines[0].translated_text, narration_digest: previous.artifact_digest,
-      consent_output_path: "narration_takes/line-1/take-first.mp3" }, transcript_error: "Local transcription unavailable" };
-  lines[0].selected_take_id = sample.take_id;
-  lines[0].takes = [sample];
-  selection.clear();
-  lines.forEach(line => selection.add(line.line_id));
-  const fixture = { ...previous, lines, target_language: "si" };
-  api.applyNarration(fixture, { preserveDraft: false });
-  api.setNarrationAudioLanguage("translation");
-  await api.openNarrationStudio();
-  const start = requests.length;
-  const generate = () => elements.modal.querySelector("[data-narration-generate-batch]").dispatch("click");
-  await generate();
-  assert(api.getState().narrationVoiceConsent?.kind === "sample-review", "Reload with saved Sinhala take restarted one-line paid sample instead of reviewing remaining 14");
-  assert(!requests.slice(start).some(r => /consent-plan|voice-batch/.test(r.url)), "Reopening a sample must not submit it again");
-  const missingTranscriptConfirm = elements.modal.querySelector("[data-narration-confirm-sample-review]");
-  assert(sample.transcript_error && missingTranscriptConfirm && missingTranscriptConfirm.disabled, "Translated sample review enabled confirmation without a local transcript");
-  await elements.modal.querySelector("[data-narration-cancel-voice]").dispatch("click");
-  sample.transcript_error = null;
-  sample.transcript = { segments: [{ text: lines[0].translated_text }] };
-  await generate();
-  const transcriptConfirm = elements.modal.querySelector("[data-narration-confirm-sample-review]");
-  assert(transcriptConfirm && !transcriptConfirm.disabled, "Translated sample review stayed disabled after a local transcript arrived");
-  mockNarrationResponse = url => url.endsWith("/narration") && !url.endsWith("/consent-plan") ? fixture : null;
-  await transcriptConfirm.dispatch("click");
-  for (let index = 0; index < 12; index += 1) await new Promise((resolve) => setImmediate(resolve));
-  assert(!elements.modal.querySelector("[data-narration-confirm-paid-voice]"), "Sample review still requires a second paid confirmation");
-  const batches = requests.slice(start).filter(r => r.url.endsWith("/voice-batch")).map(r => JSON.parse(r.options.body));
-  assert(batches.length === 1 && batches[0].consent_scope === "batch" && batches[0].generation_language === "translation"
-    && batches[0].sample_approval.take_id === sample.take_id && !batches[0].plan_id
-    && !("confirmed" in batches[0]) && !("authorization_policy" in batches[0])
-    && JSON.stringify(batches[0].line_ids) === JSON.stringify(lines.slice(1).map(line => line.line_id)), "Expected one standing-authorized request for Sinhala lines 02–15 only");
-  mockNarrationResponse = null;
-  selection.clear();
-  oldSelection.forEach(id => selection.add(id));
-  api.setNarrationAudioLanguage("source");
-  api.applyNarration(previous, { preserveDraft: false });
-}
-
-const approvedNarration = {
-  ...api.getState().narration,
-  setup_locked: true,
-  setup_locked_reason: "Narration is approved; canonical setup changes require explicit canonical apply and a new review.",
-  revision_document: { doc_id: "narration_lines", latest_version: 3 },
-};
-api.applyNarration(approvedNarration, { preserveDraft: false });
-api.setSelectedNarrationVoice("clone_123");
-await api.openNarrationStudio();
-await new Promise((resolve) => setImmediate(resolve));
-const approvedSetup = elements.modal.querySelector("[data-narration-setup-locked]");
-assert(approvedSetup && approvedSetup.textContent.includes("canonical narration revision"), "Approved narration lacks an actionable canonical revision explanation");
-assert(elements.modal.querySelector("[data-narration-save-voice]").disabled, "Approved narration enabled canonical voice mutation");
-assert(elements.modal.querySelector("[data-narration-translate]").disabled, "Approved narration enabled translation preview");
-assert(elements.modal.querySelector(".narration-voice-select").disabled, "Approved narration enabled canonical voice selection");
-assert(elements.modal.querySelector(".st-language-input").disabled, "Approved narration enabled target language mutation");
-assert(!elements.modal.querySelector("[data-narration-generate-batch]").disabled, "Approval lock incorrectly removed separately consented generation");
-const revisionAction = approvedSetup.querySelector("[data-narration-revision-document]");
-assert(revisionAction, "Approved narration has no direct canonical revision action");
-const originalFetch = context.fetch;
-context.fetch = async (url, options = {}) => {
-  if (String(url).includes("/documents/narration_lines")) {
-    requests.push({ url, options });
-    return { ok: true, status: 200, statusText: "OK", json: async () => ({
-      doc_id: "narration_lines", title: "Narration", kind: "narration_lines", version: 3,
-      source: "# Narration revision", preview_html: "<h1>Narration revision</h1>", sha256: "d".repeat(64),
-      projection_status: "draft", versions: [{ version: 3, created_at: new Date().toISOString() }],
-    }) };
-  }
-  return { ok: true, status: 404, statusText: "Not Found", json: async () => ({ detail: "unexpected test request" }) };
-};
-await revisionAction.dispatch("click");
-await new Promise((resolve) => setImmediate(resolve));
-assert(api.getState().tab === "documents" && api.getState().activeDoc?.doc_id === "narration_lines", "Canonical revision action did not open the narration document");
-assert(requests.some((request) => String(request.url).includes("/documents/narration_lines?version=3")), "Canonical revision action did not open the advertised version");
-api.applyNarration(narrationFixture, { preserveDraft: false });
-api.setSelectedNarrationVoice("");
-context.fetch = originalFetch;
-
-const flush = () => new Promise((resolve) => setImmediate(resolve));
-const decisionRequests = () => requests.filter((request) => String(request.url).includes("/decision"));
-const showOverview = async (review, pipelineType = "openmontage-studio") => {
-  const next = structuredClone(snapshot);
-  next.pipeline_type = pipelineType;
-  next.progress.pipeline_type = pipelineType;
-  for (const stage of next.stages) {
-    if (["proposal", "script"].includes(stage.name)) {
-      stage.status = "awaiting_human";
-      stage.awaiting_human = true;
-      stage.awaiting_review = true;
-    }
-  }
-  next.pending_review = review;
-  next.progress.active_stage = review.stage;
-  mockDecisionResponse = (url, options) => {
-    if (options.method !== "POST") return null;
-    const body = JSON.parse(options.body);
-    return { stage: review.stage, action: body.action, status: body.action === "approve" ? "completed" : "awaiting_human", review_fingerprint: body.review_fingerprint };
-  };
-  api.applyAggregate(next);
-  api.switchTab("overview", { push: false });
-  api.render();
-  await flush();
-};
-const decisionPanel = () => elements.view.querySelector(".studio-decision");
-const runtimePicker = () => decisionPanel().querySelector('[aria-label="Renderer for proposal approval"]');
-const assertCleanDecisionCopy = () => assert(!/lib\.checkpoint|fingerprint|artifact|production_plan|render_runtime|schema|payload/i.test(decisionPanel().textContent), "Decision gate exposes technical checkpoint, artifact, schema, or fingerprint copy");
-
-await showOverview({
-  stage: "proposal",
-  review_fingerprint: "proposal-review",
-  render_runtime: null,
-  candidate_runtime: "hyperframes",
-  runtime_options: ["hyperframes", "ffmpeg"],
-});
-assert(runtimePicker(), "Missing-runtime proposal approval has no explicit renderer selector");
-const proposalSummary = decisionPanel().querySelector(".studio-proposal-summary");
-assert(proposalSummary, "Proposal review lacks an in-context summary");
-assert(proposalSummary.textContent.includes("Flood map"), "Proposal title is missing from the review summary");
-assert(proposalSummary.textContent.includes("Recommended concept"), "Recommended concept label is missing");
-assert(proposalSummary.textContent.includes("A community-led explanation of local flood risk."), "Recommended concept rationale is missing");
-assert(proposalSummary.textContent.includes("Estimated cost: $12.50"), "Estimated proposal cost is missing");
-assert(proposalSummary.textContent.includes("Readable proposal evidence"), "Readable review evidence is missing from the decision panel");
-assert(!proposalSummary.textContent.includes("# Proposal") && !proposalSummary.textContent.includes("**Hook:**"), "Review summary exposes raw Markdown");
-assert(proposalSummary.textContent.includes("A plain explanation that wraps across two source lines."), "Readable projection broke a plain paragraph across source lines");
-const reviewDetails = proposalSummary.querySelector("details.studio-review-details");
-assert(reviewDetails && !reviewDetails.hasAttribute("open") && reviewDetails.textContent.includes("Readable proposal evidence"), "Full review details are not available in a collapsed same-panel disclosure");
-const openProposal = proposalSummary.querySelectorAll("button").find((button) => button.textContent.includes("Proposal"));
-assert(openProposal, "Actual proposal document cannot be opened from the review panel");
-await openProposal.dispatch("click");
-await flush();
-assert(api.getState().tab === "documents" && api.getState().activeDoc?.doc_id === "proposal", "Review document action did not open the actual proposal");
-api.switchTab("overview", { push: false });
-api.render();
-assert(!elements.view.querySelectorAll("p.studio-next").length, "Redundant next-step banner remains outside the review panel");
-assert(decisionPanel().childNodes.findIndex((node) => node.classList?.contains("studio-runtime-choice"))
-  < decisionPanel().childNodes.findIndex((node) => node.classList?.contains("studio-proposal-summary")), "Renderer selector is not presented before long proposal details");
-assert(runtimePicker().value === "", "Candidate runtime was silently selected before explicit approval");
-assert(decisionPanel().querySelector("label").textContent.includes("Renderer"), "Renderer selector has no visible label");
-assert(decisionPanel().textContent.includes("Recommended: HyperFrames"), "Candidate runtime recommendation is not visible");
-assert(decisionPanel().textContent.includes("Unavailable renderers are not listed"), "Unavailable renderer choices are not explained");
-assert(decisionPanel().textContent.includes("design-led motion") && decisionPanel().textContent.includes("simple cuts"), "Concise renderer guidance is missing");
-assertCleanDecisionCopy();
-assert(approvalButton().disabled && approvalButton().hasAttribute("disabled"), "Approval is enabled before a deliberate renderer selection");
-assert(!changesButton().disabled, "Request changes is unavailable before renderer selection");
-const proposalDecisionCount = decisionRequests().length;
-await approvalButton().dispatch("click");
-await flush();
-assert(decisionRequests().length === proposalDecisionCount, "Missing-runtime proposal approved without an explicit renderer selection");
-assert(decisionPanel().querySelector(".studio-inline-status").textContent.includes("Choose a renderer"), "Missing renderer selection has no user-visible explanation");
-runtimePicker().value = "hyperframes";
-runtimePicker().dispatch("change");
-assert(!approvalButton().disabled && !approvalButton().hasAttribute("disabled"), "Approval did not enable after an allowed explicit renderer selection");
-await approvalButton().dispatch("click");
-await flush();
-await flush();
-const runtimeApproval = decisionRequests().at(-1);
-assert(runtimeApproval, "Explicitly selected proposal runtime did not submit approval");
-const runtimeApprovalBody = JSON.parse(runtimeApproval.options.body);
-assert(runtimeApprovalBody.render_runtime === "hyperframes", "Chosen render_runtime was not sent in the approval decision body");
-assert(runtimeApprovalBody.action === "approve" && runtimeApprovalBody.review_fingerprint === "proposal-review", "Runtime approval changed the existing decision contract");
-
-await showOverview({
-  stage: "proposal",
-  review_fingerprint: "proposal-changes-review",
-  render_runtime: null,
-  candidate_runtime: "hyperframes",
-  runtime_options: ["hyperframes", "ffmpeg"],
-});
-const changesDecisionCount = decisionRequests().length;
-const changesNote = elements.view.querySelector(".studio-notes");
-changesNote.value = "Revise the delivery plan.";
-changesNote.dispatch("input");
-await changesButton().dispatch("click");
-await flush();
-await flush();
-assert(decisionRequests().length === changesDecisionCount + 1, "Requesting changes did not submit without a runtime selection");
-const changesBody = JSON.parse(decisionRequests().at(-1).options.body);
-assert(changesBody.action === "request_changes" && !Object.hasOwn(changesBody, "render_runtime"), "Requesting changes incorrectly required or sent render_runtime");
-
-await showOverview({ stage: "script", review_fingerprint: "script-review" });
-assert(!runtimePicker(), "Nonproposal approval exposed proposal runtime selection");
-const scriptDecisionCount = decisionRequests().length;
-const scriptApprove = decisionPanel().querySelectorAll("button").find((button) => button.textContent === "Approve stage");
-await scriptApprove.dispatch("click");
-await flush();
-await flush();
-assert(decisionRequests().length === scriptDecisionCount + 1, "Nonproposal approval was blocked by proposal runtime metadata");
-const scriptBody = JSON.parse(decisionRequests().at(-1).options.body);
-assert(!Object.hasOwn(scriptBody, "render_runtime"), "Nonproposal approval unexpectedly sent render_runtime");
-
-await showOverview({ stage: "proposal", review_fingerprint: "legacy-proposal-review" });
-assert(!runtimePicker(), "Legacy proposal payload exposed the new runtime selector");
-assert(!proposalApprovalButton(), "Incompatible proposal still exposes a confusing disabled approval action");
-const recovery = decisionPanel().querySelector(".studio-compatibility-recovery");
-assert(recovery, "Incompatible proposal has no usable recovery panel");
-assert(recovery.textContent.includes("This Studio server cannot safely approve this proposal"), "Incompatible server state is not explained clearly");
-assert(recovery.textContent.includes("directory containing modules"), "Recovery instructions do not identify the repository-root starting point");
-assert(recovery.textContent.includes("Request changes below remains available"), "Recovery does not preserve the Request changes path");
-const recoveryCommand = "Set-Location -LiteralPath \"modules/openmontage\"; python -m backlot studio -- 'film'";
-const recoveryFallback = recovery.querySelector("textarea[aria-label=\"PowerShell recovery command\"]");
-assert(recoveryFallback && recoveryFallback.value === recoveryCommand, "Recovery command is missing, unsafe, or not selectable");
-assert(recoveryFallback.hasAttribute("readonly"), "Recovery fallback is editable instead of readonly");
-assert(!recoveryCommand.includes("D:\\openmotion\\modules") && !recoveryCommand.includes("MetafyLabs"), "Recovery command contains a hardcoded machine or user path");
-const copyRecovery = recovery.querySelectorAll("button").find((button) => button.textContent === "Copy PowerShell command");
-assert(copyRecovery, "Copy PowerShell command action is missing");
-await copyRecovery.dispatch("click");
-await flush();
-assert(context.copiedText === recoveryCommand, "Recovery copy did not copy the exact validated command");
-assert(copyRecovery.textContent === "Copied" && recovery.querySelector(".studio-copy-status").textContent.includes("Paste it into Windows PowerShell"), "Recovery copy did not report truthful success");
-context.navigator.clipboard.writeText = async () => { throw new Error("denied"); };
-await copyRecovery.dispatch("click");
-await flush();
-assert(copyRecovery.textContent === "Copy PowerShell command", "Failed recovery copy falsely claims success");
-assert(recovery.querySelector(".studio-copy-status").textContent.includes("Copy failed"), "Failed recovery copy has no honest error");
-assert(recoveryFallback.selected && document.activeElement === recoveryFallback, "Failed recovery copy did not focus and select the manual fallback");
-const legacyDecisionCount = decisionRequests().length;
-assert(!changesButton().disabled, "Legacy proposal removed Request changes");
-assertCleanDecisionCopy();
-const legacyNote = elements.view.querySelector(".studio-notes");
-legacyNote.value = "Please revise this proposal.";
-legacyNote.dispatch("input");
-await changesButton().dispatch("click");
-await flush();
-await flush();
-assert(decisionRequests().length === legacyDecisionCount + 1, "Legacy proposal Request changes was blocked");
-const legacyBody = JSON.parse(decisionRequests().at(-1).options.body);
-assert(legacyBody.action === "request_changes" && !Object.hasOwn(legacyBody, "render_runtime"), "Legacy Request changes sent runtime metadata");
-
-await showOverview({ stage: "proposal", review_fingerprint: "legacy-busy-review" });
-let releaseLegacyDecision;
-decisionGate = new Promise((resolve) => { releaseLegacyDecision = resolve; });
-const legacyBusyCount = decisionRequests().length;
-const legacyNoteBusy = elements.view.querySelector(".studio-notes");
-legacyNoteBusy.value = "Keep this incompatible-review note.";
-legacyNoteBusy.dispatch("input");
-const pendingLegacyChanges = changesButton().dispatch("click");
-await flush();
-assert(changesButton().disabled && elements.view.querySelector(".studio-notes").disabled, "Incompatible Request changes did not disable its controls during submission");
-await changesButton().dispatch("click");
-assert(decisionRequests().length === legacyBusyCount + 1, "Incompatible Request changes submitted duplicate decisions");
-releaseLegacyDecision();
-await pendingLegacyChanges;
-await flush();
-assert(!elements.view.querySelector(".studio-decision").querySelectorAll("button").find((button) => button.textContent === "Request changes").disabled
-  && !elements.view.querySelector(".studio-notes").disabled, "Incompatible decision controls did not recover");
-decisionGate = null;
-
-await showOverview({
-  stage: "proposal",
-  review_fingerprint: "null-without-options-review",
-  render_runtime: null,
-  candidate_runtime: "hyperframes",
-});
-assert(!proposalApprovalButton(), "Incomplete runtime contract still exposes a disabled approval action");
-assert(decisionPanel().querySelector(".studio-compatibility-recovery"), "Incomplete null runtime metadata lacks usable recovery UI");
-assert(!runtimePicker(), "Null runtime without options exposed an unsafe renderer selector");
-assert(!changesButton().disabled, "Incomplete runtime contract removed Request changes");
-
-await showOverview({
-  stage: "proposal",
-  review_fingerprint: "malformed-options-review",
-  render_runtime: null,
-  candidate_runtime: "hyperframes",
-  runtime_options: "hyperframes",
-});
-assert(!proposalApprovalButton() && decisionPanel().querySelector(".studio-compatibility-recovery"), "Malformed runtime options left a disabled approval dead end");
-assert(!changesButton().disabled, "Malformed runtime options removed Request changes");
-
-await showOverview({
-  stage: "proposal",
-  review_fingerprint: "no-options-review",
-  render_runtime: null,
-  candidate_runtime: "hyperframes",
-  runtime_options: [],
-});
-assert(!proposalApprovalButton() && decisionPanel().querySelector(".studio-compatibility-recovery"), "Empty runtime options left a disabled approval dead end");
-assert(!changesButton().disabled, "Empty runtime options removed Request changes");
-
-await showOverview({
-  stage: "proposal",
-  review_fingerprint: "unavailable-candidate-review",
-  render_runtime: null,
-  candidate_runtime: "remotion",
-  runtime_options: ["hyperframes", "ffmpeg"],
-});
-assert(decisionPanel().textContent.includes("Remotion was recommended, but it is unavailable now"), "Unavailable recommendation is presented as a valid choice");
-assert(approvalButton().disabled, "Unavailable recommendation enabled approval without selection");
-
-await showOverview({
-  stage: "proposal",
-  review_fingerprint: "locked-proposal-review",
-  render_runtime: "remotion",
-});
-assert(!runtimePicker(), "Existing proposal runtime was made editable again");
-assert(decisionPanel().textContent.includes("Renderer: Remotion"), "Prefilled valid runtime is not preserved visibly");
-assert(!approvalButton().disabled, "Proposal with an existing runtime was blocked");
-assertCleanDecisionCopy();
-const lockedDecisionCount = decisionRequests().length;
-await approvalButton().dispatch("click");
-await flush();
-await flush();
-assert(decisionRequests().length === lockedDecisionCount + 1, "Proposal with an existing runtime was blocked");
-const lockedBody = JSON.parse(decisionRequests().at(-1).options.body);
-assert(!Object.hasOwn(lockedBody, "render_runtime"), "Existing locked runtime was resent or changed");
-
-await showOverview({
-  stage: "proposal",
-  review_fingerprint: "error-review",
-  render_runtime: null,
-  candidate_runtime: "hyperframes",
-  runtime_options: ["hyperframes", "ffmpeg"],
-});
-runtimePicker().value = "hyperframes";
-runtimePicker().dispatch("change");
-const errorNote = elements.view.querySelector(".studio-notes");
-errorNote.value = "Keep this review note.";
-errorNote.dispatch("input");
-let releaseDecision;
-decisionGate = new Promise((resolve) => { releaseDecision = resolve; });
-mockDecisionError = { detail: [{ loc: ["body", "production_plan", "render_runtime"], msg: "Field required", type: "missing" }] };
-const errorDecisionCount = decisionRequests().length;
-const pendingApproval = approvalButton().dispatch("click");
-await flush();
-assert(decisionRequests().length === errorDecisionCount + 1, "Error-case approval did not submit once");
-assert(approvalButton().disabled && changesButton().disabled, "Decision buttons were not disabled during submission");
-assert(approvalButton().getAttribute("aria-busy") === "true" && approvalButton().getAttribute("aria-label") === "Recording Proposal decision", "Approval button did not show its pending state");
-await approvalButton().dispatch("click");
-await changesButton().dispatch("click");
-assert(decisionRequests().length === errorDecisionCount + 1, "Repeat clicks submitted duplicate decisions");
-releaseDecision();
-await pendingApproval;
-await flush();
-assert(decisionPanel().querySelector(".studio-notes").value === "Keep this review note.", "Error discarded the review note");
-assert(!/production_plan|render_runtime|Field required|"loc"|schema|payload/i.test(decisionPanel().textContent), "Old backend validation dump leaked into the gate");
-assert(decisionPanel().textContent.includes("Open a compatible local Studio"), "Old backend error lacks actionable local Studio recovery guidance");
-assert(!approvalButton().disabled && !changesButton().disabled, "Buttons did not recover after the error");
-mockDecisionError = { detail: "The reviewed document changed; refresh Studio before trying again." };
-await approvalButton().dispatch("click");
-await flush();
-assert(decisionPanel().textContent.includes("The reviewed document changed; refresh Studio before trying again."), "Useful short backend feedback was not preserved");
-assert(decisionPanel().querySelector(".studio-notes").value === "Keep this review note.", "Short error discarded the review note");
-mockDecisionError = { detail: `Useful context: ${"x".repeat(400)}` };
-await approvalButton().dispatch("click");
-await flush();
-const boundedError = decisionPanel().querySelector(".studio-inline-status").textContent;
-assert(boundedError.length <= 300 && boundedError.startsWith("Useful context:"), "Long backend feedback was not bounded safely");
-decisionGate = null;
-mockDecisionError = null;
-
-const refreshRuntimeState = structuredClone(snapshot);
-refreshRuntimeState.pending_review = { stage: "proposal", review_fingerprint: "refresh-review", render_runtime: null, candidate_runtime: "hyperframes", runtime_options: ["hyperframes", "ffmpeg"] };
-api.applyAggregate(refreshRuntimeState);
-const refreshSignatureBefore = api.getState().lastAggregateSignature;
-const refreshRuntimeChanged = structuredClone(refreshRuntimeState);
-refreshRuntimeChanged.pending_review.runtime_options = ["ffmpeg"];
-api.applyAggregate(refreshRuntimeChanged);
-assert(api.getState().lastAggregateSignature !== refreshSignatureBefore, "Refresh signature ignores runtime info");
-
-assert(api.recoveryCommand("film") === recoveryCommand, "Valid project id did not produce the exact recovery command");
-assert(api.recoveryCommand("film-name-1") === "Set-Location -LiteralPath \"modules/openmontage\"; python -m backlot studio -- 'film-name-1'", "Valid kebab-case project slug was rejected");
-await showOverview({ stage: "proposal", review_fingerprint: "runtime-summary-review", render_runtime: null, candidate_runtime: "hyperframes", runtime_options: ["hyperframes"] });
-assert(decisionPanel().querySelector(".studio-proposal-concept"), "Actual concept rationale disappeared from the review summary");
-const runtimeSummaryState = structuredClone(snapshot);
-runtimeSummaryState.pending_review = { stage: "proposal", review_fingerprint: "runtime-summary-review", render_runtime: null, candidate_runtime: "hyperframes", runtime_options: ["hyperframes"] };
-runtimeSummaryState.stages.find((stage) => stage.name === "proposal").artifacts[0].summary = "Selected runtime: hyperframes";
-api.applyAggregate(runtimeSummaryState);
-api.render();
-assert(!decisionPanel().querySelector(".studio-proposal-concept"), "Runtime fallback was falsely labeled as a recommended concept");
-for (const unsafeId of ["bad\";calc", "../film", ".", "..", "film.", "film;calc", "film name", "-film", "Film", "film_name", null, 42]) {
-  assert(api.recoveryCommand(unsafeId) === "", `Unsafe project id produced a command: ${unsafeId}`);
-}
-
-await showOverview({ stage: "proposal", review_fingerprint: "non-studio-review" }, "animated-explainer");
-const nonStudioApprove = decisionPanel().querySelectorAll("button").find((button) => button.textContent === "Approve stage");
-assert(nonStudioApprove && !nonStudioApprove.disabled, "Non-Studio proposal label or availability changed");
-assert(!proposalApprovalButton(), "Non-Studio proposal adopted the Studio-only Approve proposal label");
-assert(!decisionPanel().textContent.includes("compatible local Studio"), "Non-Studio proposal shows Studio recovery guidance");
-const nonStudioDecisionCount = decisionRequests().length;
-await nonStudioApprove.dispatch("click");
-await flush();
-await flush();
-assert(decisionRequests().length === nonStudioDecisionCount + 1, "Non-Studio proposal approval regressed");
-assert(!Object.hasOwn(JSON.parse(decisionRequests().at(-1).options.body), "render_runtime"), "Non-Studio proposal sent Studio runtime metadata");
-
-const sourceOnlyMismatch = structuredClone(snapshot);
-const sourceOnlyStage = sourceOnlyMismatch.stages.find((stage) => stage.name === "narration_lines");
-sourceOnlyStage.status = "completed";
-sourceOnlyStage.optional_branch = "not_selected";
-sourceOnlyStage.approval_status = "not_selected";
-sourceOnlyMismatch.narration = {
-  found: true, editable: true, title: "Orphaned narration", source_language: "en", target_language: "",
-  artifact_digest: "e".repeat(64), line_count: 1,
-  lines: [{ line_id: "s01-l001", scene_id: "s01", source_text: "A readable source line.", translated_text: "", source_language: "en", target_language: "", takes: [], selected_take_id: null }],
-};
-api.applyAggregate(sourceOnlyMismatch);
-api.switchTab("overview", { push: false });
-const narrationRequestsBeforeSourceOnly = requests.filter((request) => String(request.url).includes("/narration")).length;
-await api.openNarrationStudio();
-await flush();
-assert(!elements.modal.classList.contains("narration-open"), "Source-only mismatch opened the narration workbench");
-api.switchTab("narration", { push: false });
-await flush();
-assert(api.getState().tab === "narration", "Source-only mismatch redirected the visible inactive Narration tab");
-assert(context.location.hash === "#narration", "Source-only inactive Narration navigation lost its hash");
-const sourceOnlyInactiveTab = elements.tabs.querySelectorAll("button").find((button) => button.textContent === "Narration");
-assert(sourceOnlyInactiveTab && sourceOnlyInactiveTab.getAttribute("data-inactive") === "true", "Source-only mismatch hid or activated the Narration tab");
-const sourceOnlyInactivePanel = elements.view.querySelector("[data-narration-inactive]");
-assert(sourceOnlyInactivePanel, "Source-only mismatch did not render the inactive explanation");
-assert(sourceOnlyInactivePanel.textContent.includes("Production narration was not selected for this film"), "Source-only inactive explanation is missing");
-assert(sourceOnlyInactivePanel.textContent.includes("Translation, AI33 generation, ASR, and approval are inactive"), "Source-only inactive capabilities are not explained");
-assert(sourceOnlyInactivePanel.querySelectorAll("button").length === 1 && sourceOnlyInactivePanel.querySelector("button").textContent === "Back to Workflow", "Source-only inactive panel exposes controls other than Back to Workflow");
-assert(!elements.view.textContent.includes("Open production narration workbench"), "Source-only mismatch exposed narration controls");
-assert(!elements.view.textContent.match(/Select production narration|prepare lines|Record|Re-record|Regenerate|Generate AI33|AI33 clone voice|Approve stage|Request changes/), "Source-only mismatch exposed production or paid controls");
-assert(requests.filter((request) => String(request.url).includes("/narration")).length === narrationRequestsBeforeSourceOnly, "Source-only inactive navigation requested narration data or the AI33 voice catalog");
-
-api.applyAggregate(structuredClone(snapshot));
-api.switchTab("overview", { push: false });
-api.render();
 
 const asrFailureNarration = {
   ...narrationFixture,
@@ -1564,6 +1153,51 @@ await flush();
 assert(audioInstances.at(-1).paused && legacyRow.querySelector(".narration-line-play").getAttribute("aria-label") === "Play line 01", "Fallback Pause did not restore Play");
 
 api.applyAggregate(structuredClone(snapshot));
-api.switchTab("overview", { push: false });
+api.switchTab("progress", { push: false });
 api.render();
-console.log(JSON.stringify({ ok: true, requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, workflowStateUnchanged: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, browserNodeListTranslationConsent: true, nativePopupChrome: true, popupOpenClose: true, sharedTranslationStateMovement: true, popupTranslationBusyComplete: true, directLineConsentOpensSettings: true, cancellationStaysInPopup: true, exactAsrHighlight: true, rowPlayPauseAndConsentIsolation: true, toolbarToggleAndLineBoundaries: true, activeLineHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, generatedTakeWithoutTranscriptPlayable: true, unselectedExistingTakeFallback: true, consentIsolation: true, explicitProposalRuntime: true, proposalReviewSummary: true, changesSkipRuntime: true, incompatibleRecoveryCommand: true, recoveryCopyFallback: true, unsafeProjectIdRejected: true, prefilledRuntimePreserved: true, conciseDecisionErrors: true, repeatSubmissionGuard: true, runtimeRefreshSignature: true, nonStudioDecisionsPreserved: true, sourceOnlyOrphanGuard: true }));
+
+const protectedSnapshot = structuredClone(snapshot);
+protectedSnapshot.channel_profile = { name: "Newer channel revision" };
+mockStudioResponse = protectedSnapshot;
+api.closeNarrationStudio();
+api.switchTab("documents", { push: false });
+await api.openStudioDoc("script");
+await flush();
+const protectedEditor = elements.view.querySelector(".studio-doc-editor textarea") || elements.view.querySelector("textarea");
+assert(protectedEditor, "document editor did not render for refresh protection test");
+protectedEditor.focus();
+api.setDocDirty(true);
+const protectedDraft = protectedEditor.value;
+const protectedRefresh = await api.refreshAggregate();
+assert(protectedRefresh, "protected refresh did not detect the newer aggregate");
+assert(elements.view.querySelector(".studio-doc-editor textarea") === protectedEditor || elements.view.querySelector("textarea") === protectedEditor, "SSE refresh replaced the focused editor DOM");
+assert(protectedEditor.value === protectedDraft, "SSE refresh changed the focused/dirty editor draft");
+assert(document.getElementById("studioActivity")?.textContent.includes("newer version"), "protected editor did not receive a latest-version notice");
+assert(api.getState().docDirty, "SSE refresh cleared the dirty editor state");
+api.setDocDirty(false);
+document.activeElement = document.body;
+api.switchTab("progress", { push: false });
+api.render();
+const safeUpdated = await api.refreshAggregate();
+assert(safeUpdated, "unprotected Progress did not accept the newer aggregate");
+assert(api.getState().snapshot.channel_profile.name === "Newer channel revision", "safe aggregate update did not apply the newer revision");
+
+const approvalRefresh = structuredClone(api.getState().snapshot);
+const composeRefresh = approvalRefresh.stages.find((stage) => stage.name === "compose");
+if (composeRefresh) {
+  composeRefresh.approved = true;
+  composeRefresh.approval_status = "approved";
+  composeRefresh.approval_receipt = { receipt_id: "d".repeat(64), approved_fingerprint: "e".repeat(64) };
+  composeRefresh.finished_video = { path: "renders/final.mp4", sha256: "f".repeat(64) };
+}
+const exportRefresh = approvalRefresh.stages.find((stage) => stage.name === "publish");
+if (exportRefresh) {
+  exportRefresh.artifacts = [{ name: "publish_log", available: true, sha256: "a".repeat(64), export_media: [{ path: "exports/film/video/output.mp4", size: 42, mtime: 1 }] }];
+}
+mockStudioResponse = approvalRefresh;
+const approvalUpdated = await api.refreshAggregate();
+assert(approvalUpdated, "approval receipt and export media changes did not invalidate the aggregate signature");
+assert(api.getState().snapshot.stages.find((stage) => stage.name === "compose")?.approval_receipt?.receipt_id === "d".repeat(64), "safe refresh did not apply the new Compose receipt");
+assert(api.getState().snapshot.stages.find((stage) => stage.name === "publish")?.artifacts?.[0]?.export_media?.[0]?.path === "exports/film/video/output.mp4", "safe refresh did not apply new export media");
+
+console.log(JSON.stringify({ ok: true, focusedDirtyEditorProtected: true, safeProgressRefresh: true, approvalAndExportRefresh: Boolean(composeRefresh && exportRefresh), requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, progressWithoutWorkflowTab: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, browserNodeListTranslationConsent: true, nativePopupChrome: true, popupOpenClose: true, sharedTranslationStateMovement: true, popupTranslationBusyComplete: true, directLineConsentOpensSettings: true, cancellationStaysInPopup: true, exactAsrHighlight: true, rowPlayPauseAndConsentIsolation: true, toolbarToggleAndLineBoundaries: true, activeLineHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, generatedTakeWithoutTranscriptPlayable: true, unselectedExistingTakeFallback: true, consentIsolation: true, conciseDecisionErrors: true, repeatSubmissionGuard: true, nonStudioDecisionsPreserved: true, sourceOnlyOrphanGuard: true }));

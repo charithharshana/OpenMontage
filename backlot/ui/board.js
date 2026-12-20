@@ -49,7 +49,7 @@ applyTheme(currentTheme);
 // header slate
 // ---------------------------------------------------------------------------
 
-const AUTOMATIC_STAGE_NAMES = new Set(["research", "edit", "compose"]);
+const AUTOMATIC_STAGE_NAMES = new Set(["research", "proposal", "narration_lines", "scene_plan", "assets", "edit", "publish"]);
 
 function automaticStage(stage, s) {
   if (!stage || !s || s.pipeline?.pipeline_type !== "openmontage-studio") return false;
@@ -69,8 +69,10 @@ function sourceOnlyNarration(stage, s) {
 }
 
 function needsHumanReview(stage, s) {
-  return Boolean(stage && !sourceOnlyNarration(stage, s) && !automaticRecovery(stage, s)
-    && stage.status === "awaiting_human");
+  if (!stage || sourceOnlyNarration(stage, s) || automaticRecovery(stage, s)
+    || stage.status !== "awaiting_human") return false;
+  return s.pipeline?.pipeline_type !== "openmontage-studio"
+    || ["script", "compose"].includes(stage.name);
 }
 
 function nextApplicableStage(s, stageName) {
@@ -314,31 +316,48 @@ function verifiedStageApproval(stage, pipelineType = "openmontage-studio") {
 }
 
 function proposalApprovalState(artifact, stage, pipelineType = "openmontage-studio") {
+  if (pipelineType === "openmontage-studio") {
+    const status = String(artifact.approval?.status || "").toLowerCase();
+    const historicalApproval = ["approved", "approved_with_changes", "rejected"].includes(status)
+      || Boolean(stage?.approval_receipt || stage?.receipt);
+    return {
+      approved: false,
+      currency: stage?.status === "completed" ? "complete" : "editable",
+      historicalApproval,
+      label: stage?.status === "completed" ? "Proposal complete · ungated" : "Editable proposal · ungated",
+    };
+  }
   const status = String(artifact.approval?.status || "pending").toLowerCase();
-  const stageStatus = String(stage?.approval_status || "").toLowerCase();
   const approvedStatus = status === "approved" || status === "approved_with_changes";
   if (approvedStatus && verifiedStageApproval(stage, pipelineType)) {
     return { approved: true, currency: "verified", label: status === "approved_with_changes" ? "Approved with changes" : "Approved" };
   }
-  if (stageStatus === "stale") return { approved: false, currency: "stale", label: "Approval stale · Check approval in Studio" };
   if (status === "rejected") return { approved: false, currency: "rejected", label: "Changes requested" };
-  if (stageStatus === "legacy" || stage?.status === "completed" || approvedStatus) {
-    return { approved: false, currency: "unknown", label: stage?.status === "completed" || stageStatus === "legacy" ? "Proposal complete" : "Check approval in Studio" };
+  if (stage?.status === "completed" || approvedStatus) {
+    return { approved: false, currency: "unknown", label: stage?.status === "completed" ? "Proposal complete" : "Check approval in Studio" };
   }
   return { approved: false, currency: "pending", label: "Pending approval" };
 }
 
 function proposalSelectionState(approval, recordedSelection, pendingLabel, selectedLabel, subjectLabel = "") {
   if (approval.approved) return selectedLabel;
+  if (["editable", "complete"].includes(approval.currency)) {
+    if (recordedSelection) {
+      const selectedText = selectedLabel.replace(/^Approved\b/i, "Selected");
+      return subjectLabel && !selectedText.toLowerCase().includes(subjectLabel.toLowerCase())
+        ? `Selected · ${subjectLabel}` : selectedText;
+    }
+    return pendingLabel.replace(/[ ·,]pending$/i, "");
+  }
   if (approval.currency === "pending") return pendingLabel;
-  const currency = approval.currency === "stale" ? "approval stale" : "currency unknown";
-  return `${recordedSelection ? "Selected" : "Recommended"}${subjectLabel ? ` · ${subjectLabel}` : ""} · ${currency}`;
+  return `${recordedSelection ? "Selected" : "Recommended"}${subjectLabel ? ` · ${subjectLabel}` : ""} · currency unknown`;
 }
 
 function proposalApprovalMessage(approval) {
   if (approval.approved) return "The recorded proposal approval applies to this revision.";
+  if (approval.currency === "editable") return "Edit this proposal in Documents and apply canonical JSON explicitly. It has no workflow approval gate or receipt.";
+  if (approval.currency === "complete") return "This proposal is complete and ungated. Continue in the same conversation at Script; later edits require canonical apply and downstream revalidation.";
   if (approval.currency === "pending") return "Recommendations and selected values below are not human approval. Review and decide in Studio.";
-  if (approval.currency === "stale") return "The recorded approval may be stale. Check approval in Studio before continuing.";
   if (approval.currency === "rejected") return "Changes were requested. Review the feedback and decide again in Studio.";
   return "Approval currency is unknown. Check approval in Studio; saved recommendations and selections are not verified as current.";
 }
@@ -610,7 +629,7 @@ function fullDecisionLogContent(artifact) {
   if (!total) return [el("p", { class: "hint" }, "No saved decisions are present in this decision log.")];
   return [el("section", { class: "artifact-section decision-log-section" },
     el("h4", {}, `Saved decisions (${total})`),
-    el("p", { class: "artifact-section-intro" }, "Current decisions are shown first. Pending means no selection is recorded; Selected · not approved awaits human approval. Open a card for options and details."),
+    el("p", { class: "artifact-section-intro" }, "Current decisions are shown first. Pending means no selection is recorded; Selected records the current choice without creating a stage approval gate. Open a card for options and details."),
     el("ol", { class: "approval-decisions current-decisions" }, currentRows),
     historyRows.length ? el("details", { class: "artifact-disclosure decision-history" },
       el("summary", {}, `Earlier decision revisions (${historyRows.length})`),
@@ -669,7 +688,7 @@ function renderDrawer(s) {
       st.status === "pending" ? "This stage hasn't run yet." : "No canonical artifact found on disk for this stage."));
   }
   const studioLink = shown && s.pipeline?.pipeline_type === "openmontage-studio"
-    ? el("a", { class: "chip drawer-studio-link", href: `/studio/${encodedProjectId}` }, "Review in Studio")
+    ? el("a", { class: "chip drawer-studio-link", href: `/studio/${encodedProjectId}` }, needsHumanReview(st, s) ? "Review in Studio" : "Open in Studio")
     : null;
   if (studioLink && !hasDecisionLog) body.append(studioLink);
 
@@ -715,7 +734,7 @@ function scriptSections(script, limit) {
 
 function renderNarrationStudioEntry(s, scriptStage) {
   if (s.pipeline?.pipeline_type !== "openmontage-studio" || !scriptStage
-    || scriptStage.status !== "completed" || scriptStage.human_approved !== true
+    || !verifiedStageApproval(scriptStage, s.pipeline.pipeline_type)
     || s.stages.some((stage) => sourceOnlyNarration(stage, s))) return null;
   const narrationStage = s.stages.find((stage) => stage.name === "narration_lines");
   const workbenchReady = Boolean(s.artifacts.narration_lines || narrationStage?.status === "in_progress"
@@ -744,8 +763,12 @@ function renderScriptCard(s) {
   if (!script) return null;
   const scriptStage = s.stages.find((x) => x.name === "script");
   const status = scriptStage ? scriptStage.status : "unknown";
-  const stamp = status === "completed"
-    ? el("span", { class: "script-status script-approved" }, "APPROVED")
+  const stamp = status === "completed" && scriptStage
+    ? verifiedStageApproval(scriptStage, s.pipeline?.pipeline_type)
+      ? el("span", { class: "script-status script-approved" }, "APPROVED")
+      : el("span", { class: "script-status script-pending" }, "COMPLETE · RECEIPT REQUIRED")
+    : status === "completed"
+      ? el("span", { class: "script-status script-approved" }, "COMPLETE")
     : status === "awaiting_human"
       ? el("span", { class: "script-status script-pending" }, "PENDING APPROVAL")
       : status === "in_progress"
@@ -966,7 +989,7 @@ function proposalPrompt(s) {
   const runtimeNote = step && /render[- ]runtime/i.test(step)
     ? " Project notes say the proposal is waiting for a render runtime choice; check the current project state and available runtimes before recommending one."
     : " Check which render runtimes are available before making a recommendation.";
-  return `/openmontage-video-setup Resume project ${id} at the proposal stage only, using the existing research brief and research. Do not repeat completed research or advance to script or later stages. Prepare the proposal and present both Remotion and HyperFrames when available, with tradeoffs and a recommendation when no runtime is decided; do not select or lock a runtime for the person.${runtimeNote} Stop at Studio review for the person to choose any runtime and review the proposal. Do not run paid actions or approve any stage.`;
+  return `/openmontage-video Resume project ${id} at the proposal stage, using the existing research brief and research. Do not repeat completed research. Prepare the editable proposal and present both Remotion and HyperFrames when available, with tradeoffs and a recommendation when no runtime is decided; record the person's explicit runtime choice in the canonical proposal.${runtimeNote} Proposal is ungated: complete its quality checks without an approval receipt, then continue at Script. Do not run paid actions before their exact plans are validated.`;
 }
 
 async function copyProposalPrompt(button, status, prompt, disclosure) {
@@ -1022,7 +1045,7 @@ function proposalState(s, stage) {
     el("h2", {}, title),
     el("p", {}, description),
     stage.status === "failed" && stage.error ? el("p", { class: "proposal-state-detail" }, String(stage.error)) : null,
-    el("a", { class: "research-secondary-action", href: `/studio/${encodedProjectId}` }, "Open Studio workflow"),
+    el("a", { class: "research-secondary-action", href: `/studio/${encodedProjectId}` }, "Open Studio"),
   );
 }
 
@@ -1042,16 +1065,10 @@ function renderResearchLanding(s) {
   if (needsHumanReview(proposal, s) || automaticRecovery(proposal, s)) return null;
   if (proposal.status === "completed") {
     if (laterStages.some((stage) => stage.status !== "pending")) return null;
-    const receipt = proposal.approval_receipt || proposal.receipt;
-    const approved = proposal.approved === true && proposal.approval_status === "approved"
-      && typeof receipt?.receipt_id === "string" && receipt.receipt_id.length > 0
-      && (!("action" in receipt) || receipt.action === "approve");
     return el("section", { class: "proposal-state", role: "status" },
-      el("h2", {}, approved ? "Proposal approved" : "Proposal complete"),
-      el("p", {}, approved
-        ? "The proposal has a recorded Studio approval. Continue in Kilo chat or Studio workflow when you are ready to prepare the script."
-        : "The proposal checkpoint is complete. Continue in Kilo chat or Studio workflow when you are ready to prepare the script; no earlier handoff is needed."),
-      el("a", { class: "research-secondary-action", href: `/studio/${encodedProjectId}` }, "Open Studio workflow"),
+      el("h2", {}, "Proposal complete"),
+      el("p", {}, "The proposal checkpoint is complete and ungated. Continue in the same Kilo conversation when you are ready to prepare the Script; no approval receipt or earlier handoff is needed."),
+      el("a", { class: "research-secondary-action", href: `/studio/${encodedProjectId}` }, "Open Studio"),
     );
   }
   if (proposal.status !== "pending" || needsHumanReview(proposal, s) || automaticRecovery(proposal, s)
@@ -1093,9 +1110,9 @@ function renderResearchLanding(s) {
         el("h2", {}, "Next: prepare the proposal"),
         copyButton,
         copyStatus,
-        el("p", {}, "Paste it into Kilo chat to prepare only the proposal from the existing research, then stop at Studio review."),
+        el("p", {}, "Paste it into the same Kilo conversation to prepare the editable proposal from existing research, complete it without an approval gate, then continue at Script."),
         promptDisclosure,
-        el("a", { class: "research-secondary-action", href: `/studio/${encodedProjectId}` }, "Open Studio workflow"),
+        el("a", { class: "research-secondary-action", href: `/studio/${encodedProjectId}` }, "Open Studio"),
       ),
       el("div", { class: "research-evidence" },
         el("details", { class: "research-disclosure research-summary-disclosure" },
@@ -1152,7 +1169,6 @@ function renderApprovalReview(s) {
   const review = awaiting.review || {};
   const reviewSummary = reviewSummaryText(review);
   const studioPipeline = s.pipeline?.pipeline_type === "openmontage-studio";
-  const proposalNeedsReview = Boolean(studioPipeline && awaiting.name === "proposal");
 
   const artifacts = entries.map(([name, artifact]) => el("article", {
     class: "approval-artifact",
@@ -1177,11 +1193,9 @@ function renderApprovalReview(s) {
       el("div", {},
         el("div", { class: "approval-eyebrow" }, "REVIEW GATE"),
         el("h2", {}, `${humanize(awaiting.name)} is ready for your review`),
-        el("p", {}, proposalNeedsReview
-          ? "Review the proposal here, then open Studio to record the decision and complete any runtime setup shown there."
-          : studioPipeline
-            ? "Review the artifact here, then open Studio to record your decision."
-            : "Review the artifact here, then reply in chat or open Studio to record the decision."),
+        el("p", {}, studioPipeline
+          ? "Review the artifact here, then open Studio to record your Script or Compose decision."
+          : "Review the artifact here, then reply in chat or open Studio to record the decision."),
       ),
       el("div", { class: "approval-review-actions" },
         el("span", { class: "approval-status" }, "PENDING APPROVAL"),
@@ -1191,11 +1205,9 @@ function renderApprovalReview(s) {
       el("b", {}, "SELF-REVIEW  "), shortText(reviewSummary, 260)) : null,
     el("div", { class: "approval-artifacts" }, artifacts),
     el("div", { class: "approval-review-foot" },
-      el("span", {}, proposalNeedsReview
-        ? "Complete the proposal review in Studio; the next step appears after approval."
-        : nextStage
-          ? `After approval, continue at ${humanize(nextStage.name)}.${s.stages.some((stage) => sourceOnlyNarration(stage, s)) ? " Source-only narration is skipped." : ""}`
-          : "This is the final approval gate."),
+      el("span", {}, nextStage
+        ? `After approval, continue at ${humanize(nextStage.name)}.${s.stages.some((stage) => sourceOnlyNarration(stage, s)) ? " Source-only narration is skipped." : ""}`
+        : "This is the final approval gate."),
       el("button", { type: "button", "data-drawer-open": awaiting.name, onclick: () => toggleDrawer(awaiting.name) }, "OPEN FULL ARTIFACT"),
     ),
   );

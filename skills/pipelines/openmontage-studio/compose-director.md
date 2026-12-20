@@ -3,13 +3,17 @@
 ## When to Use
 
 You are the compose stage of an `openmontage-studio` film. You have validated
-`edit_decisions` and `asset_manifest` derived from current Backlot Studio
-approvals. Your job is to render the video, inspect the actual output, and produce
-`render_report` and a `final_review` that identifies the exact final picture.
+`edit_decisions` and `asset_manifest` derived from current canonical work. Your job
+is to render the video, inspect the actual output, and produce `render_report` and
+a `final_review` that identifies the exact finished video.
 
-Compose is not gated. It renders from the current approved edit and hands to
-publish, where Backlot Studio gates the exact local export package. Any changed
-upstream revision marks compose and export stale until re-derived and reviewed.
+Compose is the pre-export finished-video human gate. Backlot Studio provides
+playback of the exact rendered file and links to the readable render report and
+final review. Playback/inspection is acknowledged before approval; the durable
+Compose receipt binds the documents, artifacts, and exact file digest. Publish is
+ungated local export and verifies that current receipt plus source/export digests.
+Any changed upstream revision marks Compose and export stale until re-derived and
+reviewed.
 
 ## Prerequisites
 
@@ -17,32 +21,32 @@ upstream revision marks compose and export stale until re-derived and reviewed.
 |-------|----------|---------|
 | Schema | `schemas/artifacts/render_report.schema.json` | Artifact validation |
 | Schema | `schemas/artifacts/final_review.schema.json` | Artifact validation |
-| Prior artifact | `edit_decisions` | Timeline, locked `render_runtime` |
+| Prior artifact | `edit_decisions` | Timeline and selected `render_runtime` |
 | Prior artifact | `asset_manifest` | Rendered sources |
 | Tools | `video_compose`, `audio_mixer`, `video_stitch`, `subtitle_gen` | Render and mix |
 
 ## Process
 
-### Step 1: Route by the locked runtime
+### Step 1: Route by the selected runtime
 
-Read `edit_decisions.render_runtime` and confirm it matches the approved
-proposal. `video_compose` dispatches on this field: Remotion renders React
+Read `edit_decisions.render_runtime` and confirm it matches the current proposal
+revision. `video_compose` dispatches on this field: Remotion renders React
 compositions, HyperFrames renders HTML/CSS/GSAP (run `hyperframes lint` and
 `hyperframes validate` first), and ffmpeg handles simple cuts, concat, trim, and
 subtitle burn.
 
 Before rendering, when narration was selected, confirm the validated narration
 handoff survives into this stage:
-`asset_manifest.metadata.narration_handoff` names the current Studio-approved
+`asset_manifest.metadata.narration_handoff` names the current canonical
 narration digest, and every `narration-<line_id>` asset referenced in
 `audio.narration.segments` resolves on disk with a matching digest. A missing,
 stale, or unresolvable handoff or narration asset is a blocker — send it back to
 assets rather than rendering a silent or empty track. A source-only film skips
 these narration-handoff checks.
 
-Never silently substitute a runtime. If HyperFrames was locked and is
-unavailable, stop and escalate — do not route to Remotion or ffmpeg without user
-approval and a logged `render_runtime_selection` decision.
+Never silently substitute a runtime. If the selected runtime is unavailable,
+stop and escalate — do not route to another runtime without a logged
+`render_runtime_selection` decision and revision.
 
 ### Step 2: Render
 
@@ -77,22 +81,21 @@ complete — fix and re-render, which creates a new final-picture identity.
 Maintain readable, editable, versioned Studio projections for the render report
 and final review. Explicit canonical apply is required for actual projection edits;
 compose does not silently absorb changed upstream artifacts or need an apply for an
-unchanged result. The current Studio Apply route writes `awaiting_human` even though
-compose is automatic and can route a final-review document to `render_report`.
-Treat both as implementation limitations: do not request Compose approval or apply
-the final review to the wrong artifact. Verify both exact artifacts, record compose's
-`completed` result through the normal checkpoint API, and report the routing and
-automatic-stage Apply limitations.
+unchanged result. Verify that each projection is derived from its matching artifact.
 
-### Step 6: Checkpoint
+### Step 6: Finished-video checkpoint and review
 
-Write `checkpoint_compose.json` with `status: "completed"` and both artifacts.
-Compose does not gate, but the exact final-picture digest travels to publish.
+Write `checkpoint_compose.json` with `status: "awaiting_human"`, both artifacts,
+and `human_approval_required: true`. In Backlot Studio, open both documents and play
+the exact finished video. Do not approve in chat or infer inspection from a render.
+Studio requires playback acknowledgement, validates the current review fingerprint
+and both document projections, then completes Compose and appends the durable
+receipt. Publish must verify that receipt before local export.
 
 ## Quality Checklist
 
-- [ ] Rendered with the locked `render_runtime`, unchanged
-- [ ] Selected `narration_handoff` digest matches the current Studio approval; every narration segment resolves; source-only branch skips this check
+- [ ] Rendered with the selected `render_runtime`, unchanged since its logged choice
+- [ ] Selected `narration_handoff` digest matches the current canonical narration; every narration segment resolves; source-only branch skips this check
 - [ ] Output file exists, plays, and matches the approved target
 - [ ] Duration within 5%
 - [ ] Selected narration audible and aligned; music balanced under speech
@@ -100,14 +103,15 @@ Compose does not gate, but the exact final-picture digest travels to publish.
 - [ ] `final_review.status` is `pass`
 - [ ] `render_report` and `final_review` validate against their schemas
 - [ ] Final-picture record binds exact path, sha256 digest, runtime, probe, audio, and optional narration-alignment evidence
-- [ ] Checkpoint `completed`; no gate
+- [ ] Checkpoint `awaiting_human`; both review documents and exact video are available in Studio
+- [ ] Human playback/inspection produces the current Compose receipt before Publish export
 
 ## Failure Handling
 
 | Situation | Action |
 |-----------|--------|
-| Locked runtime unavailable | Structured blocker; escalate; no silent fallback |
+| Selected runtime unavailable | Structured blocker; escalate; no silent fallback |
 | Render fails | Fix, re-render, re-probe; do not gate a broken file |
 | Audio imbalance | Re-mix and re-render |
-| Selected narration drift from stable lines | Send back to the affected stable line and its required upstream gate, then re-derive downstream work |
-| Rendered file replaced or re-rendered | Treat as a new final picture; repeat probe/review and reopen export approval |
+| Selected narration drift from stable lines | Send back to the affected stable line, revise the canonical narration, then re-derive downstream work |
+| Rendered file replaced or re-rendered | Treat as a new finished video; repeat probe/review and reopen Compose approval |

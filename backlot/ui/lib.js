@@ -65,11 +65,12 @@ export function thumbURL(projectId, relPath, w = 640) {
 // Subscribe to a server-sent change feed; call onChange (debounced) per burst.
 export function subscribe(url, onChange) {
   let timer = null;
+  if (typeof EventSource === "undefined") return { close() {} };
   const source = new EventSource(url);
   source.onmessage = (msg) => {
     try {
       const data = JSON.parse(msg.data);
-      if (data.type !== "change") return;
+      if (data.type !== "change" && data.type !== "heartbeat") return;
     } catch {
       return;
     }

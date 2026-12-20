@@ -784,8 +784,14 @@ def probe_output(path: Path) -> dict[str, Any]:
             fmt = probe.get("format", {})
             info["duration_seconds"] = float(fmt.get("duration", 0))
             info["file_size_mb"] = round(path.stat().st_size / (1024 * 1024), 2)
+            info["valid_container"] = True
+            info["audio_streams"] = 0
             for stream in probe.get("streams", []):
-                if stream.get("codec_type") == "video":
+                if stream.get("codec_type") == "audio":
+                    info["audio_streams"] += 1
+                    if not info.get("audio_codec"):
+                        info["audio_codec"] = stream.get("codec_name", "")
+                if stream.get("codec_type") == "video" and not info.get("video_codec"):
                     info["video_width"] = int(stream.get("width", 0))
                     info["video_height"] = int(stream.get("height", 0))
                     info["video_codec"] = stream.get("codec_name", "")
@@ -796,7 +802,6 @@ def probe_output(path: Path) -> dict[str, Any]:
                         info["video_fps"] = fps
                     if str(stream.get("nb_frames", "")).isdigit():
                         info["video_num_frames"] = int(stream["nb_frames"])
-                    break
     except Exception:
         pass
     return info

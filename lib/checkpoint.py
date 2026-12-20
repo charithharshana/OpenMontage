@@ -241,6 +241,7 @@ def _validate_artifacts_for_stage(
     artifacts: dict[str, Any],
     *,
     optional_not_selected: bool = False,
+    pipeline_type: Optional[str] = None,
 ) -> None:
     # Valid stages come from the pipeline manifest (get_pipeline_stages), which
     # can declare stages beyond the 9 canonical ones (e.g. character-animation's
@@ -263,7 +264,7 @@ def _validate_artifacts_for_stage(
     # approval is pending, then requires it for approved packets. A proposal
     # checkpoint can only complete after the human approval gate, so keep the
     # checkpoint state and the embedded approval decision in sync as well.
-    if stage == "proposal" and status == "completed":
+    if stage == "proposal" and status == "completed" and pipeline_type != "openmontage-studio":
         proposal = artifacts.get("proposal_packet")
         approval = proposal.get("approval") if isinstance(proposal, dict) else None
         approval_status = approval.get("status") if isinstance(approval, dict) else None
@@ -326,7 +327,8 @@ def validate_checkpoint(checkpoint: dict[str, Any], *, optional_not_selected: bo
             f"writing the checkpoint directly."
         )
     _validate_artifacts_for_stage(
-        stage, status, artifacts, optional_not_selected=optional_not_selected
+        stage, status, artifacts, optional_not_selected=optional_not_selected,
+        pipeline_type=pipeline_type,
     )
 
     try:
@@ -497,7 +499,24 @@ def _enforce_stage_prerequisites(
         ):
             incomplete.append(predecessor)
             continue
-        if checkpoint.get("status") != "completed":
+        legacy_ungated = False
+        if (
+            checkpoint.get("pipeline_type") == "openmontage-studio"
+            and checkpoint.get("status") == "awaiting_human"
+            and predecessor != "publish"
+            and not _stage_requires_approval(pipeline_type, predecessor)
+        ):
+            candidate = dict(
+                checkpoint, status="completed",
+                human_approval_required=False, human_approved=False,
+            )
+            try:
+                validate_checkpoint(candidate)
+            except CheckpointValidationError:
+                pass
+            else:
+                legacy_ungated = True
+        if checkpoint.get("status") != "completed" and not legacy_ungated:
             incomplete.append(predecessor)
             continue
         metadata = checkpoint.get("metadata")
@@ -506,11 +525,12 @@ def _enforce_stage_prerequisites(
             continue
         predecessor_artifacts = checkpoint.get("artifacts")
         predecessor_artifacts = predecessor_artifacts if isinstance(predecessor_artifacts, dict) else {}
+        predecessor_status = "completed" if checkpoint.get("status") == "completed" or legacy_ungated else checkpoint.get("status")
         if _optional_stage_not_selected(
-            pipeline_type, predecessor, "completed", predecessor_artifacts, checkpoint.get("metadata")
+            pipeline_type, predecessor, predecessor_status, predecessor_artifacts, checkpoint.get("metadata")
         ):
             if not _optional_branch_selection_is_authorized(
-                pipeline_type, predecessor, "completed", predecessor_artifacts, checkpoint.get("metadata")
+                pipeline_type, predecessor, predecessor_status, predecessor_artifacts, checkpoint.get("metadata")
             ):
                 unapproved.append(predecessor)
                 continue
@@ -636,6 +656,43 @@ def invalidate_checkpoint(
     updated["human_approved"] = False
     updated["timestamp"] = datetime.now(timezone.utc).isoformat()
     updated["metadata"] = metadata
+    validate_checkpoint(updated)
+    tmp_path = path.with_suffix(".json.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(updated, handle, indent=2)
+    _archive_superseded_checkpoint(path, stage)
+    os.replace(tmp_path, path)
+    return path
+
+
+def revise_completed_ungated_checkpoint(
+    pipeline_dir: Path,
+    project_id: str,
+    stage: str,
+    artifacts: dict[str, Any],
+    *,
+    pipeline_type: Optional[str] = None,
+    metadata: Optional[dict] = None,
+) -> Path:
+    path = _checkpoint_path(pipeline_dir, project_id, stage)
+    with open(path, encoding="utf-8") as handle:
+        current = json.load(handle)
+    if current.get("stage") != stage:
+        raise CheckpointValidationError(f"Checkpoint stage mismatch for {stage!r}")
+    if _stage_requires_approval(current.get("pipeline_type") or pipeline_type, stage):
+        raise CheckpointValidationError(f"Stage {stage!r} requires the normal approval route")
+    updated = dict(current)
+    updated.setdefault("version", "1.0")
+    updated.setdefault("project_id", project_id)
+    updated.setdefault("checkpoint_policy", "guided")
+    updated["pipeline_type"] = current.get("pipeline_type") or pipeline_type
+    updated["status"] = "completed"
+    updated["human_approval_required"] = False
+    updated["human_approved"] = False
+    updated["artifacts"] = artifacts
+    updated["timestamp"] = datetime.now(timezone.utc).isoformat()
+    if metadata is not None:
+        updated["metadata"] = metadata
     validate_checkpoint(updated)
     tmp_path = path.with_suffix(".json.tmp")
     with open(tmp_path, "w", encoding="utf-8") as handle:
@@ -852,15 +909,31 @@ def get_completed_stages(
     for stage in stages_to_check:
         cp = read_checkpoint(pipeline_dir, project_id, stage)
         metadata = cp.get("metadata") if cp else None
+        legacy_ungated = False
         if (
             cp
-            and cp.get("status") == "completed"
+            and cp.get("pipeline_type") == "openmontage-studio"
+            and cp.get("status") == "awaiting_human"
+            and stage != "publish"
+            and not _stage_requires_approval(pipeline_type, stage)
+            and not (isinstance(metadata, dict) and metadata.get("stale") is True)
+        ):
+            candidate = dict(cp, status="completed", human_approval_required=False, human_approved=False)
+            try:
+                validate_checkpoint(candidate)
+            except CheckpointValidationError:
+                pass
+            else:
+                legacy_ungated = True
+        if (
+            cp
+            and (cp.get("status") == "completed" or legacy_ungated)
             and not (isinstance(metadata, dict) and metadata.get("stale") is True)
             and (pipeline_type is None or cp.get("pipeline_type") == pipeline_type)
         ):
             artifacts = cp.get("artifacts") if isinstance(cp.get("artifacts"), dict) else {}
             if _optional_stage_not_selected(
-                pipeline_type, stage, "completed", artifacts, metadata
+                pipeline_type, stage, "completed" if not legacy_ungated else cp.get("status"), artifacts, metadata
             ):
                 if _optional_branch_selection_is_authorized(
                     pipeline_type, stage, "completed", artifacts, metadata

@@ -4,18 +4,17 @@
 
 Use this director only when the user independently selects optional production
 AI33 narration for an `openmontage-studio` film. You have a
-Backlot-Studio-approved source `script`; scene planning follows the applicable
-setup gates. A source-only film skips this stage's paid generation, ASR, and
-narration approval requirements.
+current canonical source `script`; scene planning follows the manifest order. A
+source-only film skips this stage's paid generation and ASR requirements.
 
 Your job is to produce or validate the canonical `narration_lines` artifact and
 its readable, editable, versioned Studio projection: stable source-line identity,
-per-line AI33 clone-voice audio, automatic local ASR word timings, and reviewed
-full-track playback. Backlot Studio is the approval authority; chat prepares
-candidates and never approves this gate.
+per-line AI33 clone-voice audio, automatic local ASR word timings, and playback /
+transcript review. Narration is ungated. Playback and transcript checks remain in
+the Narration tab; the narration script remains a Documents projection.
 
-This is a human gate when narration is selected. Revisions after this gate touch
-the smallest affected lines and invalidate every dependent downstream review.
+Revisions touch the smallest affected lines and invalidate every dependent
+downstream review; they do not create a Narration approval receipt.
 
 ## Prerequisites
 
@@ -24,8 +23,8 @@ the smallest affected lines and invalidate every dependent downstream review.
 | Schema | `schemas/artifacts/narration_lines.schema.json` | Artifact validation |
 | Prior artifact | `script` | Agent-authored source-language text, sections, optional delivery cues |
 | Backlot | `GET /api/studio/<project-id>/narration` | Rendered line view |
-| Backlot | Production narration workbench | Per-line AI33 generation, full-track playback, word highlight, approvals and receipts |
-| Provider routes | `openmontage-provider-routes`, `ai33-tts` | Exact AI33 clone voice IDs, sample-first plan validation, failure handling |
+| Backlot | Production narration workbench | Per-line AI33 generation, full-track playback, word highlight, transcript review |
+| Provider routes | `openmontage-provider-routes`, `ai33-tts` | Exact AI33 clone voice IDs, exact per-line plan validation, failure handling |
 | Meta | `skills/meta/voice-performance-director.md` | Optional per-line delivery |
 | Meta | `skills/meta/reviewer.md` | Self-review before checkpoint |
 
@@ -34,7 +33,7 @@ the smallest affected lines and invalidate every dependent downstream review.
 ### Step 1: Confirm the independent production branch
 
 Record whether the user explicitly selected production narration. For a source-only
-film, stop here and hand the approved source script to scene planning; do not require
+film, stop here and hand the source script to scene planning; do not require
 an AI33 take, ASR evidence, or narration receipt. If the current manifest or schema
 makes these mandatory, report the implementation drift rather than generating paid
 media to satisfy it.
@@ -42,8 +41,8 @@ media to satisfy it.
 ### Step 2: Reconcile early Backlot preparation
 
 If Backlot has `metadata.prepared_in_backlot: true`, verify its `script_revision`
-against the Studio-approved `script` checkpoint artifact and receipt. Treat the
-prepared material as a candidate projection, not an approved production artifact.
+against the current Script checkpoint artifact and receipt. Treat the
+prepared material as a candidate projection, not a production artifact.
 Preserve each stable source-line ID and take folder when the source text is
 unchanged. If source text changed, create a new narration revision, preserve the
 line ID, and invalidate dependent takes; never bind an old take to new text or
@@ -87,18 +86,16 @@ clone voice ID from the live AI33 clone catalog and keep the exact returned
 `voice_id` and name. A missing or ambiguous match fails closed; never substitute
 another provider or clone, and never create a clone to satisfy a narration request.
 
-AI33 narration is sample-first under the user's standing premium-generation
-authorization. No budget, estimated-cost, spending, or per-batch paid-consent
-prompt is required. Studio validates and records the exact script/narration
-revision, exact clone voice ID and name, exact stable line IDs and count,
-reviewed sample, speed/settings, and output paths before Generate/Continue;
-there is no second paid dialog. Sample/editorial review and major voice-change
-approval remain human gates. A broad "go ahead" does not waive exact validation.
-Generate one request per selected line with its stable source-line ID through
-`tts_selector`. Keep the selected AI33 take and automatic post-generation local
-ASR word timings from `transcriber` in the line's Backlot take ledger. The local
-ASR transcript is review evidence for follow-along and captions; it never replaces
-approved source text.
+AI33 narration uses the user's standing premium-generation authorization. No
+budget, estimated-cost, spending, or per-batch paid-consent prompt is required.
+Before Generate, Studio validates and records the exact script/narration
+revision, exact clone voice ID and name, every selected stable line ID and its
+text digest, speed/settings, and output paths. There is no reviewed-sample or
+workflow approval gate. Generate one request per selected line with its stable
+source-line ID through `tts_selector`. Keep the selected AI33 take and automatic
+post-generation local ASR word timings from `transcriber` in the line's Backlot
+take ledger. The local ASR transcript is review evidence for follow-along and
+captions; it never replaces source text.
 
 There is no silent substitution. An ambiguous or timed-out paid request stops the
 batch for deliberate reconciliation and has no automatic retry. Follow
@@ -107,10 +104,9 @@ batch for deliberate reconciliation and has no automatic retry. Follow
 ### Step 6: Set timings from the selected narration track
 
 When narration is selected, give each line `start_seconds` and `end_seconds` from
-its approved narration audio and local word-timed transcript. Lines play in order
-without overlap unless deliberately layered and stated in notes. These approved
-lines own the spoken timeline; scene planning references but does not silently
-alter it.
+its selected narration audio and local word-timed transcript. Lines play in order
+without overlap unless deliberately layered and stated in notes. These lines own
+the spoken timeline; scene planning references but does not silently alter it.
 
 ### Step 7: Review full-track playback in Backlot Studio
 
@@ -124,15 +120,14 @@ selected AI33 take and timed transcript, and highlighted words follow the audio.
 Write `projects/<project-id>/artifacts/narration_lines.json`, validate it against
 the registered schema, and save the readable, editable, versioned projection with
 `PUT /api/studio/<project-id>/documents/narration-lines`
-(`kind: "narration_lines"`). Show synchronized/draft/stale/approved state and the
+(`kind: "narration_lines"`). Show synchronized/draft/stale state and the
 revision and digest for both. Projection edits require explicit canonical apply,
 validation, and re-derivation; never create a parallel format or synchronize
 silently.
 
 Keep `narration_lines` inside its strict schema. A line carries no `take_id`,
-`asset_id`, or approval `status` field. Take provenance written into artifact
-metadata after approval changes the digest and reopens the gate; the asset handoff
-ledger is the source of truth for the take/asset join.
+`asset_id`, or approval `status` field. The Backlot take ledger is the source of
+truth for the take/asset join.
 
 ### Step 9: Verify Backlot Studio renders it
 
@@ -143,28 +138,24 @@ Backlot reads `projects/<project-id>/artifacts/narration_lines.json` or the
 checkpoint inline shape and report any missing projection behavior. Never create a
 parallel format.
 
-### Step 10: Studio gate
+### Step 10: Complete without a Narration gate
 
-Write `checkpoint_narration_lines.json` with `status: "awaiting_human"` and the
-canonical artifact. In Backlot Studio present the stable line count, selected AI33
-take and timed transcript coverage, projection and artifact digests, and exact
-generation-plan receipts under standing authorization. Provide the review link and end the turn. Chat never marks the gate
-approved.
-
-Studio approval appends an immutable receipt binding the project, stage, actor,
-timestamp, projection version/digest, canonical artifact digest, and review
-fingerprint. The assets handoff ledger binds to this digest, so a later explicitly
-applied edit reopens the narration gate and invalidates the handoff and every
-affected downstream stage. After approval, read current state once and hand off to
-production at `scene_plan`; do not repeat narration or apply an unchanged projection.
+Validate the canonical artifact and write `checkpoint_narration_lines.json` with
+`status: "completed"`, `human_approval_required: false`, and the canonical
+artifact. Confirm playback, transcript coverage, and exact generation-plan
+receipts in Narration as quality controls. No Narration approval receipt is
+created. A later explicitly applied edit invalidates the handoff and affected
+downstream work. Continue at `scene_plan`; do not repeat narration or apply an
+unchanged projection.
 
 ## Standing AI33 Generation Boundary
 
 AI33 narration uses the user's standing premium-generation authorization, recorded
 on 2026-12-20; no budget, estimated-cost, spending, or per-batch paid-consent prompt.
 Each batch still requires exact Backlot Studio generation-plan validation bound to
-revision, clone voice, stable line IDs, sample, settings, and outputs. Editorial
-sample review and major voice changes remain human gates. No provider/clone
+revision, clone voice, every selected stable line ID/text digest, settings, and
+outputs. Playback/transcript review and major voice changes follow normal editorial
+revision rules; neither creates a Narration workflow gate. No provider/clone
 substitution is allowed. Production audio enters only through the validated asset
 handoff, not direct synthesis into assets.
 
@@ -172,8 +163,8 @@ handoff, not direct synthesis into assets.
 
 Backlot's production narration workbench may prepare material before this stage only
 after explicit production-narration selection. Treat that work as candidate input:
-validate source text, stable line IDs, and script revision, then preserve the normal
-Studio gate for the canonical `narration_lines` artifact. AI33 takes live under
+validate source text, stable line IDs, and script revision, then complete the
+canonical `narration_lines` artifact through normal validation. AI33 takes live under
 `projects/<project-id>/narration_takes/<line-folder>/`; each line has an
 `index.json` holding its stable `line_id`, `selected_take_id`, and every take's
 `take_id`, file, sha256, mime, bytes, duration, synthetic provenance, and local
@@ -183,7 +174,7 @@ through the take routes, never by hand.
 A selected AI33 take is a candidate source, not a production asset. The asset stage
 copies each selected take under `assets/audio/` and records the line/take/scene
 join in its validated handoff ledger. Until that handoff exists, a narrated line is
-not satisfied for the assets gate.
+not ready for asset production.
 
 ## Quality Checklist
 
@@ -195,23 +186,23 @@ not satisfied for the assets gate.
 - [ ] No duplicate or silently renumbered stable line ID
 - [ ] Every selected narrated line has a selected AI33 take with automatic local ASR word timings
 - [ ] Full-track playback, line controls, seek, auto-advance, and synchronized source-text highlight verified when selected
-- [ ] Generation batches have exact Backlot Studio plan/receipt validation for revision, clone voice, stable line IDs, sample, settings, and outputs under standing authorization
+- [ ] Generation batches have exact Backlot Studio plan/receipt validation for revision, clone voice, every selected stable line ID/text digest, settings, and outputs under standing authorization
 - [ ] No take, asset, or approval-status field added to any line
 - [ ] `narration_lines` validates against its registered schema or schema drift is reported
 - [ ] Backlot Studio projection and Narration tab show the same lines, source language, text, takes, transcripts, and digest state
-- [ ] Checkpoint is `awaiting_human`; Studio review link is provided; turn ends at the gate
+- [ ] Checkpoint is `completed` without a Narration approval receipt
 
 ## Failure Handling
 
 | Situation | Action |
 |-----------|--------|
-| Production narration not selected | Skip paid generation, ASR, and narration gate; continue from the approved source script |
+| Production narration not selected | Skip paid generation and ASR; continue from the source script |
 | Artifact name unregistered | Register schema + `ARTIFACT_NAMES`, or report unvalidated storage |
 | Schema requires duplicate identities | Report settled-contract drift; preserve stable source-line identity rather than silently renumbering |
 | Narration tab or projection is empty | Fix artifact path, projection, or checkpoint inline shape; no parallel format |
-| User edits source text | Create a new narration revision under the stable line ID, invalidate dependent takes/downstream work, explicitly apply, and re-gate in Studio |
+| User edits source text | Create a new narration revision under the stable line ID, invalidate dependent takes/downstream work, and explicitly apply the canonical revision |
 | AI33 voice ID missing or ambiguous | Stop; do not pick another clone or provider |
 | Paid request ambiguous | Stop the batch for deliberate reconciliation and report; no automatic retry |
-| Selected take lacks timed transcript | Re-run local ASR for the selected take before the Studio gate |
-| Scene plan changes only visual grouping | Re-derive and re-gate scene plan/downstream work; preserve narration IDs, text, and timing |
-| Narration content or timing changes | Reopen narration and every affected downstream gate in Studio |
+| Selected take lacks timed transcript | Re-run local ASR for the selected take before relying on word timings |
+| Scene plan changes only visual grouping | Re-derive scene plan/downstream work; preserve narration IDs, text, and timing |
+| Narration content or timing changes | Revise narration and every affected downstream stage |

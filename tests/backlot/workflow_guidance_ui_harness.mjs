@@ -188,10 +188,12 @@ const stage = (name, status = "pending", extra = {}) => ({
   name,
   label: name.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase()),
   status,
-  gate: !["research", "edit", "compose"].includes(name),
-  gated: !["research", "edit", "compose"].includes(name),
-  approved: status === "completed",
-  approval_status: status === "completed" ? (extra.gate === false ? "not_required" : "approved") : "pending",
+  gate: ["script", "compose"].includes(name),
+  gated: ["script", "compose"].includes(name),
+  approved: status === "completed" && ["script", "compose"].includes(name),
+  approval_status: ["script", "compose"].includes(name)
+    ? status === "completed" ? "approved" : "pending"
+    : "not_required",
   awaiting_human: status === "awaiting_human",
   awaiting_review: status === "awaiting_human",
   produces: [],
@@ -205,24 +207,23 @@ async function studioHarness() {
   const { document, elements } = makeDocument(ids);
   let current = {
     stages: [
-      stage("research", "completed", { gate: false, gated: false, half: "setup" }),
-      stage("proposal", "awaiting_human", {
-        half: "setup",
+      stage("research", "completed", { gate: false, gated: false }),
+      stage("proposal", "completed", {
         artifacts: [{ name: "proposal_packet", label: "Proposal packet", available: true, title: "Flood map" }],
         documents: [{ doc_id: "proposal", title: "Proposal", kind: "proposal", latest_version: 2 }],
       }),
-      stage("script", "pending", { half: "setup" }),
-      stage("narration_lines", "pending", { optional: true, half: "production" }),
-      stage("scene_plan", "pending", { half: "production" }),
-      stage("assets", "pending", { half: "production" }),
-      stage("edit", "pending", { gate: false, gated: false, half: "production" }),
-      stage("compose", "pending", { gate: false, gated: false, half: "production" }),
-      stage("publish", "pending", { half: "production" }),
+      stage("script", "pending"),
+      stage("narration_lines", "pending", { optional: true }),
+      stage("scene_plan", "pending"),
+      stage("assets", "pending"),
+      stage("edit", "pending", { gate: false, gated: false }),
+      stage("compose", "pending", { gate: true, gated: true }),
+      stage("publish", "pending", { gate: false, gated: false }),
     ],
     progress: { pipeline_type: "openmontage-studio", pipeline_label: "OpenMontage Studio", active_stage: "proposal", next_action: "Review proposal", setup_documents: [{ doc_id: "proposal", title: "Proposal", latest_version: 1 }] },
     documents: [{ doc_id: "proposal", title: "Proposal", kind: "proposal", latest_version: 2, updated_at: "2026-12-18T00:00:00Z" }],
     channel_profile: { name: "Channel" }, competitors: [], gate_log: [],
-    pending_review: { stage: "proposal", review_fingerprint: "review", render_runtime: null, candidate_runtime: "hyperframes", runtime_options: ["hyperframes", "ffmpeg"] },
+    pending_review: null,
     narration: { found: false, lines: [] },
   };
   const requests = [];
@@ -263,7 +264,7 @@ async function studioHarness() {
   context.globalThis = context;
   vm.createContext(context);
   const source = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
-    .replace('import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";', "");
+    .replace(/import \{[^}]+\} from "\/ui\/lib\.js";/, "");
   vm.runInContext(`${libSource}\n${source}\n;globalThis.__workflowTest = { render, switchTab, applyAggregate, openStudioDoc, loadDoc, loadBoard, renderNarration, boot, getState: () => ({ snapshot, boardState, activeDoc, activeDocId, tab }) , setDocument: (doc) => { activeDoc = doc; activeDocId = doc.doc_id; docDraft = doc.source; docDirty = false; tab = "documents"; }, setDirty: (value) => { docDraft = value == null ? activeDoc.source : value; docDirty = value != null; }, setTab: (value) => { tab = value; } };`, context, { filename: "studio.js" });
   await flush();
   const api = context.__workflowTest;
@@ -271,16 +272,19 @@ async function studioHarness() {
     current = next;
     api.applyAggregate(structuredClone(next));
     await api.loadBoard();
-    api.setTab("overview");
+    api.setTab("progress");
     api.render();
   };
   const button = (label) => elements.view.querySelectorAll("button").find((node) => node.textContent === label);
 
-  assert.equal(elements.view.querySelectorAll("[data-setup-evidence], [data-setup-context], .studio-setup-disclosure").length, 0, "Workflow still renders a setup evidence panel");
+  await show(current);
+  assert.equal(elements.view.querySelectorAll("[data-setup-evidence], [data-setup-context], .studio-setup-disclosure").length, 0, "Progress still renders a setup evidence panel");
   assert.doesNotMatch(elements.view.textContent, /Generated setup artifacts|Setup artifact details|View setup evidence|Project context/, "first-time Workflow still exposes setup evidence copy");
   assert(elements.view.querySelector(".studio-next"), "Workflow next action is missing");
-  assert(elements.view.querySelectorAll(".studio-artifact-details").some((node) => node.textContent.includes("Proposal packet")), "stage artifact projection was removed with the setup panel");
-  assert(["Workflow", "Documents", "Narration"].every((label) => elements.tabs.querySelectorAll("button").some((node) => node.textContent === label)), "Workflow, Documents, or optional Narration navigation is missing");
+  assert(elements.view.querySelectorAll("button").some((node) => /Open document/.test(node.textContent)), "stage document links were removed with the setup panel");
+  assert.equal(elements.view.querySelectorAll(".studio-artifact-details").length, 0, "Progress still exposes technical artifact projections");
+  assert(["Progress", "Documents", "Narration"].every((label) => elements.tabs.querySelectorAll("button").some((node) => node.textContent === label)), "Progress, Documents, or optional Narration navigation is missing");
+  assert(!elements.tabs.querySelectorAll("button").some((node) => node.textContent === "Workflow"), "removed Workflow tab is still visible");
   api.switchTab("documents");
   api.render();
   assert(elements.view.querySelector(".studio-docside"), "first-time document workspace is missing");
@@ -288,64 +292,46 @@ async function studioHarness() {
   assert(elements.view.querySelectorAll("button").some((node) => node.textContent === "Create"), "setup document creation controls are missing");
   assert.equal(elements.view.querySelector(".studio-doclist").childNodes.filter((node) => node.nodeType === 3 && node.textContent === "null").length, 0, "setup Documents list contains a standalone null");
   assert.equal(elements.view.querySelectorAll("[data-setup-evidence], [data-setup-context], .studio-setup-disclosure").length, 0, "setup evidence panel leaked into Documents");
-  api.switchTab("overview");
+  api.switchTab("progress");
   api.render();
 
-  const decision = elements.view.querySelector(".studio-decision");
-  assert(decision, "proposal review did not render");
-  assert.match(decision.textContent, /Approval locks your choice/i, "runtime approval lacks an explicit lock explanation");
-  const picker = decision.querySelector('[aria-label="Renderer for proposal approval"]');
-  const approve = () => button("Approve proposal");
-  assert(approve().disabled, "proposal approval is enabled before explicit renderer selection");
-  picker.value = "hyperframes";
-  picker.dispatch("change");
-  assert(!approve().disabled, "proposal approval did not enable after explicit renderer selection");
-  const before = requests.filter((request) => String(request.url).endsWith("/decision")).length;
-  context.confirmResponse = false;
-  approve().dispatch("click");
-  await flush();
-  assert.equal(requests.filter((request) => String(request.url).endsWith("/decision")).length, before, "runtime approval skipped confirmation");
-  assert(context.confirmations.at(-1).includes("HyperFrames"), "confirmation does not name the selected runtime");
-  assert(context.confirmations.at(-1).includes("locked"), "confirmation does not explain the runtime lock");
-  context.confirmResponse = true;
-  approve().dispatch("click");
-  await flush();
-  await flush();
-  await flush();
-  assert.equal(requests.filter((request) => String(request.url).endsWith("/decision")).length, before + 1, "confirmed runtime approval did not submit exactly once");
+  assert(!button("Approve proposal") && !button("Approve stage") && !button("Approve finished video for export"), "ungated Proposal still exposes an approval action");
+  assert.equal(elements.view.querySelectorAll(".studio-notes").length, 0, "ungated Proposal still renders a review note");
+  assert(elements.view.querySelector(".studio-export-panel"), "local export panel is missing");
+  assert(elements.view.querySelectorAll("button").some((node) => /Open document/.test(node.textContent)), "stage buttons do not open documents directly");
 
   const production = structuredClone(api.getState().snapshot);
   production.pending_review = null;
   production.progress.active_stage = "compose";
-  production.progress.next_action = "Next: approve narration lines";
+  production.progress.next_action = "Next: inspect the finished video";
   for (const item of production.stages) {
-    if (["research", "proposal", "script"].includes(item.name)) Object.assign(item, { status: "completed", approved: true, approval_status: "approved", awaiting_human: false, awaiting_review: false });
+    if (["research", "proposal"].includes(item.name)) Object.assign(item, { status: "completed", approved: true, approval_status: "not_required", awaiting_human: false, awaiting_review: false });
+    if (item.name === "script") Object.assign(item, { status: "completed", approved: true, approval_status: "approved", awaiting_human: false, awaiting_review: false });
     if (item.name === "narration_lines") Object.assign(item, { status: "completed", approval_status: "not_selected", approved: false, awaiting_human: false, awaiting_review: false });
-    if (["scene_plan", "assets"].includes(item.name)) Object.assign(item, { status: "completed", approved: true, approval_status: "approved" });
-    if (item.name === "edit") Object.assign(item, { status: "completed", approved: true, approval_status: "not_required" });
+    if (["scene_plan", "assets", "edit"].includes(item.name)) Object.assign(item, { status: "completed", approved: true, approval_status: "not_required" });
     if (item.name === "compose") Object.assign(item, { status: "in_progress", approved: false, approval_status: "pending" });
   }
   await show(production);
-  assert.match(elements.view.querySelector(".studio-next").textContent, /compose/i, `next-step continuity repeated stale optional narration guidance: ${elements.view.querySelector(".studio-next").textContent}`);
+  assert.match(elements.view.querySelector(".studio-next").textContent, /finished video|compose/i, `next-step continuity repeated stale optional narration guidance: ${elements.view.querySelector(".studio-next").textContent}`);
   assert.doesNotMatch(elements.view.querySelector(".studio-next").textContent, /narration/i, "next-step continuity did not use the actual active stage");
   assert.equal(elements.view.querySelectorAll("[data-setup-evidence], [data-setup-context], .studio-setup-disclosure").length, 0, "production Workflow still renders a setup evidence panel");
   assert.doesNotMatch(elements.view.textContent, /Generated setup artifacts|Setup artifact details|View setup evidence|Project context/, "production Workflow still exposes setup evidence copy");
   assert(elements.view.querySelector(".studio-next"), "production Workflow next action is missing");
-  assert(!elements.tabs.querySelectorAll("button").some((node) => ["Channel", "Competitors"].includes(node.textContent)), "setup editing tabs remain visible during production");
+  assert(["Channel", "Competitors"].every((label) => elements.tabs.querySelectorAll("button").some((node) => node.textContent === label)), "continuous workflow hides Channel or Competitors after early stages");
   api.switchTab("documents");
   api.render();
-  assert.equal(elements.view.querySelectorAll("button").some((node) => node.textContent === "Create"), false, "setup document creation remains visible in production");
+  assert(elements.view.querySelectorAll("button").some((node) => node.textContent === "Create"), "continuous workflow removes document creation after early stages");
   assert(elements.view.querySelector(".studio-docside"), "production document workspace was hidden with setup controls");
   assert.doesNotMatch(elements.view.textContent, /Setup artifact details|Generated setup artifacts|Project context/, "Documents sidebar still duplicates setup evidence");
   assert.equal(elements.view.querySelectorAll("[data-setup-evidence], [data-setup-context], .studio-setup-disclosure").length, 0, "setup evidence panel leaked into Documents");
   assert(elements.view.querySelectorAll(".studio-doc").some((node) => node.textContent.includes("Proposal")), "real document list is missing");
   assert.equal(elements.view.querySelector(".studio-doclist").childNodes.filter((node) => node.nodeType === 3 && node.textContent === "null").length, 0, "production Documents list contains a standalone null");
-  api.switchTab("overview");
+  api.switchTab("progress");
   api.render();
 
   const complete = structuredClone(production);
   complete.progress.active_stage = null;
-  complete.progress.next_action = "Every stage is complete. Review the published export.";
+  complete.progress.next_action = "Every stage is complete. Review the local export.";
   for (const item of complete.stages) {
     if (item.approval_status !== "not_selected") Object.assign(item, { status: "completed", awaiting_human: false, awaiting_review: false });
   }
@@ -365,8 +351,7 @@ async function studioHarness() {
   assert.equal(canonicalPanel.tagName, "DETAILS", "canonical Apply is no longer an advanced disclosure");
   assert.equal(canonicalPanel.hasAttribute("open"), false, "canonical Apply is expanded by default");
   assert.doesNotMatch(canonicalPanel.textContent, /reopens this gate/i, "automatic apply copy falsely says approval is normally required");
-  assert.match(canonicalPanel.textContent, /automatic stage/i, "automatic apply consequence is not explained");
-  assert.match(canonicalPanel.textContent, /awaiting review|recovery/i, "automatic apply does not warn about the current backend recovery state");
+  assert.match(canonicalPanel.textContent, /without an approval gate/i, "ungated apply consequence is not explained");
   const applyButton = elements.view.querySelectorAll("button").find((node) => node.textContent === "Validate + apply structured JSON");
   const canonicalEditor = elements.view.querySelector("#canonicalArtifactEditor");
   const validCanonicalJSON = canonicalEditor.value;
@@ -381,8 +366,8 @@ async function studioHarness() {
   const applyRequests = requests.filter((request) => String(request.url).endsWith("/apply")).length;
   applyButton.dispatch("click");
   await flush();
-  assert.equal(requests.filter((request) => String(request.url).endsWith("/apply")).length, applyRequests, "automatic apply skipped its recovery warning");
-  assert.match(context.confirmations.at(-1), /automatic|awaiting review|agent/i, "automatic apply warning does not explain the recovery path");
+  assert.equal(requests.filter((request) => String(request.url).endsWith("/apply")).length, applyRequests, "ungated apply skipped its revision warning");
+  assert.match(context.confirmations.at(-1), /without an approval gate|dependent work/i, "ungated apply warning does not explain revision consequences");
   context.confirmResponse = true;
 
   const gatedDoc = { ...automaticDoc, doc_id: "script", title: "Script", kind: "script", canonical_stage: "script", canonical_artifact: { name: "script", sha256: "c".repeat(64), artifact: { version: "1.0" } } };
@@ -411,33 +396,36 @@ async function studioHarness() {
 
   const legacy = structuredClone(production);
   delete legacy.progress;
-  legacy.stages = legacy.stages.map(({ half, approval_status, ...item }) => item);
+  legacy.stages = legacy.stages.map(({ approval_status, ...item }) => item);
   await show(legacy);
-  assert(elements.view.textContent.includes("Workflow overview"), "legacy board fallback stopped rendering");
+  assert(elements.view.textContent.includes("Production progress"), "legacy board fallback stopped rendering");
   assert.equal(elements.view.querySelectorAll("[data-setup-evidence], [data-setup-context], .studio-setup-disclosure").length, 0, "legacy board fallback still renders a setup evidence panel");
   assert.doesNotMatch(elements.view.textContent, /Generated setup artifacts|Setup artifact details|View setup evidence|Project context/, "legacy board fallback still exposes setup evidence copy");
 
   const sourceOnly = structuredClone(production);
   sourceOnly.progress.active_stage = "narration_lines";
-  sourceOnly.pending_review = { stage: "narration_lines", review_fingerprint: "stale-review" };
+  sourceOnly.pending_review = null;
   for (const item of sourceOnly.stages) {
-    if (["research", "proposal", "script"].includes(item.name)) {
+    if (["research", "proposal"].includes(item.name)) {
+      Object.assign(item, { status: "completed", approved: true, approval_status: "not_required", awaiting_human: false, awaiting_review: false });
+    }
+    if (item.name === "script") {
       Object.assign(item, { status: "completed", approved: true, approval_status: "approved", awaiting_human: false, awaiting_review: false });
     }
     if (["scene_plan", "assets", "edit", "compose", "publish"].includes(item.name)) {
-      Object.assign(item, { status: "pending", approved: false, approval_status: "pending", awaiting_human: false, awaiting_review: false });
+      Object.assign(item, { status: "pending", approved: false, approval_status: ["compose"].includes(item.name) ? "pending" : "not_required", awaiting_human: false, awaiting_review: false });
     }
     if (item.name === "narration_lines") {
       Object.assign(item, {
-        status: "awaiting_human", optional_branch: "not_selected", approval_status: "not_selected",
-        approved: false, awaiting_human: true, awaiting_review: true,
+        status: "pending", optional_branch: "not_selected", approval_status: "not_selected",
+        approved: false, awaiting_human: false, awaiting_review: false,
       });
     }
   }
   await show(sourceOnly);
   assert.match(elements.view.querySelector(".studio-next").textContent, /scene plan/i, "source-only narration remains the next required stage");
   assert.doesNotMatch(elements.view.querySelector(".studio-next").textContent, /narration/i, "source-only narration appears in next-action guidance");
-  assert(!elements.view.querySelector(".studio-decision"), "source-only narration exposes an approval panel");
+  assert(!button("Approve finished video for export") && elements.view.querySelectorAll(".studio-notes").length === 0, "source-only narration exposes an approval panel");
   assert.doesNotMatch(elements.view.textContent, /Review gate · Narration/);
   const inactiveNarrationTab = elements.tabs.querySelectorAll("button").find((node) => node.textContent === "Narration");
   assert(inactiveNarrationTab, "source-only film hides the Narration tab");
@@ -455,14 +443,15 @@ async function studioHarness() {
   const inactivePanel = elements.view.querySelector("[data-narration-inactive]");
   assert(inactivePanel, "source-only Narration tab does not render an inactive panel");
   assert.match(inactivePanel.textContent, /Production narration was not selected for this film/);
-  assert.match(inactivePanel.textContent, /Translation, AI33 generation, ASR, and approval are inactive/);
-  assert.deepEqual(inactivePanel.querySelectorAll("button").map((node) => node.textContent), ["Back to Workflow"], "source-only inactive panel exposes production or paid controls");
+  assert.match(inactivePanel.textContent, /Translation, AI33 generation, and ASR are inactive/);
+  assert.match(inactivePanel.textContent, /Narration script remains available in Documents/);
+  assert.deepEqual(inactivePanel.querySelectorAll("button").map((node) => node.textContent), ["Back to Progress"], "source-only inactive panel exposes production or paid controls");
   assert.equal(inactivePanel.querySelectorAll("input, select, textarea, table, [contenteditable]").length, 0, "source-only inactive panel exposes narration workbench fields");
   assert.doesNotMatch(elements.view.textContent, /Open production narration workbench|Select production narration|prepare lines|Record|Re-record|Generate AI33|AI33 clone voice|Approve proposal|Approve stage|Request changes/);
   assert.equal(requests.filter((request) => String(request.url).includes("/narration")).length, narrationRequestsBeforeInactiveNavigation, "source-only Narration navigation requested narration data or a voice catalog");
   inactivePanel.querySelector("button").dispatch("click");
-  assert.equal(api.getState().tab, "overview", "Back to Workflow did not return to Workflow");
-  assert.equal(context.location.hash, "", "Back to Workflow left a stale Narration hash");
+  assert.equal(api.getState().tab, "progress", "Back to Progress did not return to Progress");
+  assert.equal(context.location.hash, "#progress", "Back to Progress left a stale Narration hash");
 
   const directNavigationRequests = requests.length;
   context.location.hash = "#narration";
@@ -531,19 +520,20 @@ async function boardHarness() {
   assert(drawer.querySelector(".drawer-artifact-summary"), "readable artifact summary missing");
   assert.match(drawer.textContent, /review in studio/i, "artifact drawer lacks a readable next action");
   const proposal = { ...current, stages: [
-    { name: "proposal", status: "awaiting_human", gated: true, produces: ["proposal_packet"] },
+    { name: "proposal", status: "awaiting_human", gated: false, produces: ["proposal_packet"] },
     { name: "script", status: "pending", gated: true, produces: ["script"] },
   ], artifacts: { proposal_packet: { selected_concept: {}, production_plan: {}, concept_options: [] } } };
   api.setState(proposal);
   const proposalReview = api.renderApprovalReview(api.getState());
-  assert.match(proposalReview.textContent, /Review the proposal here, then open Studio to record the decision/i, "proposal next step is not surfaced");
-  assert.match(proposalReview.querySelector(".approval-review-foot").textContent, /Complete the proposal review in Studio/i, "proposal completion guidance is not surfaced once");
-  assert.doesNotMatch(proposalReview.textContent, /choose (a )?render runtime|one more confirmation/i, "Board invents runtime controls absent from its payload");
+  assert.match(proposalReview.textContent, /agent recovery|automatic/i, "legacy ungated proposal checkpoint lacks recovery guidance");
+  assert.doesNotMatch(proposalReview.textContent, /pending approval|record the decision/i, "legacy ungated proposal is presented as a human gate");
+  assert.match(proposalReview.querySelector(".approval-review-foot").textContent, /ask the agent|restore the automatic checkpoint/i, "legacy ungated proposal lacks recovery guidance");
+  assert.doesNotMatch(proposalReview.querySelector(".approval-review-foot").textContent, /after approval|record the decision/i, "legacy ungated proposal exposes decision guidance");
   const proposalOnlyDrawer = api.renderDrawer(api.getState());
   assert.equal(proposalOnlyDrawer.classList.contains("drawer-wide"), false, "proposal-only drawer changed layout without decision_log");
   assert.equal(proposalOnlyDrawer.querySelector(".drawer-actions"), null, "proposal-only drawer gained decision_log actions");
   const proposalOnlyLink = proposalOnlyDrawer.querySelector(".drawer-studio-link");
-  assert.equal(proposalOnlyLink?.textContent, "Review in Studio", "proposal-only drawer lost its existing Studio action");
+  assert.equal(proposalOnlyLink?.textContent, "Open in Studio", "proposal-only drawer lost its Studio action");
   assert.equal(proposalOnlyLink?.parentNode, proposalOnlyDrawer.querySelector(".drawer-body"), "proposal-only Studio action moved into decision_log footer");
 
   const automatic = { ...current, stages: [
@@ -578,7 +568,7 @@ async function boardHarness() {
     pipeline: { pipeline_type: "openmontage-studio", stages: [] },
     stages: [
       { name: "research", status: "completed", gated: false, produces: ["research_brief"], review: { decision: "PASS", critical: 0, suggestions: 0, nitpicks: 0 }, partial_progress: { step: "research reviewed and complete; proposal not started pending explicit render-runtime choice" } },
-      { name: "proposal", status: "pending", gated: true, produces: ["proposal_packet"] },
+      { name: "proposal", status: "pending", gated: false, produces: ["proposal_packet"] },
       { name: "script", status: "pending", gated: true, produces: ["script"] },
     ],
     artifacts: { research_brief: {
@@ -605,14 +595,14 @@ async function boardHarness() {
   assert.match(landing.textContent, /2story angles/);
   assert.match(landing.textContent, /Follow One Inch Across One Acre/);
   assert.match(landing.textContent, /Next: prepare the proposal/);
-  assert.match(landing.textContent, /paste it into Kilo chat/i);
-  assert.match(landing.textContent, /stop at Studio review/i);
+  assert.match(landing.textContent, /paste it into the same Kilo conversation/i);
+  assert.match(landing.textContent, /complete it without an approval gate, then continue at Script/i);
   const layoutChildren = landing.querySelector(".research-layout").childNodes;
   assert.equal(layoutChildren[0].className, "research-next", "primary action is not first in mobile DOM order");
   assert.equal(layoutChildren[1].className, "research-evidence", "research evidence should follow the action on mobile");
   const actionChildren = landing.querySelector(".research-next").childNodes;
   const copyIndex = actionChildren.findIndex((node) => node.textContent === "Copy proposal prompt");
-  const guidanceIndex = actionChildren.findIndex((node) => /paste it into Kilo chat/i.test(node.textContent));
+  const guidanceIndex = actionChildren.findIndex((node) => /paste it into the same Kilo conversation/i.test(node.textContent));
   assert(copyIndex >= 0 && guidanceIndex >= 0 && copyIndex < guidanceIndex, "copy action should precede longer guidance");
   const nextText = landing.querySelector(".research-next").visibleTextContent;
   assert(!nextText.includes("How one storm moves across a residential street"), "topic is duplicated in the action panel");
@@ -625,16 +615,19 @@ async function boardHarness() {
   assert.equal(promptDisclosure.querySelector("summary").textContent, "Show prompt");
   const prompt = landing.querySelector(".research-prompt");
   assert(prompt, "selectable proposal prompt fallback is missing");
-  assert.match(prompt.textContent, /\/openmontage-video-setup/);
+  assert.match(prompt.textContent, /\/openmontage-video Resume/);
   assert.match(prompt.textContent, /one-storm-one-street/);
-  assert.match(prompt.textContent, /proposal stage only/);
+  assert.match(prompt.textContent, /at the proposal stage/);
+  assert.doesNotMatch(prompt.textContent, /proposal stage only|\/openmontage-video-setup/);
   assert.match(prompt.textContent, /existing research brief and research/i);
   assert.match(prompt.textContent, /Remotion and HyperFrames/);
   assert.match(prompt.textContent, /recommendation/);
-  assert.match(prompt.textContent, /Do not run paid actions or approve any stage/);
+  assert.match(prompt.textContent, /record the person's explicit runtime choice/i);
+  assert.match(prompt.textContent, /Proposal is ungated/);
+  assert.match(prompt.textContent, /Do not run paid actions before their exact plans are validated/);
   const studioLink = landing.querySelectorAll("a").find((node) => node.getAttribute("href") === "/studio/one-storm-one-street");
   assert(studioLink, "working Studio workflow link is missing");
-  assert.equal(studioLink.textContent, "Open Studio workflow");
+  assert.equal(studioLink.textContent, "Open Studio");
   const copyButton = landing.querySelectorAll("button").find((node) => node.textContent === "Copy proposal prompt");
   assert(copyButton, "Copy proposal prompt action is missing");
   const copied = [];
@@ -687,7 +680,7 @@ async function boardHarness() {
     pipeline: { pipeline_type: "openmontage-studio", stages: [] },
     stages: [
       { name: "research", status: "completed", gated: false, produces: ["research_brief"] },
-      { name: "proposal", status: "awaiting_human", gated: true, human_approved: false, produces: ["proposal_packet", "decision_log"], versions: 2, timestamp: "2026-12-18T15:10:36Z" },
+      { name: "proposal", status: "in_progress", gated: false, produces: ["proposal_packet", "decision_log"], versions: 2, timestamp: "2026-12-18T15:10:36Z" },
       { name: "script", status: "pending", gated: true, produces: ["script"] },
     ],
     artifacts: {
@@ -698,7 +691,7 @@ async function boardHarness() {
           { id: "c2", title: "The Street Is a Fast Lane", hook: "Follow rain from roof to drain.", visual_approach: "Follow one conceptual street section from rooftop to receiving stream.", target_audience: "Local residents", target_duration_seconds: 60, key_points: ["Roofs reduce infiltration.", "Inlets connect streets to sewers."], core_message: "The street is connected infrastructure.", cta: "Trace the visible path near your home.", tone: "guided and practical", grounded_in: ["USGS infiltration factors"], why_this_works: "A continuous route makes the mechanism visible." },
           { id: "c3", title: "Outside the Line on the Map", hook: "Flood risk does not stop at a map boundary.", visual_approach: "Replace the binary map boundary with three preparedness panels.", target_audience: "Residents outside mapped high-risk areas", target_duration_seconds: 60, key_points: ["Flood claims occur outside high-risk areas.", "Never enter floodwater."], core_message: "Preparedness matters beyond mapped zones.", cta: "Review local flood information.", tone: "direct and reassuring", grounded_in: ["FEMA claims guidance"], why_this_works: "The claims average challenges a specific misconception." },
         ],
-        selected_concept: { concept_id: "c2", rationale: "Agent recommendation only; the person must approve, change, or replace it during Studio review." },
+        selected_concept: { concept_id: "c2", rationale: "Agent recommendation for the editable proposal; the person can change or replace it through canonical apply." },
         production_plan: {
           pipeline: "openmontage-studio",
           playbook: "minimalist-diagram",
@@ -761,9 +754,10 @@ async function boardHarness() {
     else assert(row.visibleTextContent.includes(decision.options_considered[0].label), `selected option label missing from compact summary: ${decision.subject}`);
     assert.match(row.querySelector(".approval-decision-state").textContent, decision.selected === "pending" ? /pending/i : decision.user_approved ? /approved/i : /selected/i, `decision state is misleading: ${decision.subject}`);
   }
-  assert.match(proposalSummary.textContent, /recommendation.*pending|pending.*recommendation/i, "pending concept recommendation is presented as approved");
+  assert.match(proposalSummary.textContent, /Editable proposal · ungated/i, "editable proposal is presented as an approval gate");
+  assert.match(proposalSummary.textContent, /Recommended/i, "unrecorded concept recommendation is presented as selected");
   assert.match(proposalSummary.textContent, /HyperFrames/i, "runtime supporting information is missing");
-  assert.match(proposalSummary.textContent, /not selected|pending/i, "runtime candidate is presented as a confirmed selection");
+  assert.match(proposalSummary.textContent, /Recommended · HyperFrames/i, "runtime candidate is presented as a confirmed selection");
   assert.match(proposalSummary.textContent, /estimated cost/i, "cost supporting information is missing");
   assert.match(proposalSummary.textContent, /revision 3/i, "actual proposal revision is missing");
   assert.match(proposalSummary.textContent, /limited available memory/i, "relevant runtime warning is missing");
@@ -797,8 +791,8 @@ async function boardHarness() {
   api.setState(fullProposal, "proposal");
   const drawerLinks = fullDrawer.querySelectorAll("a").filter((node) => node.getAttribute("href") === "/studio/one-storm-one-street");
   assert.equal(drawerLinks.length, 1, "drawer duplicates Studio links instead of one Review in Studio action");
-  assert.equal(drawerLinks[0].textContent, "Review in Studio");
-  assert.equal(drawerLinks[0].parentNode, fullDrawer.querySelector(".drawer-actions"), "Review in Studio is outside the sticky action region");
+  assert.equal(drawerLinks[0].textContent, "Open in Studio");
+  assert.equal(drawerLinks[0].parentNode, fullDrawer.querySelector(".drawer-actions"), "Open in Studio is outside the sticky action region");
   assert.match(boardCssSource, /\.drawer\.drawer-wide\s*\{[^}]*width:\s*min\(1100px,\s*100%\)/s, "decision_log drawer has no 1100px responsive width contract");
   assert.match(boardCssSource, /\.drawer\.drawer-wide\s+\.drawer-body\s*\{[^}]*max-height:\s*min\(70vh,\s*52rem\)[^}]*overflow-y:\s*auto/s, "decision_log drawer has no bounded internal scroll contract");
   assert.match(boardCssSource, /\.drawer\.drawer-wide\s+\.drawer-head\s*\{[^}]*position:\s*sticky/s, "decision_log drawer header is not sticky");
@@ -813,16 +807,16 @@ async function boardHarness() {
   assert.equal(closeButton.getAttribute("aria-label"), "Close proposal drawer");
 
   const fullOverview = api.renderApprovalReview(api.getState());
-  const overviewProposal = fullOverview.querySelector('[data-artifact="proposal_packet"]');
-  assert.match(overviewProposal.textContent, /Recommended · pending/i, "overview presents the pending recommendation as selected or approved");
-  assert.match(overviewProposal.textContent, /The Street Is a Fast Lane/, "overview omits the readable recommended concept");
-  assert(overviewProposal.textContent.includes(fullProposal.artifacts.proposal_packet.selected_concept.rationale), "overview truncates the recommendation rationale");
-  assert.doesNotMatch(overviewProposal.textContent, /SELECTED|Item \d+/, "overview retains generic or confirmed recommendation labels");
-  assert.match(overviewProposal.textContent, /hyperframes · recommended, pending/i, "overview presents the runtime candidate as confirmed");
+  assert.equal(fullOverview, null, "ungated proposal renders an approval overview");
+  assert.match(proposalSummary.textContent, /Editable proposal · ungated/i, "drawer presents proposal as an approval gate");
+  assert.match(proposalSummary.textContent, /The Street Is a Fast Lane/, "drawer omits the readable recommended concept");
+  assert(proposalSummary.textContent.includes(fullProposal.artifacts.proposal_packet.selected_concept.rationale), "drawer truncates the recommendation rationale");
+  assert.doesNotMatch(proposalSummary.querySelector('.artifact-approval-state').textContent, /Approved|Item \d+/, "drawer retains confirmed approval labels");
+  assert.match(proposalSummary.textContent, /Recommended · HyperFrames/i, "drawer presents the runtime candidate as confirmed");
 
   api.setState(fullProposal, null);
   api.render();
-  const openFullArtifact = elements.app.querySelector('[data-drawer-open="proposal"]');
+  const openFullArtifact = [...elements.app.querySelectorAll(".stage")].find((node) => node.getAttribute("data-stage-name") === "proposal");
   openFullArtifact.focus();
   openFullArtifact.dispatch("click");
   const renderedClose = elements.app.querySelector("button.drawer-close");
@@ -830,13 +824,15 @@ async function boardHarness() {
   assert.equal(elements.app.querySelector(".drawer").scrolledIntoView, true, "opening the full drawer did not keep it in view");
   renderedClose.dispatch("click");
   assert.equal(api.getSelection(), null, "Close button did not close the drawer");
-  const proposalTrigger = elements.app.querySelector('[data-drawer-open="proposal"]');
+  const proposalTrigger = [...elements.app.querySelectorAll(".stage")].find((node) => node.getAttribute("data-stage-name") === "proposal");
   assert.equal(document.activeElement, proposalTrigger, "closing the drawer did not restore focus to its trigger");
   proposalTrigger.focus();
   api.toggleDrawer("proposal");
   context.keydown({ key: "Escape" });
   assert.equal(api.getSelection(), null, "Escape did not close the full drawer");
-  assert.equal(document.activeElement, elements.app.querySelector('[data-drawer-open="proposal"]'), "Escape did not restore drawer focus");
+  const escapeReturnTrigger = [...elements.app.querySelectorAll(".stage")].find((node) => node.getAttribute("data-stage-name") === "proposal");
+  assert.equal(document.activeElement, escapeReturnTrigger, "Escape did not restore drawer focus");
+  assert.equal(escapeReturnTrigger.isConnected, true, "Escape restored focus to a disconnected trigger");
 
   api.toggleDrawer("proposal");
   elements.modal.classList.add("open");
@@ -859,74 +855,58 @@ async function boardHarness() {
   approvedProposal.artifacts.decision_log.decisions[0].selected = "c2";
   approvedProposal.artifacts.decision_log.decisions[0].user_approved = true;
   const receiptlessApprovedProposal = structuredClone(approvedProposal);
-  assert.equal(api.proposalApprovalState(receiptlessApprovedProposal.artifacts.proposal_packet, receiptlessApprovedProposal.stages[1]).approved, false, "receiptless completed proposal was treated as verified");
-  assert.equal(api.proposalApprovalState(receiptlessApprovedProposal.artifacts.proposal_packet, receiptlessApprovedProposal.stages[1]).label, "Proposal complete", "receiptless proposal did not use neutral completion copy");
+  const completedProposalState = api.proposalApprovalState(receiptlessApprovedProposal.artifacts.proposal_packet, receiptlessApprovedProposal.stages[1]);
+  assert.equal(completedProposalState.approved, false, "completed proposal was treated as an approval gate");
+  assert.equal(completedProposalState.currency, "complete", "completed proposal did not use ungated completion state");
+  assert.equal(completedProposalState.label, "Proposal complete · ungated", "completed proposal label is misleading");
   api.setState(receiptlessApprovedProposal, "proposal");
   const receiptlessDrawer = api.renderDrawer(api.getState());
-  assert.match(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"] .artifact-approval-state').textContent, /Proposal complete/, "receiptless drawer presented approval as verified");
-  assert.doesNotMatch(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"] .artifact-approval-state').textContent, /^Approved/, "receiptless drawer starts with Approved");
-  assert.match(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Check approval in Studio/, "receiptless drawer lacks neutral currency guidance");
-  assert.match(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Selected · currency unknown/, "recorded concept selection was mislabeled as a new pending recommendation");
-  assert.match(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Selected · hyperframes · currency unknown/i, "recorded runtime selection lost its distinct label");
-  assert.match(receiptlessDrawer.querySelector('[data-artifact="decision_log"]').querySelector(".approval-decision-state").textContent, /approved/i, "neutral proposal currency changed approved decision history");
+  assert.match(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"] .artifact-approval-state').textContent, /Proposal complete · ungated/, "completed drawer presented approval as a gate");
+  assert.match(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Continue in the same conversation at Script/, "completed proposal lacks continuation guidance");
+  assert.match(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Selected/, "recorded concept selection was not preserved");
+  assert.match(receiptlessDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Selected · hyperframes/i, "recorded runtime selection was not preserved");
 
   approvedProposal.stages[1].approval_status = "approved";
   approvedProposal.stages[1].approval_receipt = { receipt_id: "receipt-1", action: "approve", approved_fingerprint: "current" };
-  const verifiedApproval = api.proposalApprovalState(approvedProposal.artifacts.proposal_packet, approvedProposal.stages[1]);
-  assert.equal(verifiedApproval.approved, true, "verified aggregate and receipt were not acknowledged");
-  assert.equal(verifiedApproval.currency, "verified", "verified receipt did not establish approval currency");
-  assert.equal(verifiedApproval.label, "Approved", "verified proposal has incorrect approval copy");
-  delete approvedProposal.stages[1].human_approved;
+  const historicalApproval = api.proposalApprovalState(approvedProposal.artifacts.proposal_packet, approvedProposal.stages[1]);
+  assert.equal(historicalApproval.approved, false, "legacy Proposal receipt created a new gate");
+  assert.equal(historicalApproval.historicalApproval, true, "legacy Proposal receipt history was discarded");
   api.setState(approvedProposal, "proposal");
   const approvedDrawer = api.renderDrawer(api.getState());
-  assert.match(approvedDrawer.querySelector('[data-artifact="proposal_packet"] .artifact-approval-state').textContent, /^Approved/, "verified proposal is not distinguished from unknown currency");
+  assert.match(approvedDrawer.querySelector('[data-artifact="proposal_packet"] .artifact-approval-state').textContent, /^Proposal complete · ungated/, "legacy receipt changed proposal gate copy");
   assert.match(approvedDrawer.querySelector('[data-artifact="decision_log"]').querySelector(".approval-decision").textContent, /The Street Is a Fast Lane/, "approved decision does not resolve its selected option label");
-  assert.match(approvedDrawer.querySelector('[data-artifact="decision_log"]').querySelector(".approval-decision-state").textContent, /approved/i, "approved decision is still labelled pending");
 
-  for (const [name, approvalStatus, expectedLabel] of [
-    ["legacy", "legacy", "Proposal complete"],
-    ["stale", "stale", "Approval stale · Check approval in Studio"],
-  ]) {
+  for (const approvalStatus of ["legacy", "stale", "approved"]) {
     const proposalWithStatus = structuredClone(receiptlessApprovedProposal);
     proposalWithStatus.stages[1].approval_status = approvalStatus;
     const approval = api.proposalApprovalState(proposalWithStatus.artifacts.proposal_packet, proposalWithStatus.stages[1]);
-    assert.equal(approval.approved, false, `${name} proposal was treated as verified`);
-    assert.equal(approval.label, expectedLabel, `${name} proposal has misleading approval copy`);
-    api.setState(proposalWithStatus, "proposal");
-    const drawer = api.renderDrawer(api.getState());
-    assert.doesNotMatch(drawer.querySelector('[data-artifact="proposal_packet"] .artifact-approval-state').textContent, /^Approved/, `${name} drawer starts with Approved`);
-    assert.match(drawer.querySelector('[data-artifact="decision_log"]').querySelector(".approval-decision-state").textContent, /approved/i, `${name} proposal currency changed approved decision history`);
+    assert.equal(approval.approved, false, `${approvalStatus} proposal was treated as an approval gate`);
+    assert.equal(approval.label, "Proposal complete · ungated", `${approvalStatus} proposal has misleading approval copy`);
   }
 
   const pendingApproval = api.proposalApprovalState(fullProposal.artifacts.proposal_packet, fullProposal.stages[1]);
-  assert.equal(pendingApproval.approved, false, "actual pending proposal was treated as approved");
-  assert.equal(pendingApproval.currency, "pending", "actual pending proposal currency changed");
-  assert.equal(pendingApproval.label, "Pending approval", "actual pending proposal label changed");
+  assert.equal(pendingApproval.approved, false, "active proposal was treated as approved");
+  assert.equal(pendingApproval.currency, "editable", "active proposal currency changed");
+  assert.equal(pendingApproval.label, "Editable proposal · ungated", "active proposal label changed");
   const completedPendingProposal = structuredClone(fullProposal);
   completedPendingProposal.stages[1].status = "completed";
   completedPendingProposal.stages[1].human_approved = false;
   const completedPendingApproval = api.proposalApprovalState(completedPendingProposal.artifacts.proposal_packet, completedPendingProposal.stages[1]);
-  assert.equal(completedPendingApproval.label, "Proposal complete", "completed pending proposal lacked neutral completion copy");
+  assert.equal(completedPendingApproval.label, "Proposal complete · ungated", "completed proposal lacked ungated completion copy");
   api.setState(completedPendingProposal, "proposal");
   const completedPendingDrawer = api.renderDrawer(api.getState());
-  assert.match(completedPendingDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Recommended · currency unknown/, "completed pending proposal recommendation was presented as selected");
-  assert.match(completedPendingDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Recommended · hyperframes · currency unknown/i, "runtime candidate was presented as a confirmed selection");
+  assert.match(completedPendingDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Recommended/, "completed proposal recommendation was presented as selected");
+  assert.match(completedPendingDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Recommended · HyperFrames/i, "runtime candidate was presented as a confirmed selection");
 
   const statusOnlyApproval = structuredClone(receiptlessApprovedProposal);
   statusOnlyApproval.stages[1].approval_status = "approved";
-  assert.equal(api.proposalApprovalState(statusOnlyApproval.artifacts.proposal_packet, statusOnlyApproval.stages[1]).approved, false, "approved status without receipt evidence was treated as verified");
+  assert.equal(api.proposalApprovalState(statusOnlyApproval.artifacts.proposal_packet, statusOnlyApproval.stages[1]).approved, false, "approval status created a Proposal gate");
   const contradictoryApproval = structuredClone(approvedProposal);
   contradictoryApproval.stages[1].human_approved = false;
-  assert.equal(api.proposalApprovalState(contradictoryApproval.artifacts.proposal_packet, contradictoryApproval.stages[1]).approved, false, "explicitly unapproved checkpoint was treated as verified");
+  assert.equal(api.proposalApprovalState(contradictoryApproval.artifacts.proposal_packet, contradictoryApproval.stages[1]).approved, false, "legacy receipt created a Proposal gate");
   const wrongActionReceipt = structuredClone(approvedProposal);
   wrongActionReceipt.stages[1].approval_receipt.action = "request_changes";
-  assert.equal(api.proposalApprovalState(wrongActionReceipt.artifacts.proposal_packet, wrongActionReceipt.stages[1]).approved, false, "non-approval receipt was treated as verified");
-  const staleVerifiedReceipt = structuredClone(approvedProposal);
-  staleVerifiedReceipt.stages[1].approval_status = "stale";
-  assert.equal(api.proposalApprovalState(staleVerifiedReceipt.artifacts.proposal_packet, staleVerifiedReceipt.stages[1]).approved, false, "stale status with receipt was treated as verified");
-  const approvedWithChanges = structuredClone(approvedProposal);
-  approvedWithChanges.artifacts.proposal_packet.approval.status = "approved_with_changes";
-  assert.equal(api.proposalApprovalState(approvedWithChanges.artifacts.proposal_packet, approvedWithChanges.stages[1]).label, "Approved with changes", "verified feedback approval lost its label");
+  assert.equal(api.proposalApprovalState(wrongActionReceipt.artifacts.proposal_packet, wrongActionReceipt.stages[1]).approved, false, "receipt action created a Proposal gate");
 
   const nonStudioProposal = structuredClone(receiptlessApprovedProposal);
   nonStudioProposal.pipeline.pipeline_type = "documentary-montage";
@@ -945,7 +925,7 @@ async function boardHarness() {
   };
   api.setState(pendingSelectionMetadata, "proposal");
   const pendingSelectionDrawer = api.renderDrawer(api.getState());
-  assert.match(pendingSelectionDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Recommended · currency unknown/, "pending selection metadata was treated as a recorded concept selection");
+  assert.match(pendingSelectionDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Recommended/, "pending selection metadata was treated as a recorded concept selection");
   assert.doesNotMatch(pendingSelectionDrawer.querySelector('[data-artifact="proposal_packet"]').textContent, /Selected · hyperframes/i, "unselected runtime metadata was treated as a recorded runtime selection");
 
   const railOpenedProposal = structuredClone(fullProposal);
@@ -1031,7 +1011,8 @@ async function boardHarness() {
   verifiedProposal.stages[1].approval_receipt = { receipt_id: "receipt-1", action: "approve" };
   api.setState(verifiedProposal, null);
   api.render();
-  assert.match(elements.app.querySelector(".proposal-state").textContent, /Proposal approved/, "verified Studio receipt was not acknowledged");
+  assert.match(elements.app.querySelector(".proposal-state").textContent, /Proposal complete/, "legacy Proposal receipt was acknowledged as a current gate");
+  assert.doesNotMatch(elements.app.querySelector(".proposal-state").textContent, /Proposal approved|recorded Studio approval/, "legacy Proposal receipt created approval copy");
   return { ok: true };
 }
 
@@ -1041,7 +1022,7 @@ for (const [name, run] of [["studio", studioHarness], ["board", boardHarness]]) 
     await run();
     results.push({ name, ok: true });
   } catch (error) {
-    results.push({ name, ok: false, error: error.message });
+    results.push({ name, ok: false, error: error.message, stack: error.stack });
   }
 }
 console.log(JSON.stringify(results));

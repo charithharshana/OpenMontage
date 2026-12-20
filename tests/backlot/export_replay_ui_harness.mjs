@@ -153,21 +153,20 @@ async function studioHarness() {
   }];
   const current = {
     stages: [{
-      name: "publish", label: "Export / Metadata", status: "completed", gate: true, gated: true,
+      name: "compose", label: "Finished video", status: "completed", gate: true, gated: true,
       approved: true, approval_status: "approved", awaiting_human: false, awaiting_review: false,
-      produces: ["publish_log"], documents: [], half: "production",
+      produces: ["render_report", "final_review"], documents: [],
+      artifacts: [], approval_receipt: { receipt_id: "c".repeat(64), stage: "compose" },
+    }, {
+      name: "publish", label: "Export / Metadata", status: "completed", gate: false, gated: false,
+      approved: true, approval_status: "not_required", awaiting_human: false, awaiting_review: false,
+      produces: ["publish_log"], documents: [],
       artifacts: [{
         name: "publish_log", label: "Publish log", available: true,
         markdown: "## local — exported\n\n**Export:** `exports/film local`",
         sha256: "a".repeat(64), export_media: exportMedia,
+        compose_approval_receipt_id: "c".repeat(64), compose_export_verified: true,
       }],
-      approval_receipt: {
-        receipt_id: "r".repeat(64), project_id: "film", stage: "publish",
-        actor: "Reviewer", decided_at: "2026-12-18T00:00:00Z",
-        document: { doc_id: "publish", version: 3, sha256: "b".repeat(64) },
-        artifact: { name: "publish_log", sha256: "a".repeat(64) },
-        review_fingerprint: "c".repeat(64), approved_fingerprint: "d".repeat(64),
-      },
     }],
     progress: { pipeline_type: "openmontage-studio", pipeline_label: "OpenMontage Studio", active_stage: null, next_action: "Every stage is complete.", setup_documents: [] },
     documents: [], channel_profile: {}, competitors: [], gate_log: [], pending_review: null,
@@ -175,7 +174,7 @@ async function studioHarness() {
   };
   const context = {
     console, document,
-    location: { pathname: "/studio/film", search: "", hash: "", assign() {} },
+    location: { pathname: "/studio/film", search: "", hash: "#progress", assign() {} },
     history: { pushState() {}, replaceState() {} },
     localStorage: { getItem() { return null; }, setItem() {} },
     sessionStorage: { getItem() { return null; }, setItem() {} },
@@ -194,7 +193,7 @@ async function studioHarness() {
   context.globalThis = context;
   vm.createContext(context);
   const source = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
-    .replace('import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";', "");
+    .replace(/import\s*\{[\s\S]*?\}\s*from\s*"\/ui\/lib\.js";/, "");
   vm.runInContext(`${libSource}\n${source}\n;globalThis.__exportTest = { render, applyAggregate, getState: () => ({ snapshot, boardState }) };`, context, { filename: "studio.js" });
   await flush();
   context.__exportTest.render();
@@ -211,24 +210,34 @@ async function studioHarness() {
   assert.equal(download.getAttribute("download"), "output final.mp4");
   assert.equal(open.textContent, "Open video");
   assert.equal(download.textContent, "Download video");
-  const publishDetails = elements.view.querySelectorAll("details.studio-artifact-details")
-    .find((node) => node.textContent.includes("Read Publish log"));
-  assert(publishDetails, "publish artifact disclosure is missing");
-  assert.equal(publishDetails.querySelector("a[data-export-action]"), null, "export action is hidden inside the document disclosure");
+  assert.equal(elements.view.querySelectorAll("details.studio-artifact-details").length, 0, "Progress restored technical artifact projections");
   const publishStep = elements.view.querySelectorAll("li.studio-step")
-    .find((node) => node.textContent.includes("Export / Metadata"));
+    .find((node) => node.textContent.includes("Local export"));
   const exportSection = publishStep.querySelector(".studio-export-media");
   assert(exportSection && exportSection.querySelector("a[data-export-action='open']"), "export action is not directly rendered in the publish step");
   assert.doesNotMatch(elements.view.textContent, /package approved|package-wide|verified package/i, "export actions claim package approval beyond the receipt");
+  const exportButton = [...elements.view.querySelectorAll("button")].find((node) => node.textContent === "Export again");
+  assert(exportButton && !exportButton.disabled, "current Compose receipt did not enable local export");
+  assert(![...elements.view.querySelectorAll("li.studio-step")].find((node) => node.textContent.includes("Local export")).textContent.includes("Approval required"), "ungated Publish is labelled as an approval gate");
+
+  const staleCompose = structuredClone(current);
+  staleCompose.stages[0].approval_status = "stale";
+  context.__exportTest.applyAggregate(staleCompose);
+  context.__exportTest.render();
+  const staleExportButton = [...elements.view.querySelectorAll("button")].find((node) => node.textContent === "Export again");
+  assert(!staleExportButton, "stale Compose receipt leaves an enabled export action");
+  assert.match(elements.view.textContent, /Review and approve the finished video in Compose before exporting locally/, "stale Compose receipt lacks re-review guidance");
+  context.__exportTest.applyAggregate(current);
+  context.__exportTest.render();
 
   const withoutMedia = structuredClone(current);
-  withoutMedia.stages[0].artifacts[0].export_media = [];
+  withoutMedia.stages[1].artifacts[0].export_media = [];
   context.__exportTest.applyAggregate(withoutMedia);
   context.__exportTest.render();
   assert(Boolean(elements.view.querySelector("a[data-export-action]")) === false, "missing export media still renders a link");
   assert.match(elements.view.textContent, /exports\/film local/, "no-link fallback lost the recorded export path");
   const absentMedia = structuredClone(current);
-  delete absentMedia.stages[0].artifacts[0].export_media;
+  delete absentMedia.stages[1].artifacts[0].export_media;
   context.__exportTest.applyAggregate(absentMedia);
   context.__exportTest.render();
   assert(Boolean(elements.view.querySelector("a[data-export-action]")) === false, "legacy payload without export media renders a link");

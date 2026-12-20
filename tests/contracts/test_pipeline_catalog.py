@@ -36,7 +36,7 @@ def test_catalog_is_not_empty() -> None:
     assert PIPELINE_NAMES, "no pipeline manifests found"
 
 
-def test_openmontage_studio_prepares_approved_narration_before_scene_planning() -> None:
+def test_openmontage_studio_prepares_ungated_narration_before_scene_planning() -> None:
     manifest = load_pipeline("openmontage-studio")
     names = [stage["name"] for stage in manifest["stages"]]
     assert names.index("narration_lines") == names.index("script") + 1
@@ -44,8 +44,12 @@ def test_openmontage_studio_prepares_approved_narration_before_scene_planning() 
     narration = next(stage for stage in manifest["stages"] if stage["name"] == "narration_lines")
     scene_plan = next(stage for stage in manifest["stages"] if stage["name"] == "scene_plan")
     assert narration["required_artifacts_in"] == ["script"]
-    assert narration["human_approval_default"] is True
+    assert narration["human_approval_default"] is False
     assert narration["optional"] is True
+    compose = next(stage for stage in manifest["stages"] if stage["name"] == "compose")
+    publish = next(stage for stage in manifest["stages"] if stage["name"] == "publish")
+    assert compose["human_approval_default"] is True
+    assert publish["human_approval_default"] is False
     assert {"tts_selector", "transcriber"}.issubset(set(narration["tools_available"]))
     assert "narration_lines" in scene_plan["optional_artifacts_in"]
     assert "narration_lines" not in scene_plan["required_artifacts_in"]

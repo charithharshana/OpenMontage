@@ -178,11 +178,10 @@ def test_source_only_film_skips_unselected_optional_narration(tmp_path, monkeypa
         pipeline_type="openmontage-studio",
     )
     proposal = sample_artifact("proposal_packet")
-    proposal["approval"] = {"status": "approved"}
     proposal["production_plan"]["render_runtime"] = "hyperframes"
     write_checkpoint(
         tmp_path, "run", "proposal", "completed", {"proposal_packet": proposal},
-        pipeline_type="openmontage-studio", human_approved=True,
+        pipeline_type="openmontage-studio",
     )
     write_checkpoint(
         tmp_path, "run", "script", "completed", {"script": _script_artifact()},
@@ -201,10 +200,11 @@ def test_source_only_film_skips_unselected_optional_narration(tmp_path, monkeypa
 
     assert get_next_stage(tmp_path, "run", "openmontage-studio") == "scene_plan"
     write_checkpoint(
-        tmp_path, "run", "scene_plan", "awaiting_human",
+        tmp_path, "run", "scene_plan", "completed",
         {"scene_plan": sample_artifact("scene_plan")},
         pipeline_type="openmontage-studio",
     )
+    assert get_next_stage(tmp_path, "run", "openmontage-studio") == "assets"
 
 
 def test_generic_writer_cannot_forge_optional_narration_branch(tmp_path) -> None:
@@ -219,15 +219,60 @@ def test_generic_writer_cannot_forge_optional_narration_branch(tmp_path) -> None
         )
 
 
-def test_selected_narration_still_requires_its_gate(tmp_path) -> None:
-    init_project("run", title="Run", pipeline_type="openmontage-studio", pipeline_dir=tmp_path)
-    with pytest.raises(CheckpointValidationError, match="GATE VIOLATION"):
+def test_selected_narration_completes_without_an_approval_gate(tmp_path) -> None:
+    project = init_project("run", title="Run", pipeline_type="openmontage-studio", pipeline_dir=tmp_path)
+    write_checkpoint(
+        tmp_path, "run", "research", "completed",
+        {"research_brief": sample_artifact("research_brief")},
+        pipeline_type="openmontage-studio",
+    )
+    write_checkpoint(
+        tmp_path, "run", "proposal", "completed",
+        {"proposal_packet": sample_artifact("proposal_packet")},
+        pipeline_type="openmontage-studio",
+    )
+    monkeypatch = pytest.MonkeyPatch()
+    from backlot import studio as studio_mod
+    monkeypatch.setattr(studio_mod, "approval_is_current", lambda *args, **kwargs: True)
+    try:
         write_checkpoint(
+            tmp_path, "run", "script", "completed", {"script": _script_artifact()},
+            pipeline_type="openmontage-studio", human_approved=True,
+        )
+        path = write_checkpoint(
             tmp_path, "run", "narration_lines", "completed",
-            {"narration_lines": {"version": "1.0", "source_language": "en", "lines": []}},
+            {"narration_lines": {"version": "1.0", "source_language": "en", "lines": [{
+                "line_id": "s1-l001", "scene_id": "s1", "source_text": "One line.",
+            }]}},
             pipeline_type="openmontage-studio",
             metadata={"optional_branch": "selected"},
         )
+    finally:
+        monkeypatch.undo()
+    checkpoint = json.loads(path.read_text(encoding="utf-8"))
+    assert checkpoint["human_approval_required"] is False
+    assert checkpoint["human_approved"] is False
+
+
+def test_legacy_ungated_checkpoint_can_resume_after_validation(tmp_path) -> None:
+    init_project("run", title="Run", pipeline_type="openmontage-studio", pipeline_dir=tmp_path)
+    write_checkpoint(
+        tmp_path, "run", "research", "awaiting_human",
+        {"research_brief": sample_artifact("research_brief")},
+        pipeline_type="openmontage-studio",
+    )
+    research_path = tmp_path / "run" / "checkpoint_research.json"
+    research = json.loads(research_path.read_text(encoding="utf-8"))
+    research["human_approved"] = False
+    research_path.write_text(json.dumps(research), encoding="utf-8")
+    assert get_next_stage(tmp_path, "run", "openmontage-studio") == "proposal"
+    proposal = sample_artifact("proposal_packet")
+    proposal["approval"] = {"status": "pending"}
+    write_checkpoint(
+        tmp_path, "run", "proposal", "completed", {"proposal_packet": proposal},
+        pipeline_type="openmontage-studio",
+    )
+    assert get_next_stage(tmp_path, "run", "openmontage-studio") == "script"
 
 
 def test_narration_checkpoint_requires_its_canonical_artifact(tmp_path) -> None:

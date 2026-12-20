@@ -1,10 +1,8 @@
-// Backlot Studio — local workflow surface: versioned documents, channel and
-// competitor profiles, progress/approval, and per-line narration takes.
-//
-// This page never subscribes to the board SSE feed, so a background refresh
-// cannot destroy a textarea caret or an in-flight microphone recording.
+// Backlot Studio — versioned documents, stage progress, narration takes, and
+// the Script/finished-video checks. SSE refreshes use the same focused/dirty
+// editor guards as the heartbeat fallback.
 
-import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";
+import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs, subscribe } from "/ui/lib.js";
 
 const rawId = location.pathname.split("/studio/")[1] || "";
 const projectId = decodeURIComponent(rawId);
@@ -26,7 +24,7 @@ const savedText = document.getElementById("savedText");
 const THEME_KEY = "backlot.theme";
 document.documentElement.dataset.theme = localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
 
-let tab = "overview";
+let tab = "documents";
 let snapshot = null;          // /api/studio payload
 let boardState = null;        // /api/project state (read-only)
 let activeDocId = null;
@@ -53,10 +51,15 @@ let deleteDialogOpen = false;
 let deleteSucceeded = false;
 let lastAggregateSignature = "";
 let newActivity = false;
-// Gate note survives a background refresh of the Progress tab, so an approval
-// note typed before the refresh is still there afterwards.
+// Gate notes and focused or dirty editors survive background refresh.
 const decisionNotes = new Map();
 let refreshTimer = null;
+let eventSource = null;
+let refreshGeneration = 0;
+let refreshQueued = false;
+let finishedVideoPlayed = false;
+let finishedVideoUrl = "";
+let finishedVideoSha256 = "";
 
 // Reusable profile library (OpenMontage-wide, stored outside any project).
 // Each kind loads lazily the first time its tab renders.
@@ -123,8 +126,8 @@ function guardUnsaved(next) {
 // ---------------------------------------------------------------------------
 
 const TABS = [
-  ["overview", "Workflow", "Stage progress and review gates"],
-  ["documents", "Documents", "Versioned project documents"],
+  ["documents", "Documents", "Versioned project documents and stage checks"],
+  ["progress", "Progress", "Stage progress and direct document links"],
   ["channel", "Channel", "Channel profile and reusable library"],
   ["competitors", "Competitors", "Competitor profiles and snapshots"],
   ["narration", "Narration", "Optional production narration and local takes"],
@@ -132,11 +135,12 @@ const TABS = [
 
 function tabFromHash() {
   const name = location.hash.replace(/^#/, "");
-  return TABS.some(([id]) => id === name) ? name : "overview";
+  if (name === "overview" || name === "workflow") return "progress";
+  return TABS.some(([id]) => id === name) ? name : "documents";
 }
 
 function syncTabHash({ push = false } = {}) {
-  const suffix = tab === "overview" ? "" : `#${tab}`;
+  const suffix = tab === "documents" ? "" : `#${tab}`;
   const url = location.pathname + location.search + suffix;
   if (location.pathname + location.search + location.hash === url) return;
   if (push) history.pushState(null, "", url);
@@ -151,10 +155,8 @@ function sourceOnlyNarrationSelected(stages) {
 function renderTabs() {
   tabsNav.innerHTML = "";
   const stages = (snapshot && snapshot.stages) || (boardState && boardState.stages) || [];
-  const inProduction = isStudioPipeline() && productionHasStarted(stages);
   const sourceOnly = sourceOnlyNarrationSelected(stages);
   for (const [id, label, hint] of TABS) {
-    if (inProduction && (id === "channel" || id === "competitors")) continue;
     const inactive = sourceOnly && id === "narration";
     tabsNav.append(el("button", {
       type: "button",
@@ -195,9 +197,8 @@ function switchTab(next, { push = true } = {}) {
   }
 }
 
-// Open a versioned document in the Documents editor. The Workflow tab only
-// hands over a doc id; the document bytes are fetched through the guarded API
-// with the header token, so no token ever lands in a URL.
+// Stage buttons open a versioned document through the guarded API;
+// no session token is placed in a document URL.
 async function openStudioDoc(docId, version) {
   if (narrationInteractionBlocked()) return;
   if (!guardUnsaved(docId)) return;
@@ -229,14 +230,9 @@ async function loadStudio() {
   return snapshot;
 }
 
-// ---------------------------------------------------------------------------
-// Live refresh (poll + focus/visibility only; never SSE)
-//
-// The aggregate is re-fetched in the background and only the Progress content
-// and the Documents list are re-rendered, and only when the current editor is
-// not dirty and not recording. Anything else raises a manual refresh notice so
-// a textarea caret, a decision note, or a microphone capture is never lost.
-// ---------------------------------------------------------------------------
+// Live refresh uses existing SSE plus focus/visibility/heartbeat fallback.
+// Only Progress content and the Documents list are candidates for replacement;
+// focused or dirty editors keep their DOM and receive a latest-version notice.
 
 const REFRESH_INTERVAL_MS = 5000;
 
@@ -247,10 +243,18 @@ function aggregateSignature(payload) {
     stage.status,
     stage.timestamp,
     stage.human_approved,
+    stage.approved,
     stage.optional_branch,
     stage.approval_status,
+    stage.approval_receipt && [stage.approval_receipt.receipt_id, stage.approval_receipt.approved_fingerprint],
     stage.error,
-    (stage.artifacts || []).map((artifact) => [artifact.name, artifact.available]),
+    stage.finished_video && [stage.finished_video.path, stage.finished_video.sha256, stage.finished_video.error],
+    (stage.artifacts || []).map((artifact) => [
+      artifact.name,
+      artifact.available,
+      artifact.sha256,
+      (artifact.export_media || []).map((media) => [media.path, media.size, media.mtime]),
+    ]),
     (stage.documents || []).map((doc) => [doc.doc_id, doc.latest_version]),
   ]);
   const docs = (payload.documents || []).map((doc) => [doc.doc_id, doc.latest_version, doc.updated_at]);
@@ -261,9 +265,7 @@ function aggregateSignature(payload) {
   const pending = payload.pending_review || null;
   const review = pending ? [
     pending.review_fingerprint,
-    Object.hasOwn(pending, "render_runtime") ? pending.render_runtime : "absent",
-    pending.candidate_runtime,
-    pending.runtime_options,
+    pending.stage,
   ] : "";
   return JSON.stringify([stages, docs, channel.name, channel.updated_at, competitors, review]);
 }
@@ -289,7 +291,7 @@ function showActivityNotice() {
     class: "studio-activity",
     role: "status",
   },
-    el("span", {}, "New activity arrived while you were editing or recording."),
+    el("span", {}, "A newer version is available. Your focused or unsaved editor was preserved."),
     el("button", {
       type: "button",
       class: "studio-btn",
@@ -337,26 +339,36 @@ function applyAggregate(fresh) {
 }
 
 async function refreshAggregate({ force = false } = {}) {
-  if (refreshing || busy || deleteDialogOpen || narrationStudioOpen || narrationInteractionBlocked()) return false;
+  if (refreshing || busy || deleteDialogOpen) return false;
+  const editorProtected = editorProtectionActive();
+  if (narrationStudioOpen && editorProtected) return false;
   refreshing = true;
+  const generation = ++refreshGeneration;
   try {
     const fresh = await api(`/api/studio/${pid}`);
+    if (generation !== refreshGeneration || busy || deleteDialogOpen) return false;
+    const currentEditorProtected = editorProtectionActive();
+    if (currentEditorProtected !== editorProtected) {
+      if (currentEditorProtected) {
+        newActivity = true;
+        showActivityNotice();
+        return true;
+      }
+    }
     const signature = aggregateSignature(fresh);
     if (!force && signature === lastAggregateSignature) return false;
     // Work out what may be re-rendered BEFORE touching state. Only the
     // Progress content and the Documents list are candidates; a focused
     // textarea, a gate note, or a microphone capture always survives.
     let plan = null;
-    if (tab === "overview") {
+    if (!editorProtected && tab === "progress") {
       const host = view.querySelector("[data-studio-progress]");
       if (host && isSafeToReplace(host)) plan = { kind: "progress", host };
-    } else if (tab === "documents" && !docDirty && !docSaving) {
-      // The document list can be rebuilt; the editor pane and its caret are
-      // outside this host.
+    } else if (!editorProtected && tab === "documents") {
       const host = view.querySelector("[data-studio-doclist]");
       if (host && isSafeToReplace(host)) plan = { kind: "docside", host };
     }
-      if (!plan && force && !isDirty()) plan = { kind: "render" };
+    if (!plan && force && !editorProtected) plan = { kind: "render" };
     if (plan) {
       applyAggregate(fresh);
       clearActivityNotice();
@@ -365,20 +377,12 @@ async function refreshAggregate({ force = false } = {}) {
       else render();
       return true;
     }
-    if (tab === "overview" || tab === "documents") {
-      // Nothing on this tab is safe to replace: keep the DOM exactly as it is
-      // (a focused editor, a gate note, or a capture) and offer a manual
-      // refresh. The notice is prepended, so it never steals focus.
-      newActivity = true;
-      showActivityNotice();
-    } else if (isDirty()) {
-      // An editor on another tab holds unsaved work; do not swap the data
-      // underneath it either. Offer the same manual refresh.
+    if (editorProtected) {
+      // Keep the focused or dirty editor DOM exactly as it is and offer a
+      // manual latest-version refresh. The notice never steals focus.
       newActivity = true;
       showActivityNotice();
     } else {
-      // No editor is holding input, so updating the in-memory aggregate is
-      // safe; the next render of this tab uses the fresher data.
       applyAggregate(fresh);
     }
     return true;
@@ -386,14 +390,29 @@ async function refreshAggregate({ force = false } = {}) {
     return false;
   } finally {
     refreshing = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      refreshAggregate();
+    }
   }
 }
 
+function requestAggregateRefresh() {
+  refreshGeneration += 1;
+  if (refreshing || busy || deleteDialogOpen) {
+    refreshQueued = true;
+    return;
+  }
+  refreshAggregate();
+}
+
 function startBackgroundRefresh() {
+  if (eventSource && typeof eventSource.close === "function") eventSource.close();
+  eventSource = subscribe(`/api/project/${pid}/events`, requestAggregateRefresh);
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = setInterval(() => {
     if (document.visibilityState !== "visible") return;
-    if (busy || narrationSaving || narrationInteractionBlocked() || refreshing || deleteDialogOpen) return;
+    if (busy || refreshing || deleteDialogOpen) return;
     refreshAggregate();
   }, REFRESH_INTERVAL_MS);
   window.addEventListener("focus", () => {
@@ -580,22 +599,20 @@ async function saveChannelToLibrary(profile) {
 }
 
 // ---------------------------------------------------------------------------
-// Overview: step tracker + approval
+// Progress: step tracker, direct document links, and the two Studio checks
 // ---------------------------------------------------------------------------
 
-const SETUP_STAGE_NAMES = new Set(["brief", "research", "proposal", "script", "narration_lines"]);
-
 const WORKSPACE_STAGES = [
-  { key: "brief", label: "Brief", docId: "brief", empty: "No Brief document yet. The setup agent prepares the channel, audience, runtime, and delivery brief for review." },
+  { key: "brief", label: "Brief", docId: "brief", empty: "No Brief document yet. The agent prepares the channel, audience, runtime, and delivery brief for editing." },
   { key: "research", label: "Research", empty: "Research has not produced a readable brief yet." },
-  { key: "proposal", label: "Proposal", empty: "No Proposal projection yet. The agent prepares concepts from the approved brief and research; chat cannot approve them." },
+  { key: "proposal", label: "Proposal", empty: "No Proposal document yet. The agent prepares concepts and production choices for editing." },
   { key: "script", label: "Script", empty: "No agent-authored source Script yet. Studio does not expose source-script AI generation." },
   { key: "narration_lines", label: "Narration (optional)", optional: true, empty: "Optional production branch not selected. Source-only films continue without narration. Script reading translation is a separate ephemeral UI aid in the Script editor." },
-  { key: "scene_plan", label: "Scene Plan", empty: "Blocked until Script and, when selected, Narration are approved. Scenes will reference stable narration line IDs." },
-  { key: "assets", label: "Assets", empty: "Blocked until Scene Plan approval and an explicit validated narration handoff, when narration is used." },
-  { key: "edit", label: "Edit", empty: "No edit decisions yet. Approved scene and asset work is required first." },
-  { key: "compose", label: "Compose / Review", empty: "No reviewed final picture yet. Compose must record its exact file digest and probe evidence." },
-  { key: "publish", label: "Export / Metadata", empty: "No local export package yet. Export records exact file digests and probe evidence; external publishing is out of scope." },
+  { key: "scene_plan", label: "Scene Plan", empty: "No scene plan yet. Scenes reference stable narration line IDs when narration is used." },
+  { key: "assets", label: "Assets", empty: "No asset manifest yet." },
+  { key: "edit", label: "Edit", empty: "No edit decisions yet." },
+  { key: "compose", label: "Finished video", empty: "No rendered video yet. Compose must record its exact file and final review." },
+  { key: "publish", label: "Local export", empty: "No local export package yet. Export follows the finished-video check; external publishing is out of scope." },
 ];
 
 function workspaceStages() {
@@ -625,10 +642,11 @@ function workspaceStages() {
       approved: Boolean(stage.approved),
       approval_status: stage.approval_status || "pending",
       approval_receipt: stage.approval_receipt || null,
+      review_fingerprint: stage.review_fingerprint || null,
+      finished_video: stage.finished_video || null,
       awaiting_human: Boolean(stage.awaiting_human),
       awaiting_review: Boolean(stage.awaiting_review),
       optional_branch: stage.optional_branch || null,
-      half: ["brief", "research", "proposal", "script", "narration_lines"].includes(definition.key) ? "setup" : "production",
       produces: stage.produces || [],
       artifacts: stage.artifacts || [],
       documents,
@@ -656,30 +674,33 @@ function isStudioPipeline() {
     || (boardState && boardState.pipeline && boardState.pipeline.pipeline_type)) === "openmontage-studio";
 }
 
-function needsHumanReview(step) {
-  return Boolean(step && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected"
-    && !automaticRecovery(step) && (step.awaiting_human || step.awaiting_review || step.status === "awaiting_human"));
+function editorProtectionActive() {
+  const activeMedia = Array.from(view.querySelectorAll("video")).some((video) => !video.paused && !video.ended);
+  return activeMedia || Boolean(view.querySelector("textarea:focus, input:focus, select:focus, [contenteditable=\"true\"]:focus")) || isDirty() || docDirty || docSaving || narrationDirty || narrationSaving || narrationInteractionBlocked();
 }
 
-function automaticRecovery(step) {
-  return Boolean(step && isStudioPipeline() && automaticStage(step) && (step.awaiting_human || step.awaiting_review || step.status === "awaiting_human"));
+function needsHumanReview(step) {
+  if (!step || step.optional_branch === "not_selected" || step.approval_status === "not_selected") return false;
+  if (!isStudioPipeline()) return Boolean(step.awaiting_human || step.awaiting_review || step.status === "awaiting_human");
+  return ["script", "compose"].includes(step.name)
+    && (step.awaiting_human || step.awaiting_review || step.status === "awaiting_human");
 }
 
 function automaticReviewPending(stageName) {
   const stages = (snapshot && snapshot.stages) || (boardState && boardState.stages) || [];
-  return automaticRecovery(stages.find((step) => step.name === stageName));
+  const step = stages.find((item) => item.name === stageName);
+  return Boolean(step && needsHumanReview(step));
 }
 
 function stepStatusText(step) {
   if (step.optional_branch === "not_selected" || step.approval_status === "not_selected") return "Source-only · narration not selected";
-  if (step.approval_status === "stale") return "Approval stale · review again";
-  if (automaticRecovery(step)) return "Automatic stage · agent recovery needed";
+  if (step.approval_status === "stale") return "Review again · newer revision";
   if (needsHumanReview(step)) return "Waiting for you";
   if (step.optional && step.status === "pending") return "Optional · select in Narration when ready";
   if (step.status === "completed") {
-    if (!automaticStage(step) && step.approved) return "Approved";
-    if (!automaticStage(step)) return "Complete · approval not recorded";
-    return "Complete · automatic";
+    if (needsHumanReview(step)) return "Waiting for you";
+    if (["script", "compose"].includes(step.name) && step.approved) return "Approved";
+    return "Complete";
   }
   if (step.status === "in_progress") return "In progress";
   if (step.status === "failed") return "Failed";
@@ -689,28 +710,7 @@ function stepStatusText(step) {
 function stepTone(step) {
   if (step.optional_branch === "not_selected" || step.approval_status === "not_selected") return "skipped";
   if (needsHumanReview(step)) return "awaiting_human";
-  if (automaticRecovery(step)) return "in_progress";
   return step.status || "pending";
-}
-
-function artifactCountText(artifact) {
-  const counts = artifact && artifact.counts;
-  if (!counts) return "";
-  return Object.entries(counts)
-    .map(([key, value]) => `${value} ${key.replace(/_/g, " ")}`)
-    .join(" · ");
-}
-
-function artifactChip(artifact) {
-  const counts = artifactCountText(artifact);
-  const parts = [artifact.label || artifact.name];
-  if (counts) parts.push(counts);
-  if (artifact.title) parts.push(artifact.title);
-  const label = parts.join(" · ");
-  return el("span", {
-    class: `studio-artchip${artifact.available ? " on" : ""}`,
-    title: artifact.summary || (artifact.available ? label : "Not produced yet"),
-  }, label);
 }
 
 function stepDocChip(ref) {
@@ -722,70 +722,10 @@ function stepDocChip(ref) {
   }, `${ref.title || ref.doc_id} · v${ref.latest_version}`);
 }
 
-const RUNTIME_LABELS = {
-  remotion: "Remotion",
-  hyperframes: "HyperFrames",
-  ffmpeg: "FFmpeg",
-};
-
-const RUNTIME_GUIDANCE = {
-  remotion: "Best for React scenes, charts, and captions; less suited to HTML/CSS-led designs.",
-  hyperframes: "Best for design-led motion and kinetic typography; needs more setup and validation.",
-  ffmpeg: "Best for simple cuts, trims, and subtitles; no rich animated scenes.",
-};
-
-const runtimeLabel = (runtime) => RUNTIME_LABELS[runtime] || String(runtime || "").replace(/_/g, " ");
-const recoveryGuidance = "This Studio server cannot safely approve this proposal. Open a compatible local Studio, then return to this review. Request changes below remains available.";
-
 function conciseError(error) {
   const message = String(error && error.message || error || "").trim();
-  if (!message) return "The decision could not be recorded. Try again.";
-  if (error && error.structuredDetail || /render_runtime|production_plan|field required|validation|schema|payload|traceback|"loc"|"msg"/i.test(message)) {
-    return `Backlot could not record this decision with its current approval information. ${recoveryGuidance}`;
-  }
+  if (!message) return "The change could not be recorded. Try again.";
   return message.length > 300 ? `${message.slice(0, 297)}…` : message;
-}
-
-function recoveryCommand(id = projectId) {
-  const valid = typeof id === "string" && /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(id);
-  return valid ? `Set-Location -LiteralPath "modules/openmontage"; python -m backlot studio -- '${id}'` : "";
-}
-
-function compatibilityRecovery() {
-  const command = recoveryCommand();
-  const fallback = el("textarea", {
-    class: "studio-input studio-recovery-command",
-    rows: "3",
-    readonly: "",
-    spellcheck: "false",
-    "aria-label": "PowerShell recovery command",
-  });
-  fallback.value = command;
-  const copyStatus = el("p", { class: "studio-copy-status", role: "status", "aria-live": "polite" });
-  const copyButton = el("button", { type: "button", class: "studio-btn" }, "Copy PowerShell command");
-  copyButton.addEventListener("click", async () => {
-    try {
-      if (!command || !navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
-      await navigator.clipboard.writeText(command);
-      copyButton.textContent = "Copied";
-      copyStatus.textContent = "Command copied. Paste it into Windows PowerShell at the repository root.";
-    } catch {
-      copyButton.textContent = "Copy PowerShell command";
-      copyStatus.textContent = command
-        ? "Copy failed. Select the command below and press Ctrl+C."
-        : "Copy unavailable. Open this project from the Backlot library in a compatible local Studio.";
-      if (command) {
-        fallback.focus();
-        fallback.select();
-      }
-    }
-  });
-  return el("section", { class: "studio-compatibility-recovery", "aria-label": "Compatible Studio recovery" },
-    el("h3", {}, "Open a compatible local Studio"),
-    el("p", {}, recoveryGuidance),
-    command ? el("p", {}, "In Windows PowerShell, change to this repository's root directory (the directory containing modules), then run:") : el("p", {}, "Open this project from the Backlot library in a compatible local Studio; this project id cannot be used safely in a generated command."),
-    command ? el("div", { class: "studio-recovery-actions" }, copyButton, fallback) : null,
-    copyStatus);
 }
 
 function readableMarkdown(markdown) {
@@ -831,33 +771,7 @@ function readableMarkdown(markdown) {
   return content;
 }
 
-function proposalReviewSummary(st) {
-  if (st.name !== "proposal" || !isStudioPipeline()) return null;
-  const artifact = (st.artifacts || []).find((item) => item.available && item.name === "proposal_packet")
-    || (st.artifacts || []).find((item) => item.available);
-  const documents = (st.documents || []).filter((doc) => doc.available !== false && doc.doc_id);
-  if (!artifact && !documents.length) return null;
-  return el("section", { class: "studio-proposal-summary", "aria-label": "Proposal review summary" },
-    el("h3", {}, artifact?.title || documents[0]?.title || "Proposal"),
-    artifact?.summary && !/^Selected runtime:/i.test(artifact.summary) ? el("p", { class: "studio-proposal-concept" },
-      el("strong", {}, "Recommended concept: "), artifact.summary) : null,
-    Number.isFinite(artifact?.estimated_usd) ? el("p", {}, `Estimated cost: ${fmtMoney(artifact.estimated_usd)}`) : null,
-    documents.length ? el("div", { class: "studio-review-documents" },
-      el("span", { class: "studio-chip-label" }, "Review document"),
-      ...documents.map((doc) => stepDocChip(doc))) : null,
-    artifact?.markdown ? el("details", { class: "studio-review-details" },
-      el("summary", {}, "Review details"), readableMarkdown(artifact.markdown)) : artifact?.summary ? null
-        : el("p", { class: "studio-muted" }, "Open the proposal document for the complete review details."));
-}
-
-const AUTOMATIC_STAGE_NAMES = new Set(["research", "edit", "compose"]);
-const PRODUCTION_STAGE_NAMES = new Set(["scene_plan", "assets", "edit", "compose", "publish"]);
-
-function productionHasStarted(stages) {
-  return stages.some((step) => PRODUCTION_STAGE_NAMES.has(step.name)
-    && step.status !== "pending"
-    && step.approval_status !== "not_selected");
-}
+const AUTOMATIC_STAGE_NAMES = new Set(["research", "proposal", "scene_plan", "narration_lines", "assets", "edit", "publish"]);
 
 function automaticStage(step) {
   if (!step) return false;
@@ -866,11 +780,24 @@ function automaticStage(step) {
   return isStudioPipeline() && AUTOMATIC_STAGE_NAMES.has(step.name);
 }
 
-function decisionPanel(st) {
+const RUNTIME_LABELS = {
+  remotion: "Remotion",
+  hyperframes: "HyperFrames",
+  ffmpeg: "FFmpeg",
+};
+const RUNTIME_GUIDANCE = {
+  remotion: "Best for React scenes, charts, and captions; less suited to HTML/CSS-led designs.",
+  hyperframes: "Best for design-led motion and kinetic typography; needs more setup and validation.",
+  ffmpeg: "Best for simple cuts, trims, and subtitles; no rich animated scenes.",
+};
+const runtimeLabel = (runtime) => RUNTIME_LABELS[runtime] || String(runtime || "").replace(/_/g, " ");
+const recoveryGuidance = "This Studio server cannot safely approve this proposal. Open a compatible local Studio, then return to this review. Request changes below remains available.";
+
+function genericDecisionPanel(st) {
   const review = (snapshot && snapshot.pending_review) || null;
-  const studioProposal = Boolean(review && review.stage === "proposal" && st.name === "proposal" && isStudioPipeline());
-  const hasRuntimeKey = studioProposal && Object.hasOwn(review, "render_runtime");
-  const legacyContract = studioProposal && !hasRuntimeKey;
+  const runtimeProposal = Boolean(!isStudioPipeline() && review && review.stage === "proposal" && st.name === "proposal");
+  const hasRuntimeKey = runtimeProposal && Object.hasOwn(review, "render_runtime");
+  const legacyContract = runtimeProposal && !hasRuntimeKey;
   const runtimeMissing = hasRuntimeKey && review.render_runtime === null;
   const invalidRuntime = hasRuntimeKey && !runtimeMissing && (typeof review.render_runtime !== "string" || !review.render_runtime);
   const runtimeContractComplete = hasRuntimeKey && Object.hasOwn(review, "candidate_runtime") && Array.isArray(review.runtime_options);
@@ -878,7 +805,7 @@ function decisionPanel(st) {
     ? [...new Set(review.runtime_options.filter((runtime) => typeof runtime === "string" && runtime.length > 0))]
     : [];
   const noUsableRuntime = runtimeMissing && runtimeContractComplete && !runtimeOptions.length;
-  const incompatibleContract = studioProposal && (legacyContract || invalidRuntime || runtimeMissing && (!runtimeContractComplete || noUsableRuntime));
+  const incompatibleContract = runtimeProposal && (legacyContract || invalidRuntime || runtimeMissing && (!runtimeContractComplete || noUsableRuntime));
   const notes = el("textarea", {
     class: "studio-input studio-notes",
     rows: "3",
@@ -894,6 +821,7 @@ function decisionPanel(st) {
   },
     el("option", { value: "" }, "Choose a renderer"),
     ...runtimeOptions.map((runtime) => el("option", { value: runtime }, runtimeLabel(runtime)))) : null;
+  const status = el("span", { class: "studio-inline-status", role: "status", "aria-live": "polite" });
   if (runtimePicker) {
     runtimePicker.value = "";
     runtimePicker.addEventListener("change", () => {
@@ -902,13 +830,12 @@ function decisionPanel(st) {
       syncButtons();
     });
   }
-  const status = el("span", { class: "studio-inline-status", role: "status", "aria-live": "polite" });
   if (runtimeMissing && runtimeContractComplete) status.textContent = "Choose a renderer before approving this proposal.";
   const approveButton = incompatibleContract ? null : el("button", {
     type: "button",
     class: "studio-btn primary",
     onclick: () => act("approve"),
-  }, st.name === "proposal" && isStudioPipeline() ? "Approve proposal" : "Approve stage");
+  }, "Approve stage");
   const changesButton = el("button", {
     type: "button",
     class: "studio-btn",
@@ -921,7 +848,7 @@ function decisionPanel(st) {
       approveButton.disabled = busy || blocked;
       if (approveButton.disabled) approveButton.setAttribute("disabled", "");
       else approveButton.removeAttribute("disabled");
-      approveButton.textContent = st.name === "proposal" && isStudioPipeline() ? "Approve proposal" : "Approve stage";
+      approveButton.textContent = "Approve stage";
       approveButton.setAttribute("aria-label", busy ? `Recording ${st.label || st.name} decision` : approveButton.textContent);
       approveButton.setAttribute("aria-busy", busy ? "true" : "false");
     }
@@ -930,7 +857,6 @@ function decisionPanel(st) {
     else changesButton.removeAttribute("disabled");
     notes.disabled = busy;
     if (runtimePicker) runtimePicker.disabled = busy;
-    changesButton.textContent = "Request changes";
   }
   syncButtons();
   const act = async (action) => {
@@ -942,10 +868,6 @@ function decisionPanel(st) {
     }
     if (!review || review.stage !== st.name) {
       status.textContent = "This review is out of date — refresh Studio.";
-      return;
-    }
-    if (action === "approve" && incompatibleContract) {
-      status.textContent = recoveryGuidance;
       return;
     }
     const selectedRuntime = runtimePicker ? runtimePicker.value : "";
@@ -967,18 +889,11 @@ function decisionPanel(st) {
     status.textContent = action === "approve" ? `Approving ${st.label || st.name}…` : "Recording requested changes…";
     syncButtons();
     try {
-      const body = {
-        action,
-        feedback,
-        review_fingerprint: review.review_fingerprint,
-      };
+      const body = { action, feedback, review_fingerprint: review.review_fingerprint };
       if (runtimeRequired) body.render_runtime = selectedRuntime;
       await sendJSON(`/api/studio/${pid}/stages/${encodeURIComponent(st.name)}/decision`, "POST", body);
       decisionNotes.delete(st.name);
-      await loadBoard();
-      snapshot = await api(`/api/studio/${pid}`);
-      if (!narrationDirty) { narration = snapshot.narration; resetNarrationDraft(); }
-      else snapshot.narration = narration;
+      await Promise.all([loadStudio(), loadBoard()]);
       lastAggregateSignature = aggregateSignature(snapshot);
       newActivity = false;
       recorded = true;
@@ -995,32 +910,164 @@ function decisionPanel(st) {
   };
   return el("div", { class: "studio-decision studio-next" },
     el("div", { class: "studio-decision-title" }, `Review · ${st.label || st.name}`),
-    incompatibleContract ? compatibilityRecovery() : el("p", { class: "studio-muted" }, "Approval records your decision for the exact revision currently shown. Refresh if the proposal changes."),
+    incompatibleContract ? el("p", { class: "studio-error" }, recoveryGuidance) : el("p", { class: "studio-muted" }, "Approval records your decision for the exact revision currently shown. Refresh if the proposal changes."),
     hasRuntimeKey && !runtimeMissing && typeof review.render_runtime === "string" && review.render_runtime
       ? el("p", { class: "studio-muted" }, `Renderer: ${runtimeLabel(review.render_runtime)}. This choice is already set and will be preserved.`)
       : null,
     runtimeMissing && runtimeContractComplete ? el("div", { class: "studio-runtime-choice" },
       el("p", { class: "studio-muted" }, "Choose the renderer for this film. Approval locks your choice; requesting changes does not require one."),
-      typeof review.candidate_runtime === "string" && review.candidate_runtime
-        ? runtimeOptions.includes(review.candidate_runtime)
-          ? el("p", {}, `Recommended: ${runtimeLabel(review.candidate_runtime)}. This is a recommendation, not a selection.`)
-          : el("p", {}, `${runtimeLabel(review.candidate_runtime)} was recommended, but it is unavailable now. Choose an available renderer or ask the agent to revise the plan.`)
-        : null,
       runtimePicker ? el("label", { class: "studio-field", for: runtimePicker.id }, "Renderer", runtimePicker) : null,
-      el("p", { class: "studio-muted" }, "Only available renderers are listed. Unavailable renderers are not listed; ask the agent if you expected another choice."),
       el("div", { class: "studio-muted" }, runtimeOptions.map((runtime) =>
         el("p", {}, `${runtimeLabel(runtime)}: ${RUNTIME_GUIDANCE[runtime] || "Ask the agent about this renderer's purpose and tradeoffs before choosing."}`)))) : null,
-    proposalReviewSummary(st),
     notes,
     el("div", { class: "studio-row" }, approveButton, changesButton),
     status,
   );
 }
 
+function decisionPanel(st) {
+  if (!isStudioPipeline()) return genericDecisionPanel(st);
+  if (!["script", "compose"].includes(st.name)) return null;
+  const globalReview = (snapshot && snapshot.pending_review) || null;
+  const review = globalReview && globalReview.stage === st.name
+    ? globalReview
+    : st.review_fingerprint ? { stage: st.name, review_fingerprint: st.review_fingerprint } : null;
+  if (!review) return null;
+  const compose = st.name === "compose";
+  const video = compose ? (st.finished_video || {}) : null;
+  const notes = el("textarea", {
+    class: "studio-input studio-notes", rows: "3",
+    placeholder: "Optional note; required when requesting changes.",
+    "aria-label": `Review note for ${st.label || st.name}`,
+  });
+  notes.value = decisionNotes.get(st.name) || "";
+  notes.addEventListener("input", () => decisionNotes.set(st.name, notes.value));
+  const status = el("p", { class: "studio-inline-status", role: "status", "aria-live": "polite" });
+  const player = compose && !video.error && video.path ? el("video", {
+    class: "studio-finished-video", controls: "controls", preload: "metadata",
+    "aria-label": "Finished video to inspect before local export",
+    onended: () => {
+      if (player.currentSrc !== finishedVideoUrl || !finishedVideoSha256 || video.sha256 !== finishedVideoSha256) return;
+      finishedVideoPlayed = true;
+      approve.disabled = busy;
+      status.textContent = "Playback finished. Inspect the documents, then approve the finished video for local export.";
+    },
+  }) : null;
+  if (player) {
+    finishedVideoPlayed = false;
+    finishedVideoSha256 = typeof video.sha256 === "string" ? video.sha256 : "";
+    if (!finishedVideoSha256) {
+      status.textContent = "The current video identity is unavailable. Reload before review.";
+      approve.disabled = true;
+    }
+    fetch(`/api/studio/${pid}/finished-video`, { headers: authHeaders() }).then(async (res) => {
+      if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+      const blob = await res.blob();
+      if (!player.isConnected) return;
+      if (finishedVideoUrl) URL.revokeObjectURL(finishedVideoUrl);
+      finishedVideoUrl = URL.createObjectURL(blob);
+      player.src = finishedVideoUrl;
+    }).catch((err) => { status.textContent = `Video unavailable: ${err.message || err}`; approve.disabled = true; });
+  }
+  const approve = el("button", {
+    type: "button", class: "studio-btn primary", disabled: compose ? "disabled" : null,
+    onclick: () => act("approve"),
+  }, compose ? "Approve finished video for export" : "Approve script");
+  const changes = el("button", { type: "button", class: "studio-btn", onclick: () => act("request_changes") }, "Request changes");
+  const documentButtons = (st.documents || []).filter((doc) => doc.doc_id).map((doc) => el("button", {
+    type: "button", class: "studio-btn", onclick: () => openStageDocument(doc.doc_id),
+  }, `Open ${doc.title || doc.doc_id}`));
+  async function act(action) {
+    if (busy) return;
+    const feedback = notes.value.trim();
+    if (action === "request_changes" && !feedback) { status.textContent = "Add a note describing the changes."; return; }
+    if (compose && action === "approve" && (!finishedVideoPlayed || !finishedVideoSha256 || finishedVideoSha256 !== video.sha256 || !player || player.ended !== true || player.currentSrc !== finishedVideoUrl)) { status.textContent = "Play the current finished video through to the end and inspect it before approval."; return; }
+    busy = true;
+    approve.disabled = true;
+    changes.disabled = true;
+    status.textContent = action === "approve" ? "Recording your review…" : "Recording requested changes…";
+    try {
+      await sendJSON(`/api/studio/${pid}/stages/${encodeURIComponent(st.name)}/decision`, "POST", {
+        action, feedback, review_fingerprint: review.review_fingerprint,
+        ...(compose && action === "approve" ? { finished_video_played: true, finished_video_sha256: finishedVideoSha256 } : {}),
+      });
+      decisionNotes.delete(st.name);
+      finishedVideoPlayed = false;
+      await Promise.all([loadStudio(), loadBoard()]);
+      newActivity = false;
+      flash(action === "approve" ? `${st.label || st.name} approved` : "Changes requested", "ok");
+      render();
+    } catch (err) {
+      status.textContent = conciseError(err);
+    } finally {
+      busy = false;
+      approve.disabled = busy || (compose && !finishedVideoPlayed);
+      changes.disabled = busy;
+    }
+  }
+  return el("section", { class: "studio-decision studio-next", "aria-label": `${st.label || st.name} review` },
+    el("h3", {}, compose ? "Finished video check" : "Script check"),
+    el("p", {}, compose
+      ? "Play and inspect this exact rendered video. Approval allows the subsequent local export; it does not upload anything."
+      : "Read the current Script document, then approve it or request changes."),
+    compose && video.error ? el("p", { class: "studio-error" }, video.error) : null,
+    compose && !video.error ? el("div", { class: "studio-video-facts" },
+      el("span", {}, video.name || "Finished video"),
+      video.duration_seconds ? el("span", {}, `Duration: ${fmtDuration(video.duration_seconds)}`) : null,
+      video.resolution ? el("span", {}, `Resolution: ${video.resolution}`) : null,
+      typeof video.has_audio === "boolean" ? el("span", {}, video.has_audio ? "Audio present" : "No audio detected") : null,
+      video.bytes ? el("span", {}, `Size: ${(video.bytes / 1048576).toFixed(1)} MB`) : null) : null,
+    player,
+    documentButtons.length ? el("div", { class: "studio-row" }, documentButtons) : el("p", { class: "studio-muted" }, "Open the matching stage document from Progress before approving."),
+    notes,
+    el("div", { class: "studio-row" }, approve, changes),
+    status,
+  );
+}
+
+function approvalReceipt(step) {
+  if (!step.approval_receipt) return null;
+  return el("p", { class: "studio-muted", "data-receipt-recorded": "true" },
+    step.approval_status === "stale" ? "A newer revision needs review." : "Review recorded for this revision.");
+}
+
+function openStageDocument(docId) {
+  if (narrationStudioOpen) {
+    closeNarrationStudio();
+    narrationDirty = false;
+    narrationStudioOpen = false;
+  }
+  tab = "documents";
+  openStudioDoc(docId);
+}
+
+function openStageWorkspace(step) {
+  if (step.name === "narration_lines") {
+    switchTab("narration");
+    return;
+  }
+  const doc = (step.documents || []).find((item) => item.doc_id);
+  if (doc) {
+    if (step.name === "narration_lines") {
+      closeNarrationStudio();
+      narrationDirty = false;
+    }
+    switchTab("documents");
+    openStudioDoc(doc.doc_id);
+    return;
+  }
+  const expected = {
+    research: "research-brief", proposal: "proposal", script: "script",
+    scene_plan: "scene-plan", narration_lines: "narration-lines", assets: "asset-manifest",
+    edit: "edit-decisions", compose: "final-review", publish: "publish-log",
+  }[step.name];
+  if (expected) flash(`${step.label || step.name} has no saved document yet. Ask the agent to prepare it.`, "warn");
+}
+
 function exportMediaActions(artifact) {
-  if (!Array.isArray(artifact.export_media) || !artifact.export_media.length) return null;
+  if (!artifact || !Array.isArray(artifact.export_media) || !artifact.export_media.length) return null;
   return el("section", { class: "studio-export-media", "aria-label": "Local export video actions" },
-    el("p", { class: "studio-muted" }, "Discovered video in the recorded local export path. These actions do not verify or approve the whole package."),
+    el("p", { class: "studio-muted" }, "Videos discovered in the recorded local export path. Open or download the exact exported files; this does not create another approval."),
     ...artifact.export_media.map((media) => {
       if (!media || typeof media.path !== "string" || !media.path) return null;
       const href = `/media/${pid}/${media.path.split("/").map(encodeURIComponent).join("/")}`;
@@ -1039,33 +1086,42 @@ function exportMediaActions(artifact) {
     }));
 }
 
-function artifactProjection(artifact) {
-  if (!artifact || !artifact.available) return null;
-  const body = el("div", { class: "studio-artifact-projection" },
-    el("div", { class: "studio-pane-head" }, `${artifact.label || artifact.name} · canonical JSON projection`),
-    artifact.markdown
-      ? readableMarkdown(artifact.markdown)
-      : el("p", { class: "studio-muted" }, artifact.summary || "Structured artifact available; no readable projection is defined for this artifact yet."),
-    artifact.sha256 ? el("span", { class: "sd-meta" }, `artifact sha256 ${artifact.sha256}`) : null);
-  return el("details", { class: "studio-artifact-details" },
-    el("summary", {}, `Read ${artifact.label || artifact.name}`), body);
-}
-
-function approvalReceipt(step) {
-  const receipt = step.approval_receipt;
-  if (!receipt) return null;
-  const document = receipt.document || {};
-  const artifact = receipt.artifact || {};
-  return el("details", { class: "studio-receipt", "data-receipt-id": receipt.receipt_id || "" },
-    el("summary", {}, `Approval receipt · ${step.approval_status === "stale" ? "STALE" : "recorded"}`),
-    el("dl", { class: "studio-receipt-grid" },
-      el("dt", {}, "Project / stage"), el("dd", {}, `${receipt.project_id || projectId} / ${receipt.stage || step.name}`),
-      el("dt", {}, "Actor / time"), el("dd", {}, `${receipt.actor || "Studio reviewer"} · ${receipt.decided_at || "—"}`),
-      el("dt", {}, "Document"), el("dd", {}, `${document.doc_id || "—"} v${document.version || document.latest_version || "—"} · ${document.sha256 || "—"}`),
-      el("dt", {}, "Artifact"), el("dd", {}, `${artifact.name || "—"} · ${artifact.sha256 || "—"}`),
-      el("dt", {}, "Review fingerprint"), el("dd", { class: "mono" }, receipt.review_fingerprint || "—"),
-      el("dt", {}, "Approved fingerprint"), el("dd", { class: "mono" }, receipt.approved_fingerprint || "—"),
-      el("dt", {}, "Receipt ID"), el("dd", { class: "mono" }, receipt.receipt_id || "—")));
+function localExportPanel(step) {
+  if (step.name !== "publish" || !isStudioPipeline()) return null;
+  const compose = workspaceStages().find((stage) => stage.name === "compose") || {};
+  const approved = compose.status === "completed" && compose.approved === true
+    && compose.approval_status === "approved" && Boolean(compose.approval_receipt?.receipt_id);
+  const exportPaths = (step.artifacts || []).flatMap((artifact) =>
+    String(artifact.markdown || "").match(/\*\*Export:\*\*\s*`([^`]+)`/g) || [])
+    .map((match) => match.match(/`([^`]+)`/)[1]);
+  const title = el("input", { class: "studio-input", value: (snapshot && snapshot.channel_profile && snapshot.channel_profile.title) || "", "aria-label": "Local export title" });
+  const status = el("p", { class: "studio-inline-status", role: "status", "aria-live": "polite" });
+  const button = el("button", { type: "button", class: "studio-btn primary", disabled: !approved ? "disabled" : null }, step.status === "completed" ? "Export again" : "Export locally");
+  button.addEventListener("click", async () => {
+    if (!title.value.trim()) { status.textContent = "Enter a title for the local export."; return; }
+    button.disabled = true;
+    status.textContent = "Verifying the approved video and creating the local package…";
+    try {
+      await sendJSON(`/api/studio/${pid}/publish/export`, "POST", { title: title.value.trim() });
+      await Promise.all([loadStudio(), loadBoard()]);
+      flash("Local export completed", "ok");
+      render();
+    } catch (error) {
+      status.textContent = conciseError(error);
+      button.disabled = false;
+    }
+  });
+  return el("section", { class: "studio-decision studio-export-panel", "aria-label": "Local export" },
+    el("h3", {}, "Local export"),
+    el("p", {}, approved
+      ? "The finished video has been reviewed. Create a local package from that exact approved file; nothing is uploaded."
+      : "Review and approve the finished video in Compose before exporting locally."),
+    approved ? el("div", { class: "studio-row" }, title, button) : null,
+    ...(step.artifacts || []).map(exportMediaActions),
+    exportPaths.length && !(step.artifacts || []).some((artifact) => Array.isArray(artifact.export_media) && artifact.export_media.length)
+      ? el("p", { class: "studio-muted studio-export-path" }, `Recorded local export: ${exportPaths.join(", ")}`)
+      : null,
+    status);
 }
 
 function progressStep(step, number, isCurrent) {
@@ -1076,43 +1132,35 @@ function progressStep(step, number, isCurrent) {
   items.push(el("div", { class: "studio-step-body" },
     el("div", { class: "studio-step-head" },
       el("span", { class: "studio-step-name" }, step.label || step.name),
-      isCurrent && !automaticRecovery(step) && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected" ? el("span", { class: "studio-step-current" }, "Current step") : null,
+      isCurrent && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected" ? el("span", { class: "studio-step-current" }, "Current step") : null,
       el("span", { class: "studio-step-status" }, stepStatusText(step)),
+      el("button", {
+        type: "button", class: "studio-btn studio-stage-open",
+        onclick: () => openStageWorkspace(step),
+        "aria-label": `Open ${step.label || step.name} ${step.name === "narration_lines" ? "in Narration" : "documents"}`,
+      }, step.name === "narration_lines" ? "Open Narration" : "Open document"),
       step.optional_branch === "not_selected" || step.approval_status === "not_selected"
         ? el("span", { class: "studio-gate auto" }, "Optional branch not selected")
         : step.optional && step.status === "pending"
           ? el("span", { class: "studio-gate auto" }, "Optional")
-          : automaticRecovery(step)
-          ? el("span", { class: "studio-gate auto" }, "Automatic · no approval route")
           : automaticStage(step)
-            ? el("span", { class: "studio-gate auto" }, "Automatic")
+            ? el("span", { class: "studio-gate auto" }, "No approval")
             : el("span", { class: "studio-gate" }, "Approval required")),
     step.status === "in_progress" && step.partial_progress
       ? el("p", { class: "studio-muted" }, partialProgressText(step.partial_progress))
       : null,
     step.error ? el("p", { class: "studio-error" }, step.error) : null,
-    automaticRecovery(step)
-      ? el("p", { class: "studio-muted", role: "status" },
-        "This stage normally runs automatically. The current Apply route marked it awaiting review, but Studio has no approval route for it. Ask the agent to verify the artifact and restore the automatic checkpoint before continuing.")
-      : null,
-    step.artifacts && step.artifacts.length
-      ? el("div", { class: "studio-chips" }, step.artifacts.map(artifactChip))
-      : el("p", { class: "studio-muted studio-stage-empty" }, step.empty),
-    step.artifacts && step.artifacts.length
-      ? el("div", { class: "studio-artifact-projections" }, step.artifacts.map(artifactProjection))
-      : null,
-    step.name === "publish" && Array.isArray(step.artifacts)
-      ? step.artifacts.map(exportMediaActions)
-      : null,
-    step.documents && step.documents.length
+    step.error ? null : step.documents && step.documents.length
       ? el("div", { class: "studio-chips" }, el("span", { class: "studio-chip-label" }, "Documents"),
-        ...step.documents.map((doc) => el("span", { class: "studio-document-ref" }, stepDocChip(doc),
-          el("span", { class: `chip projection-${doc.projection_status || "draft"}` }, doc.projection_status || "draft"))))
-      : null,
+        ...step.documents.map((doc) => el("button", {
+          type: "button", class: "studio-btn", onclick: () => openStageDocument(doc.doc_id),
+        }, doc.title || doc.doc_id)))
+      : el("p", { class: "studio-muted studio-stage-empty" }, step.empty || "No document has been saved for this stage yet."),
+    localExportPanel(step),
     approvalReceipt(step)));
   return el("li", {
-    class: `studio-step ${tone}${needsHumanReview(step) ? " focus" : ""}${isCurrent && !automaticRecovery(step) && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected" ? " current" : ""}`,
-    "aria-current": isCurrent && !automaticRecovery(step) && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected" ? "step" : null,
+    class: `studio-step ${tone}${needsHumanReview(step) ? " focus" : ""}${isCurrent && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected" ? " current" : ""}`,
+    "aria-current": isCurrent && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected" ? "step" : null,
   }, ...items);
 }
 
@@ -1142,14 +1190,19 @@ function progressGroup(title, stages, counter, activeName) {
 }
 
 function awaitingStep() {
+  if (!isStudioPipeline()) {
+    const review = (snapshot && snapshot.pending_review) || null;
+    const stages = (snapshot && snapshot.stages) || (boardState && boardState.stages) || [];
+    return review
+      ? stages.find((step) => step.name === review.stage && needsHumanReview(step)) || null
+      : stages.find(needsHumanReview) || null;
+  }
+  const stages = workspaceStages();
   const review = (snapshot && snapshot.pending_review) || null;
-  const stages = (snapshot && snapshot.stages) || [];
-  const match = review
+  if (review && !["script", "compose"].includes(review.stage)) return null;
+  return (review
     ? stages.find((step) => step.name === review.stage && needsHumanReview(step))
-    : stages.find(needsHumanReview);
-  if (match) return match;
-  const boardStages = (boardState && boardState.stages) || [];
-  return boardStages.find(needsHumanReview) || null;
+    : stages.find(needsHumanReview)) || null;
 }
 
 function firstApplicableIncompleteStage(stages) {
@@ -1196,14 +1249,12 @@ function progressFallback() {
 function nextWorkflowAction(stages, fallback) {
   if (!isStudioPipeline()) return fallback;
   const review = stages.find(needsHumanReview);
-  const recovery = stages.find(automaticRecovery);
   const current = firstApplicableIncompleteStage(stages);
   const label = (step) => step.label || step.name.replace(/_/g, " ");
-  if (recovery) return `Next step: ask the agent to recover the automatic ${label(recovery)} checkpoint, then continue production. Studio cannot approve this stage.`;
   if (review) return `Next step: review ${label(review)} in this panel.`;
   if (current && current.status === "in_progress") return `Next step: agent is working on ${label(current)}. Progress refreshes automatically.`;
   if (current) return `Next step: continue at ${label(current)}. Completed and unselected optional stages are not reopened.`;
-  return "Next step: all applicable stages are complete. Review the export and metadata.";
+  return "Next step: all applicable stages are complete. Review the local export.";
 }
 
 function renderOverview() {
@@ -1225,19 +1276,14 @@ function renderOverview() {
   const awaiting = awaitingStep();
 
   const counter = { value: 0 };
-  const isSetup = (step) => SETUP_STAGE_NAMES.has(step.name) || step.half === "setup";
-  const setupSteps = isStudioPipeline ? stages.filter(isSetup) : [];
-  const productionSteps = isStudioPipeline ? stages.filter((step) => !isSetup(step)) : stages;
-  const recovery = stages.find(automaticRecovery);
   const nextAction = nextWorkflowAction(stages, aggregate.nextAction);
 
   const gateLog = (snapshot && snapshot.gate_log) || [];
   const log = gateLog.length
     ? el("div", { class: "studio-log" },
-      el("div", { class: "studio-subtitle" }, "Recent local gate decisions"),
+      el("div", { class: "studio-subtitle" }, "Recent review notes"),
       ...gateLog.slice().reverse().slice(0, 8).map((entry) => el("div", { class: "studio-log-row" },
-        el("span", { class: "mono" }, entry.decided_at || ""),
-        el("b", {}, entry.stage || ""),
+        el("b", {}, entry.stage === "compose" ? "Finished video" : entry.stage === "script" ? "Script" : entry.stage || ""),
         el("span", {}, entry.action === "approve" ? "approved" : "changes requested"),
         entry.feedback ? el("span", { class: "studio-muted" }, `— ${entry.feedback}`) : null)))
     : null;
@@ -1248,8 +1294,8 @@ function renderOverview() {
 
   return el("div", { class: "studio-stack" },
     el("div", { class: "studio-hero" },
-      el("div", { class: "studio-eyebrow" }, "LIVE WORKFLOW"),
-      el("h2", {}, "Workflow overview"),
+      el("div", { class: "studio-eyebrow" }, "LOCAL PRODUCTION"),
+      el("h2", {}, "Production progress"),
       el("div", { class: "studio-pills" },
         el("span", { class: "chip" },
           aggregate.pipelineLabel || (boardState && boardState.pipeline.pipeline_type) || "unknown"),
@@ -1262,22 +1308,14 @@ function renderOverview() {
     ),
     nextAction && !awaiting ? el("p", { class: "studio-next", role: "status" }, nextAction) : null,
     awaiting ? decisionPanel(awaiting) : el("p", { class: "studio-muted" },
-      recovery
-        ? "No human approval is required for this automatic stage. Recovery guidance is shown above."
-        : "No stage is awaiting review. Progress refreshes while the agent works."),
+      "No stage is awaiting review. Progress refreshes while the agent works."),
     !hasAggregate
       ? el("p", { class: "studio-muted" },
         "Showing the board rail while the Studio progress aggregate loads.")
       : null,
     progressGroup(
-      isStudioPipeline ? "Setup · research to script" : "Workflow steps",
-      setupSteps,
-      counter,
-      aggregate.activeStage,
-    ),
-    progressGroup(
-      isStudioPipeline ? "Production · scene plan to publish" : "Workflow steps",
-      productionSteps,
+      "Workflow steps",
+      stages,
       counter,
       aggregate.activeStage,
     ),
@@ -1499,11 +1537,8 @@ document.addEventListener("keydown", (event) => {
 function renderDocumentList() {
   const docs = (snapshot && snapshot.documents) || [];
   const list = el("div", { class: "studio-doclist" });
-  const inProduction = isStudioPipeline() && productionHasStarted((snapshot && snapshot.stages) || (boardState && boardState.stages) || []);
   if (!docs.length) {
-    list.append(el("p", { class: "studio-muted" }, inProduction
-      ? "No setup documents yet. Production documents appear here as the agent prepares them."
-      : "No documents yet. Create one to keep research or scripts under version control."));
+    list.append(el("p", { class: "studio-muted" }, "No documents yet. Create one to keep research or scripts under version control."));
   }
   for (const doc of docs) {
     list.append(el("button", {
@@ -1523,7 +1558,7 @@ function renderDocumentList() {
     placeholder: "new-document-id (kebab-case)",
     pattern: "[a-z0-9][a-z0-9-]*",
   });
-  if (!inProduction) list.append(el("div", { class: "studio-row" },
+  list.append(el("div", { class: "studio-row" },
     nameInput,
     el("button", {
       type: "button",
@@ -1657,12 +1692,10 @@ async function applyActiveDocumentArtifact(status) {
   try { artifact = JSON.parse(editor ? editor.value : JSON.stringify(canonical ? canonical.artifact : {}, null, 2)); }
   catch (err) { status.textContent = `Structured JSON is invalid: ${err.message || err}`; return; }
   if (isAutomaticStage && !window.confirm(
-    `Apply structured JSON to the automatic ${activeDoc.canonical_stage} stage?\n\n` +
-    "This stage has no human approval route. The current backend marks it awaiting review after Apply; " +
-    "ask the agent to verify the exact artifact and restore the automatic checkpoint before continuing. " +
-    "Downstream approvals may also be invalidated.",
+    `Apply this revision to ${activeDoc.canonical_stage}?\n\n` +
+    "The stage will be validated and saved without an approval gate. Dependent work may need to be regenerated or reviewed again.",
   )) {
-    status.textContent = "Apply cancelled. The automatic checkpoint was not changed.";
+    status.textContent = "Apply cancelled. The stage was not changed.";
     return;
   }
   docSaving = true;
@@ -1678,16 +1711,12 @@ async function applyActiveDocumentArtifact(status) {
     });
     await loadStudio();
     await loadDoc(activeDocId);
-    const checkpointStatus = result.checkpoint && result.checkpoint.status;
-    const recoveryNeeded = isAutomaticStage && (checkpointStatus === "awaiting_human" || (!result.checkpoint && automaticReviewPending(activeDoc.canonical_stage)));
-    docActionError = recoveryNeeded
-      ? `Canonical revision applied, but the automatic ${activeDoc.canonical_stage} stage is awaiting review and has no Studio approval route. Ask the agent to verify this artifact and restore its automatic checkpoint${result.invalidated_stages && result.invalidated_stages.length ? `; downstream approvals invalidated: ${result.invalidated_stages.join(", ")}` : ""}.`
-      : isAutomaticStage
-        ? `Canonical revision applied to the automatic ${activeDoc.canonical_stage} stage${result.invalidated_stages && result.invalidated_stages.length ? `; downstream approvals invalidated: ${result.invalidated_stages.join(", ")}` : ""}. Continue with the agent.`
-        : result.invalidated_stages && result.invalidated_stages.length
-          ? `Canonical revision applied. Downstream approvals invalidated: ${result.invalidated_stages.join(", ")}. Review this stage again.`
-          : "Canonical revision applied. Review this stage again.";
-    flash(recoveryNeeded ? "Canonical revision applied · agent recovery needed" : isAutomaticStage ? "Canonical revision applied" : "Canonical revision applied · approval required", "warn");
+    docActionError = isAutomaticStage
+      ? `Revision saved to ${activeDoc.canonical_stage}${result.invalidated_stages && result.invalidated_stages.length ? `; dependent work to review again: ${result.invalidated_stages.join(", ")}` : ""}.`
+      : result.invalidated_stages && result.invalidated_stages.length
+        ? `Revision saved. Review this stage again; dependent work invalidated: ${result.invalidated_stages.join(", ")}.`
+        : "Revision saved. Review this stage again.";
+    flash(isAutomaticStage ? "Revision saved" : "Revision saved · review required", isAutomaticStage ? "ok" : "warn");
     docSaving = false;
     render();
   } catch (err) {
@@ -1755,7 +1784,7 @@ function renderDocumentEditor() {
       el("h3", {}, activeDoc.title || activeDoc.doc_id),
       el("span", { class: "chip" }, activeDoc.kind || "doc"),
       el("span", { class: `chip projection-${activeDoc.projection_status || "draft"}` }, activeDoc.projection_status || "draft"),
-      el("span", { class: "sd-meta" }, `v${activeDoc.version} · ${String(activeDoc.sha256 || "").slice(0, 12)}…`),
+      el("span", { class: "sd-meta" }, `Version ${activeDoc.version}`),
       el("div", { class: "spacer", style: "flex:1" }),
       picker,
       el("button", {
@@ -1805,9 +1834,9 @@ function renderDocumentEditor() {
         el("div", { class: "studio-pane-head" }, "LIVE PREVIEW · UNSAVED"),
         preview)),
     activeDoc.canonical_stage ? el("details", { class: "studio-canonical-panel" },
-      el("summary", {}, canonical ? `Canonical ${canonical.name} JSON · ${String(canonical.sha256).slice(0, 12)}…` : candidate ? `Candidate ${activeDoc.canonical_stage} JSON · ${String(candidate.sha256).slice(0, 12)}…` : `Create canonical ${activeDoc.canonical_stage} JSON`),
+      el("summary", {}, canonical ? "Edit production data (advanced)" : candidate ? "Review candidate production data (advanced)" : `Create ${activeDoc.canonical_stage} production data (advanced)`),
       el("p", { class: "studio-muted" }, isAutomaticStage
-        ? "Advanced recovery for an automatic stage. Applying validates and writes canonical JSON, then re-derives the projection and may invalidate dependent approvals. The current backend marks this stage awaiting review even though Studio has no approval route; confirmation explains the agent recovery step before anything changes."
+        ? "Applying validates and saves this stage without an approval gate, re-derives the readable document, and marks dependent work for review."
         : canonical
           ? "Production source of truth. Applying validates this exact structured object, writes canonical JSON, re-derives the readable projection, reopens this gate, and invalidates dependent approvals."
           : candidate
@@ -2371,7 +2400,7 @@ function refreshNarrationLine(line, updated) {
 
 async function reviewTakeTranscript(line, take, reviewed) {
   if (narrationInteractionBlocked()) return;
-  if (reviewed && !window.confirm(`Mark take ${take.take_id} transcript as reviewed against the audio? This is review evidence, not narration approval.`)) return;
+  if (reviewed && !window.confirm(`Mark take ${take.take_id} transcript as reviewed against the audio? This records transcript review evidence for the selected take.`)) return;
   try {
     const updated = await sendJSON(
       `/api/studio/${pid}/narration/${encodeURIComponent(line.line_id)}/takes/${encodeURIComponent(take.take_id)}/review`,
@@ -2459,7 +2488,7 @@ function takeChips(line) {
 }
 
 function narrationSetupChangeBlocked() {
-  return !narration || narration.editable !== true || narration.setup_locked === true || Boolean(narrationRevisionWarning);
+  return !narration || narration.editable !== true || Boolean(narrationRevisionWarning);
 }
 
 function narrationCanonicalVoiceMatches() {
@@ -2473,8 +2502,8 @@ function narrationBatchBlocked() {
   return narrationInteractionBlocked() || !narration || narration.editable !== true || Boolean(narrationRevisionWarning);
 }
 
-// Rebuild the batch from the saved takes, never from an earlier generation response.
-// A matching take is not an approval: sample listening and the explicit Generate/Continue action still apply.
+// Rebuild the batch from saved takes. Playback and transcript checks remain
+// available, but no narration approval or reviewed sample gates generation.
 function narrationBatchPlan(language = narrationAudioLanguage) {
   const voice = selectedVoice();
   const remaining = [];
@@ -2505,7 +2534,7 @@ function narrationBatchPlan(language = narrationAudioLanguage) {
 }
 
 function updateNarrationBatchControls(button, summary) {
-  const { sample, remaining, count, mismatch } = narrationBatchPlan();
+  const { remaining, count, mismatch } = narrationBatchPlan();
   const pending = remaining.length;
   const language = narrationLanguageName(narrationAudioLanguage === "translation" ? narrationDraft.targetLanguage : narration.source_language);
   summary.textContent = `${count} of ${narration.lines.length} lines selected · ${language} · ${pending} remaining. Change selection in Takes and transcripts.`;
@@ -2518,7 +2547,7 @@ function updateNarrationBatchControls(button, summary) {
   }
   button.disabled = narrationBatchBlocked() || !pending;
   button.textContent = !count ? "Select lines first" : !pending ? "All selected lines generated"
-    : sample ? `Review sample & continue (${pending} remaining)…` : `Generate ${language} sample (1 of ${pending})…`;
+    : `Generate ${language} audio (${pending} remaining)…`;
 }
 
 function narrationLineGenerationBlocked(line) {
@@ -2559,7 +2588,7 @@ function syncNarrationDirtyState() {
 }
 
 function narrationTargetCell(line) {
-  const editable = narrationStudioOpen && !narrationTranslationBusy && !narrationTranslationConsent && narration && narration.editable === true && narration.setup_locked !== true && !narrationRevisionWarning;
+  const editable = narrationStudioOpen && !narrationTranslationBusy && !narrationTranslationConsent && narration && narration.editable === true && !narrationRevisionWarning;
   const value = narrationDraft && narrationDraft.texts[line.line_id] != null
     ? narrationDraft.texts[line.line_id]
     : line.translated_text || "";
@@ -2630,7 +2659,7 @@ function narrationChanges() {
 
 async function saveNarration() {
   if (!narrationStudioOpen || !narrationDraft || narrationSaving || narrationInteractionBlocked()) return;
-  if (narrationSetupChangeBlocked()) { flash(narration && narration.setup_locked_reason || "Reload the editable narration revision before saving", "warn"); return; }
+  if (narrationSetupChangeBlocked()) { flash("Reload the editable narration revision before saving", "warn"); return; }
   const changes = narrationChanges();
   const provenance = narrationDraft.translationProvenance;
   const targetLanguage = narrationDraft.targetLanguage.trim();
@@ -2728,8 +2757,8 @@ function renderNarration() {
   if (sourceOnlyNarrationSelected(stages)) {
     return el("section", { class: "studio-empty", "data-narration-inactive": "true", "aria-labelledby": "narration-inactive-title" },
       el("h3", { id: "narration-inactive-title" }, "Production narration was not selected for this film"),
-      el("p", { class: "studio-muted" }, "Translation, AI33 generation, ASR, and approval are inactive for this source-only film."),
-      el("button", { type: "button", class: "studio-btn primary", onclick: () => switchTab("overview") }, "Back to Workflow"));
+      el("p", { class: "studio-muted" }, "Translation, AI33 generation, and ASR are inactive for this source-only film. The Narration script remains available in Documents."),
+      el("button", { type: "button", class: "studio-btn primary", onclick: () => switchTab("progress") }, "Back to Progress"));
   }
   if (!narration) return el("div", { class: "studio-muted" }, "Loading narration…");
   if (!narration.found) {
@@ -2898,7 +2927,7 @@ async function saveSelectedNarrationVoice() {
   if (narrationConsentConflictBlocked() || narrationVoiceConsent) return;
   narrationVoiceError = "";
   if (narrationRevisionWarning) { flash("Reload the changed narration revision before saving voice", "warn"); return; }
-  if (!narration || narration.editable !== true || narration.setup_locked === true) { flash(narration && narration.setup_locked_reason || "Narration setup is not editable", "warn"); return; }
+  if (!narration || narration.editable !== true) { flash("Narration setup is not editable", "warn"); return; }
   const voice = selectedVoice();
   if (!voice || !narrationDraft) { flash("Choose a voice from the live AI33 catalog", "warn"); return; }
   narrationVoiceConsent = { kind: "voice", voice: { id: voice.id, name: voice.name }, digest: narrationDraft.digest };
@@ -3011,30 +3040,6 @@ function narrationVoiceConsentContent(consent) {
         el("button", { type: "button", class: "studio-btn primary", "data-narration-confirm-voice": "1", onclick: confirmNarrationVoiceConsent }, "Save canonical voice"),
         el("button", { type: "button", class: "studio-btn", "data-narration-cancel-voice": "1", onclick: cancelNarrationVoiceConsent }, "Cancel")));
   }
-  if (consent.kind === "sample-review") {
-    const sample = consent.sample;
-    const line = narration.lines.find((item) => item.line_id === sample.lineId);
-    const take = line?.takes?.find((item) => item.take_id === sample.takeId);
-    const heard = take?.transcript?.segments?.map(segment => segment.text).join(" ");
-    const language = narrationTakeLanguage(line, take);
-    const verifyFirst = !heard && consent.request.generation_language === "translation";
-    return el("section", { class: "narration-translation-consent", role: "dialog", "aria-modal": "false", "aria-labelledby": "narration-voice-consent-title", "data-narration-voice-consent": "sample-review" },
-      el("h3", { id: "narration-voice-consent-title" }, `Review ${narrationLanguageName(language)} sample · ${consent.request.line_ids.length} remaining`),
-      el("p", { lang: language }, sample.text),
-      take?.media_path ? el("button", { type: "button", class: "studio-btn", onclick: () => playTake(sample.lineId, take) }, "Play saved sample") : null,
-      el("p", { class: "studio-muted" }, heard ? `Local transcript: ${heard}` : "No transcript. Check the saved audio locally before continuing."),
-      !heard && take ? el("button", { type: "button", class: "studio-btn", onclick: () => {
-        cancelNarrationVoiceConsent();
-        return transcribeTake(line, take);
-      } }, "Check speech locally") : null,
-      el("dl", { class: "narration-translation-consent-details" },
-        detail("Sample line", sample.lineId), detail("Take", sample.takeId), detail("SHA-256", sample.sha256),
-        detail("Saved output", sample.outputPath)),
-      el("p", { class: "narration-translation-consent-warning" }, "Listen before continuing. If the words or language are wrong, cancel and change the voice or regenerate this line. Continuing generates the explicitly selected remaining lines after exact sample validation, with no automatic retry."),
-      el("div", { class: "narration-translation-consent-actions" },
-        el("button", { type: "button", class: "studio-btn primary", disabled: verifyFirst ? "disabled" : null, "data-narration-confirm-sample-review": "1", onclick: () => prepareNarrationVoiceBatch(consent.request, { sampleReviewed: true }) }, "I heard the correct sentence · Continue"),
-        el("button", { type: "button", class: "studio-btn", "data-narration-cancel-voice": "1", onclick: cancelNarrationVoiceConsent }, "Cancel")));
-  }
   return el("section", { class: "narration-translation-consent", role: "status", "aria-live": "polite", "data-narration-voice-consent": consent.kind },
     el("p", {}, "Generating the explicitly selected AI33 audio. Exact revision, voice, lines, settings, and output paths are validated; no automatic retry."));
 }
@@ -3125,7 +3130,7 @@ function refreshNarrationTranslationState({ focus = "none" } = {}) {
   const saveVoiceButton = modalHost.querySelector("[data-narration-save-voice]");
   if (saveVoiceButton) saveVoiceButton.disabled = interactionBlocked || setupBlocked || !selectedVoice();
   modalHost.querySelectorAll('[data-line-field="target"]').forEach((cell) => {
-    const editable = !interactionBlocked && narration && narration.editable === true && narration.setup_locked !== true && !narrationRevisionWarning;
+    const editable = !interactionBlocked && narration && narration.editable === true && !narrationRevisionWarning;
     cell.classList.toggle("is-editable", Boolean(editable));
     cell.setAttribute("contenteditable", editable ? "true" : "false");
     cell.setAttribute("aria-readonly", editable ? "false" : "true");
@@ -3152,7 +3157,7 @@ async function translateProductionNarration() {
   if (narrationInteractionBlocked()) return;
   narrationVoiceError = "";
   if (narrationRevisionWarning) { flash("Reload the changed narration revision before translating", "warn"); return; }
-  if (!narration || narration.editable !== true || narration.setup_locked === true) { flash(narration && narration.setup_locked_reason || "Narration setup is not editable", "warn"); return; }
+  if (!narration || narration.editable !== true) { flash("Narration setup is not editable", "warn"); return; }
   const targetLanguage = narrationDraft && narrationDraft.targetLanguage.trim();
   const model = selectedNarrationTranslationModelDetails();
   if (!targetLanguage || !narrationDraft) { flash("Choose the target production language first", "warn"); return; }
@@ -3660,7 +3665,7 @@ async function openNarrationStudio() {
     if (selected && selected.transcript_error) {
       reviewItems.push({ line, lineIndex, transcriptDetails: el("div", { class: "studio-error narration-transcript-error", role: "status", "data-transcript-error-take-id": selected.take_id },
         el("p", {}, `Generated — transcript unavailable. ${selected.transcript_error}`),
-        el("p", { class: "studio-muted" }, "Audio is saved, selected, and playable. Retry local ASR, then review the transcript before narration approval."),
+        el("p", { class: "studio-muted" }, "Audio is saved, selected, and playable. Retry local ASR, then review the transcript against the audio."),
         el("button", { type: "button", class: "studio-btn", disabled: narrationInteractionBlocked() ? "disabled" : null, onclick: () => transcribeTake(line, selected) }, "Retry ASR")) });
     }
     if (transcript) {
@@ -3715,18 +3720,15 @@ async function openNarrationStudio() {
         el("div", { class: "narration-notices" },
           narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null,
           narrationRevisionWarning ? el("p", { class: "studio-error", role: "alert", "data-narration-revision-warning": "1" }, narrationRevisionWarning) : null,
-          narration.setup_locked ? el("div", { class: "studio-error", role: "status", "data-narration-setup-locked": "1" },
-            el("p", {}, narration.setup_locked_reason || "Narration is approved and its setup is locked."),
-            el("p", {}, "Playback, transcript review, and generation under the standing AI33/A6 authorization remain available. To change the canonical voice or translation, explicitly apply a canonical narration revision and complete a new editorial approval; exact generation-plan validation still applies."),
-            revisionDocument ? el("button", {
-              type: "button", class: "studio-btn primary", "data-narration-revision-document": revisionDocument.doc_id,
-              onclick: async () => {
-                if (!guardUnsaved(revisionDocument.doc_id)) return;
-                narrationDirty = false;
-                closeNarrationStudio();
-                await openStudioDoc(revisionDocument.doc_id, revisionDocument.latest_version);
-              },
-            }, "Open canonical narration revision") : el("p", {}, "Open Documents and create or select the narration_lines projection to apply an explicit canonical revision and re-review it.")) : null,
+          revisionDocument ? el("button", {
+            type: "button", class: "studio-btn", "data-narration-revision-document": revisionDocument.doc_id,
+            onclick: async () => {
+              if (!guardUnsaved(revisionDocument.doc_id)) return;
+              narrationDirty = false;
+              closeNarrationStudio();
+              await openStudioDoc(revisionDocument.doc_id, revisionDocument.latest_version);
+            },
+          }, "Open narration script in Documents") : null,
           narrationReviewNotice ? el("p", { class: "studio-muted", role: "status", "data-narration-review-notice": "1" }, narrationReviewNotice) : null),
         el("div", { class: "narration-compare" },
           el("div", { class: "narration-compare-chrome" }, compareHead, panelBar),
@@ -3935,58 +3937,21 @@ async function generateVoiceBatch({ lineId = null } = {}) {
   const voice = selectedVoice();
   if (!voice) { flash("Choose a voice from the live AI33 clone catalog", "warn"); return; }
   if (!narrationCanonicalVoiceMatches()) { flash("Save this exact live-catalog voice as canonical before generation", "warn"); return; }
-  const { sample, remaining, mismatch } = narrationBatchPlan();
+  const { remaining, mismatch } = narrationBatchPlan();
   if (!singleLine && mismatch) { flash("Resolve the mismatched recording before continuing.", "warn"); return; }
   const chosenIds = lineId ? [lineId] : remaining;
   if (!chosenIds.length) { flash("No selected lines need audio. Use Regenerate on a specific line to replace its take.", "warn"); return; }
   if (chosenIds.length > 200) { flash("AI33 batches are capped at 200 lines; select a subset first", "warn"); return; }
   const request = {
-    consent_scope: "sample", voice_id: voice.id, voice_name: voice.name,
-    line_ids: [chosenIds[0]], expected_digest: narrationDraft.digest,
-    generation_language: generationLanguage, settings, output_locations: outputLocations, sample_approval: null,
+    consent_scope: "batch", voice_id: voice.id, voice_name: voice.name,
+    line_ids: chosenIds, expected_digest: narrationDraft.digest,
+    generation_language: generationLanguage, settings, output_locations: outputLocations,
   };
-  if (!singleLine && sample) {
-    narrationVoiceConsent = {
-      kind: "sample-review", sample, request: { ...request, line_ids: chosenIds },
-      voice: { id: voice.id, name: voice.name }, digest: narrationDraft.digest,
-    };
-    refreshNarrationTranslationState({ focus: "voice-consent" });
-    return;
-  }
-  await prepareNarrationVoiceBatch(request, { continueBatch: !singleLine && chosenIds.length > 1 });
+  await prepareNarrationVoiceBatch(request);
 }
 
-async function prepareNarrationVoiceBatch(request, { sampleReviewed = false, continueBatch = false } = {}) {
+async function prepareNarrationVoiceBatch(request) {
   if (narrationConsentConflictBlocked() || !narrationDraft) return;
-  if (sampleReviewed) {
-    const review = narrationVoiceConsent;
-    const current = narrationBatchPlan();
-    if (!review || review.kind !== "sample-review" || narrationRevisionWarning || narrationDraft.digest !== review.digest
-      || current.sample?.takeId !== review.sample.takeId || current.sample?.sha256 !== review.sample.sha256
-      || JSON.stringify(current.remaining) !== JSON.stringify(request.line_ids)) {
-      narrationVoiceConsent = null;
-      narrationVoiceError = "The sample or narration revision changed. Review the current Studio state and retry.";
-      refreshNarrationTranslationState();
-      return;
-    }
-    const lineIds = request.line_ids.filter((id) => id !== review.sample.lineId);
-    if (!lineIds.length) {
-      narrationVoiceConsent = null;
-      flash("All selected lines are covered by the reviewed sample", "ok");
-      refreshNarrationTranslationState();
-      return;
-    }
-    const consent = {
-      kind: "batch", voice: review.voice, digest: review.digest, sample: review.sample,
-      request: { ...request, line_ids: lineIds, consent_scope: "batch", sample_approval: {
-        line_id: review.sample.lineId, take_id: review.sample.takeId,
-        sha256: review.sample.sha256, reviewed: true,
-      } },
-    };
-    narrationVoiceConsent = consent;
-    await confirmNarrationVoiceConsent();
-    return;
-  }
   narrationVoicePlanBusy = true;
   narrationVoiceError = "";
   narrationError = "";
@@ -3998,11 +3963,9 @@ async function prepareNarrationVoiceBatch(request, { sampleReviewed = false, con
       narrationVoiceError = "Voice or narration revision changed while preparing generation. Review the current Studio state and retry.";
       return;
     }
-    const exact = plan.lines[0];
     const consent = {
-      kind: "sample", continueBatch, request: { ...request, ...plan },
+      kind: "batch", request: { ...request, ...plan },
       voice: { id: voice.id, name: voice.name }, digest: plan.expected_digest,
-      exact: { text: exact.text, output_path: exact.output_path },
     };
     narrationVoiceConsent = consent;
     narrationVoicePlanBusy = false;
@@ -4015,7 +3978,6 @@ async function prepareNarrationVoiceBatch(request, { sampleReviewed = false, con
 }
 
 async function executeNarrationVoiceBatch(consent) {
-  let showReview = false;
   voiceBatchBusy = true;
   narrationVoiceError = "";
   narrationError = "";
@@ -4025,15 +3987,11 @@ async function executeNarrationVoiceBatch(consent) {
     const updated = await api(`/api/studio/${pid}/narration`);
     applyNarration(updated);
     if (result.failure) narrationVoiceError = `Stopped at ${result.failure.line_id}: ${result.failure.detail || "Generation failed"}. No automatic retry.`;
-    const plan = narrationBatchPlan();
-    showReview = consent.continueBatch && !result.failure && plan.remaining.length > 0
-      && plan.sample && plan.sample.takeId === result.generated?.[0]?.take?.take_id;
     const asrFailures = (result.generated || []).filter((item) => item.take && item.take.transcript_error).length;
     flash(`Generated ${result.generated.length} AI33 line${result.generated.length === 1 ? "" : "s"}${asrFailures ? ` · ${asrFailures} transcript unavailable; audio playable and needs ASR review` : ""}${result.failure ? ` · stopped at ${result.failure.line_id}` : ""}`, result.failure || asrFailures ? "warn" : "ok");
   } catch (err) { narrationVoiceError = String(err.message || err); }
   finally { voiceBatchBusy = false; }
   if (narrationStudioOpen) await openNarrationStudio(); else render();
-  if (showReview && narrationStudioOpen) await generateVoiceBatch();
 }
 
 function renderProjectHeader() {
@@ -4048,7 +4006,7 @@ function renderProjectHeader() {
   ].filter(Boolean));
 
   const stages = Array.isArray(boardState.stages) ? boardState.stages : [];
-  const awaiting = stages.find((stage) => stage.status === "awaiting_human" && !sourceOnlyNarrationSelected([stage]));
+  const awaiting = stages.find(needsHumanReview);
   const inProgress = stages.find((stage) => stage.status === "in_progress" && !sourceOnlyNarrationSelected([stage]));
   const stalled = stages.find((stage) => stage.stalled && !sourceOnlyNarrationSelected([stage]));
   let status;
@@ -4095,15 +4053,9 @@ function renderProjectHeader() {
 function render() {
   renderProjectShell();
   renderProjectHeader();
-  const stages = (snapshot && snapshot.stages) || (boardState && boardState.stages) || [];
-  const hiddenTab = productionHasStarted(stages) && (tab === "channel" || tab === "competitors");
-  if (isStudioPipeline() && hiddenTab) {
-    tab = "overview";
-    syncTabHash();
-  }
   renderTabs();
   const nodes = [];
-  if (tab === "overview") {
+  if (tab === "progress") {
     const host = el("div", { "data-studio-progress": "1" });
     host.append(renderOverview());
     nodes.push(host);

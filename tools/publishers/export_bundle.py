@@ -111,6 +111,14 @@ class ExportBundle(BaseTool):
                 "type": "string",
                 "description": "Override the ISO-8601 timestamp (mainly for deterministic tests).",
             },
+            "studio_project_dir": {
+                "type": "string",
+                "description": "Studio project directory; when supplied, export requires the current Compose finished-video receipt.",
+            },
+            "compose_approval_receipt_id": {
+                "type": "string",
+                "description": "Durable Compose receipt authorizing this exact source file for local export.",
+            },
         },
     }
     output_schema = {
@@ -161,8 +169,51 @@ class ExportBundle(BaseTool):
         if not video_path.is_file():
             return ToolResult(success=False, error=f"video_path not found: {video_path}")
 
+        authorization = None
+        receipt_id = inputs.get("compose_approval_receipt_id")
+        try:
+            from backlot.studio import StudioError, verify_compose_export_authorization
+            from lib.checkpoint import read_checkpoint
+            from lib.paths import PROJECTS_DIR
+            explicit_project = inputs.get("studio_project_dir")
+            project_dir = Path(explicit_project).expanduser().resolve() if explicit_project else None
+            if project_dir is None:
+                video_resolved = video_path.resolve()
+                for parent in (video_resolved.parent, *video_resolved.parents):
+                    try:
+                        relative = parent.relative_to(PROJECTS_DIR.resolve())
+                    except ValueError:
+                        continue
+                    if not relative.parts:
+                        continue
+                    candidate = PROJECTS_DIR / relative.parts[0]
+                    try:
+                        checkpoint = read_checkpoint(PROJECTS_DIR, candidate.name, "compose")
+                    except (OSError, ValueError, TypeError):
+                        continue
+                    if isinstance(checkpoint, dict) and checkpoint.get("pipeline_type") == "openmontage-studio":
+                        project_dir = candidate
+                        break
+            if project_dir is None and (explicit_project or receipt_id):
+                return ToolResult(success=False, error="a valid Studio project and current Compose approval receipt are required")
+            if project_dir is not None:
+                authorization = verify_compose_export_authorization(project_dir, str(video_path), receipt_id)
+                if not authorization.get("required"):
+                    return ToolResult(success=False, error="the selected project is not an OpenMontage Studio project")
+        except StudioError as exc:
+            return ToolResult(success=False, error=exc.detail)
+        except (OSError, TypeError, ValueError):
+            return ToolResult(success=False, error="the Studio project and Compose approval receipt could not be validated")
+
         title = inputs["title"]
         project_name = inputs.get("project_name") or self._infer_project_name(video_path)
+
+        source_sha256 = None
+        if authorization and authorization.get("required"):
+            import hashlib
+            source_sha256 = hashlib.sha256(video_path.read_bytes()).hexdigest()
+            if source_sha256 != authorization["source"]["sha256"]:
+                return ToolResult(success=False, error="source video changed after Compose approval")
 
         # Explicitly-provided optional assets must exist — silently dropping them
         # would ship a publish package missing part of an approved deliverable.
@@ -180,15 +231,44 @@ class ExportBundle(BaseTool):
         video_dir = export_root / "video"
         meta_dir = export_root / "metadata"
         thumb_dir = export_root / "thumbnails"
+        export_root_preexisting = export_root.exists()
         for d in (video_dir, meta_dir, thumb_dir):
             d.mkdir(parents=True, exist_ok=True)
 
         files_written: list[str] = []
+        previous_files: dict[str, Optional[bytes]] = {}
+
+        def write_bytes(path: Path, data: bytes) -> None:
+            if str(path) not in previous_files:
+                previous_files[str(path)] = path.read_bytes() if path.is_file() else None
+            path.write_bytes(data)
+            if str(path) not in files_written:
+                files_written.append(str(path))
+
+        def copy_file(source: Path, destination: Path) -> None:
+            if str(destination) not in previous_files:
+                previous_files[str(destination)] = destination.read_bytes() if destination.is_file() else None
+            shutil.copy2(source, destination)
+            if str(destination) not in files_written:
+                files_written.append(str(destination))
+
+        def fail_export(message: str) -> ToolResult:
+            for filename, previous in previous_files.items():
+                path = Path(filename)
+                try:
+                    if previous is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.write_bytes(previous)
+                except OSError:
+                    pass
+            if not export_root_preexisting:
+                shutil.rmtree(export_root, ignore_errors=True)
+            return ToolResult(success=False, error=message)
 
         # Video
         out_video = video_dir / f"output{video_path.suffix or '.mp4'}"
-        shutil.copy2(video_path, out_video)
-        files_written.append(str(out_video))
+        copy_file(video_path, out_video)
 
         # Subtitles (optional)
         subs_in = inputs.get("subtitles_path")
@@ -196,8 +276,7 @@ class ExportBundle(BaseTool):
             subs_in = Path(subs_in).expanduser()
             if subs_in.is_file():
                 out_subs = video_dir / f"subtitles{subs_in.suffix or '.srt'}"
-                shutil.copy2(subs_in, out_subs)
-                files_written.append(str(out_subs))
+                copy_file(subs_in, out_subs)
 
         description = inputs.get("description", "")
         tags = inputs.get("tags", []) or []
@@ -214,40 +293,34 @@ class ExportBundle(BaseTool):
             "chapters": chapters,
         }
         meta_json = meta_dir / "metadata.json"
-        meta_json.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-        files_written.append(str(meta_json))
+        write_bytes(meta_json, json.dumps(metadata, indent=2).encode("utf-8"))
 
         # description.txt (description + chapters appended, ready to paste)
         desc_parts = [description] if description else []
         if chapter_lines:
             desc_parts.append("\n".join(chapter_lines))
         desc_txt = meta_dir / "description.txt"
-        desc_txt.write_text("\n\n".join(desc_parts) + ("\n" if desc_parts else ""), encoding="utf-8")
-        files_written.append(str(desc_txt))
+        write_bytes(desc_txt, ("\n\n".join(desc_parts) + ("\n" if desc_parts else "")).encode("utf-8"))
 
         # tags.txt (one per line)
         if tags:
             tags_txt = meta_dir / "tags.txt"
-            tags_txt.write_text("\n".join(tags) + "\n", encoding="utf-8")
-            files_written.append(str(tags_txt))
+            write_bytes(tags_txt, ("\n".join(tags) + "\n").encode("utf-8"))
 
         # chapters.txt
         if chapter_lines:
             chapters_txt = meta_dir / "chapters.txt"
-            chapters_txt.write_text("\n".join(chapter_lines) + "\n", encoding="utf-8")
-            files_written.append(str(chapters_txt))
+            write_bytes(chapters_txt, ("\n".join(chapter_lines) + "\n").encode("utf-8"))
 
         # Thumbnail: real image if given, else concept JSON
         thumb_in = inputs.get("thumbnail_path")
         if thumb_in and Path(thumb_in).expanduser().is_file():
             thumb_in = Path(thumb_in).expanduser()
             out_thumb = thumb_dir / f"thumbnail{thumb_in.suffix or '.png'}"
-            shutil.copy2(thumb_in, out_thumb)
-            files_written.append(str(out_thumb))
+            copy_file(thumb_in, out_thumb)
         elif inputs.get("thumbnail_concept"):
             concept = thumb_dir / "concept.json"
-            concept.write_text(json.dumps(inputs["thumbnail_concept"], indent=2), encoding="utf-8")
-            files_written.append(str(concept))
+            write_bytes(concept, json.dumps(inputs["thumbnail_concept"], indent=2).encode("utf-8"))
 
         timestamp = inputs.get("timestamp") or datetime.now(timezone.utc).isoformat()
         entry: dict[str, Any] = {
@@ -265,7 +338,30 @@ class ExportBundle(BaseTool):
         if inputs.get("visibility"):
             entry["visibility"] = inputs["visibility"]
 
+        if authorization and authorization.get("required"):
+            import hashlib
+            export_sha256 = hashlib.sha256(out_video.read_bytes()).hexdigest()
+            from tools.video._shared import probe_output
+            probe = probe_output(out_video)
+            if export_sha256 != source_sha256 or probe.get("valid_container") is not True or not probe.get("video_codec"):
+                return fail_export("exported video failed digest or media validation")
+            entry["source_sha256"] = source_sha256
+            entry["export_sha256"] = export_sha256
+            evidence = {
+                "valid_container": True,
+                "duration_seconds": probe.get("duration_seconds"),
+                "resolution": f"{probe['video_width']}x{probe['video_height']}" if probe.get("video_width") and probe.get("video_height") else None,
+                "has_audio": bool(probe.get("audio_streams")) if "audio_streams" in probe else None,
+            }
+            entry["probe_evidence"] = {key: value for key, value in evidence.items() if value is not None}
+
         publish_log = {"version": "1.0", "entries": [entry]}
+        if authorization and authorization.get("required"):
+            publish_log["metadata"] = {
+                "compose_approval_receipt_id": authorization["receipt_id"],
+                "finished_video": authorization["finished_video"],
+                "source_verified_at": authorization["source"]["verified_at"],
+            }
 
         # Validate against the canonical schema so a bad entry fails here, not at checkpoint.
         try:
@@ -273,7 +369,7 @@ class ExportBundle(BaseTool):
 
             validate_artifact("publish_log", publish_log)
         except Exception as exc:  # pragma: no cover - defensive
-            return ToolResult(success=False, error=f"publish_log failed schema validation: {exc}")
+            return fail_export(f"publish_log failed schema validation: {exc}")
 
         return ToolResult(
             success=True,

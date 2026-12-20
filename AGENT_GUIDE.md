@@ -95,7 +95,7 @@ For any meaningful production decision, the agent must communicate the decision 
 
 On 2026-12-20 the user explicitly authorized premium AI33 voice and A6 image generation as standing workflow policy `openmotion-paid-ai33-a6-2026-12-20`. For those two generation operations, do not ask for budget, estimated-cost, spending, per-call confirmation, or per-batch paid-consent approval. Announce the selected tool/provider/model or exact clone voice and proceed after the required exact plan validation. Record the policy ID in generation plans/receipts when the surface supports it.
 
-This authorization does not cover separately gated language-services operations, AI33 clone creation/deletion, other providers, or other operation types. It does not waive production-plan approval, canonical voice/sample review, script/scene/asset/final-picture/export/metadata/publish approvals, material rights, major-change approval, or no-substitution rules. Ambiguous paid outcomes still stop for deliberate reconciliation and are never retried automatically. Backlot records a pending marker immediately before an actual paid POST in `.backlot/paid-outcomes.json`; pending/unknown outcomes survive process restart and block recovery until deliberate reconciliation. Validation failures, missing provider configuration, catalog/preflight failures, and definitive provider rejections do not create an unknown outcome.
+This authorization does not cover separately gated language-services operations, AI33 clone creation/deletion, other providers, or other operation types. It does not waive material rights, major-change approval, no-substitution rules, or the OpenMontage Studio Script and finished-video checks. Narration playback/transcript review and exact per-line generation-plan validation remain quality controls, not workflow approval gates. Ambiguous paid outcomes still stop for deliberate reconciliation and are never retried automatically. Backlot records a pending marker immediately before an actual paid POST in `.backlot/paid-outcomes.json`; pending/unknown outcomes survive process restart and block recovery until deliberate reconciliation. Validation failures, missing provider configuration, catalog/preflight failures, and definitive provider rejections do not create an unknown outcome.
 
 ### Announce Before Execution
 
@@ -105,7 +105,7 @@ Before any paid or consequential generation call, state:
 - the provider,
 - the model or provider variant,
 - the reason it was chosen,
-- whether it is a sample or a batch run.
+- whether it is a single line or an exact multi-line batch.
 
 ### Ask Before Major Changes
 
@@ -115,8 +115,7 @@ The agent must ask the user before changing any major production choice, includi
 - switching model family or provider variant,
 - switching from video-led to still-led treatment,
 - switching composition engine when that changes the output character,
-- dropping narration, music, or other approved creative elements,
-- changing from sample mode to batch mode.
+- dropping narration, music, or other selected creative elements.
 
 Minor prompt refinements inside an already approved provider/model path do not require separate approval unless they materially change the creative direction.
 
@@ -128,7 +127,7 @@ Editing only a downstream artifact (the `asset_manifest`, a prop) while leaving 
 
 ### Present Both Composition Runtimes (HARD RULE)
 
-When both Remotion and HyperFrames are available on the machine (check `video_compose.get_info()["render_engines"]`), the agent **MUST present both options to the user** before locking `render_runtime` at the proposal stage. The agent MAY recommend one with rationale — but silently picking a "default" is forbidden even when the pipeline manifest or a director skill suggests one. For `openmontage-studio`, record the person's explicit choice in `proposal_packet.production_plan.render_runtime` before presenting the proposal for Studio approval; approval locks that choice. An older pending proposal with no runtime uses Studio's explicit approval-time runtime selector, not an agent-written approval or an unnecessary apply of an unchanged packet.
+When both Remotion and HyperFrames are available on the machine (check `video_compose.get_info()["render_engines"]`), the agent **MUST present both options to the user** before recording `render_runtime` in the proposal. The agent MAY recommend one with rationale — but silently picking a "default" is forbidden even when the pipeline manifest or a director skill suggests one. For `openmontage-studio`, Proposal is editable and ungated: record the selected choice in `proposal_packet.production_plan.render_runtime` through normal revision/canonical apply. There is no Proposal approval receipt or approval-time runtime selector; later revisions invalidate dependent work.
 
 The presentation MUST include, for each runtime:
 
@@ -136,7 +135,7 @@ The presentation MUST include, for each runtime:
 2. A one-sentence honest tradeoff (why it might not be the right pick here).
 3. The agent's recommendation and the reason, tied to the brief's delivery_promise and visual approach.
 
-Then wait for explicit user approval before advancing. Record the full shortlist — BOTH runtimes plus any "ffmpeg" option that applies — as `options_considered` in the `render_runtime_selection` decision logged in `decision_log`. A decision log entry with only one runtime considered when both were available is a CRITICAL reviewer finding.
+Record the person's explicit choice before advancing. Record the full shortlist — BOTH runtimes plus any "ffmpeg" option that applies — as `options_considered` in the `render_runtime_selection` decision logged in `decision_log`. A decision log entry with only one runtime considered when both were available is a CRITICAL reviewer finding.
 
 Exception: if only one runtime is available on the machine, the agent proceeds with it but MUST say so explicitly ("HyperFrames isn't installed on this machine; I'm proceeding with Remotion. Install HyperFrames if you want the alternative."). The `render_runtime_selection` decision still records the unavailable option as `rejected_because: "runtime not available on this machine"`.
 
@@ -190,7 +189,7 @@ The agent itself orchestrates the production state machine:
 
 `research -> proposal -> script -> scene_plan -> assets -> edit -> compose`
 
-The `openmontage-studio` pipeline inserts optional production `narration_lines` between `script` and `scene_plan` and adds `publish`: `research -> proposal -> script -> [optional narration_lines] -> scene_plan -> assets -> edit -> compose -> publish`. When production narration is independently selected, it is completed and approved in Backlot Studio before scene planning; a source-only film skips AI33 generation, ASR, and narration approval. Setup asks for source language only.
+The `openmontage-studio` pipeline inserts optional production `narration_lines` between `script` and `scene_plan` and adds `publish`: `research -> proposal -> script -> [optional narration_lines] -> scene_plan -> assets -> edit -> compose -> publish`. Only `script` and `compose` are human approval gates. Compose is the pre-export finished-video check: the reviewer plays and inspects the exact rendered output and its render/final-review documents, then its durable receipt authorizes Publish. Publish is ungated local export and must verify the current Compose receipt and exact source/export digests. Proposal, Narration, Scene Plan, Assets, Edit, and Publish are ungated. Narration playback and transcript checks remain in Narration; its script stays in Documents. The unified conversation reuses supplied inputs and asks only for important missing information; production narration is a separate explicit decision.
 
 The agent:
 
@@ -212,12 +211,36 @@ or awaiting checkpoint.
 
 Canonical apply is for an actual projection edit that must change production data.
 Do not apply an unchanged or already synchronized artifact to satisfy a resume,
-save, status check, or approval. For an ungated stage such as OpenMontage Studio
-`edit` or `compose`, complete the stage directly after review; do not send it
-through `awaiting_human` or request a Studio approval the manifest does not define.
+save, status check, or approval. For an ungated OpenMontage Studio stage, complete
+the stage directly after verification; do not send it through `awaiting_human` or
+request a Studio approval the manifest does not define. Only `script` and `compose`
+require Studio approval; `compose` approval precedes the receipt-verified Publish export.
 If an implementation route forces an automatic stage into `awaiting_human`, report
 that contract mismatch and use the normal checkpoint API to record the verified
 automatic result rather than inventing a human gate.
+
+### Approval-continuation contract
+
+Only `script` and `compose` decisions emit approval-continuation receipts. The
+host plugin must allow exactly those stages; a different host allowlist is an
+integration configuration issue, not a reason to emit receipts for removed gates.
+The durable continuation key is `stage.approval_receipt.receipt_id` when
+`approval_status === "approved"`; receipt IDs and fingerprints stay out of the
+ordinary human-facing view.
+
+After the receipt is durable and current, Backlot verifies it through
+`GET /api/studio/{project_id}/stages/{stage}/approval/{receipt_id}`. That route is
+loopback-only, requires `X-Openmotion-Kilo-Token`, rejects browser `Origin` and
+`Referer` headers, and returns exactly `version`, `current`, `project_id`, `stage`,
+and `receipt_id`.
+
+Backlot then discovers the host through `.kilo/plugins/openmontage-continuation/
+.runtime/registration.json` under the Kilo workspace (`OPENMOTION_KILO_WORKSPACE`
+can override the default parent workspace), validates its loopback health and
+project binding, and posts `openmontage.approval.committed` to `/v1/approval-committed`
+with exactly `version`, `type`, `binding_id`, `project_id`, `stage`, `receipt_id`,
+and `backlot_url`. Notification failure does not roll back the committed approval.
+No other approval stages or broad integration endpoints are exposed.
 
 Infrastructure files:
 
@@ -401,7 +424,7 @@ When tools are `UNAVAILABLE` but can be fixed with simple configuration, **offer
 
 ### Composition Runtimes (Inside video_compose)
 
-`video_compose` has **three** render engines / runtimes. They are parallel, not ranked — the choice is made at proposal and locked in `edit_decisions.render_runtime`. Check which are available:
+`video_compose` has **three** render engines / runtimes. They are parallel, not ranked — the choice is made at proposal and carried in `edit_decisions.render_runtime`. Check which are available:
 
 ```bash
 python -c "
@@ -420,7 +443,7 @@ print('HyperFrames note:', info.get('hyperframes_note'))
 | **Remotion** | React-based composition: still images → animated video, text cards, stat cards, charts, callouts, comparisons, transitions with spring physics, word-level caption burn, TalkingHead avatar | Node.js (`npx`) + `remotion-composer/` + `node_modules` |
 | **HyperFrames** | HTML/CSS/GSAP composition: kinetic typography, product promos, launch reels, website-to-video, registry-block-driven scenes, SVG character rigs | Node.js ≥ 22 + FFmpeg + `npx` (consumed via `npx hyperframes`) |
 
-`render_runtime` is **locked at proposal** (`proposal_packet.production_plan.render_runtime`) and **carried through edit_decisions unchanged**. `video_compose` routes based on this field; silent runtime swaps are forbidden. If the chosen runtime becomes unavailable at compose time, surface a structured blocker per "Escalate Blockers Explicitly" above. See `skills/core/hyperframes.md` for the Remotion-vs-HyperFrames decision matrix.
+For `openmontage-studio`, `render_runtime` is an editable proposal choice, not an approval receipt: record it in `proposal_packet.production_plan.render_runtime` and carry the selected value through `edit_decisions`. Changes require a logged decision and downstream invalidation. Other pipelines retain their manifest/director locking rules. `video_compose` routes based on this field; silent runtime swaps are forbidden. If the chosen runtime becomes unavailable at compose time, surface a structured blocker per "Escalate Blockers Explicitly" above. See `skills/core/hyperframes.md` for the Remotion-vs-HyperFrames decision matrix.
 
 ### Critical Rule: Motion-Required Requests
 
@@ -437,7 +460,7 @@ For these requests:
 - The `render_runtime` chosen at proposal (Remotion, HyperFrames, or FFmpeg) must be confirmed available up front if the planned visual treatment depends on it.
 - Still-image fallback is forbidden. Do not quietly convert the job into a Ken Burns teaser, animatic, or slide-based video.
 - FFmpeg-only fallback is forbidden when it changes the approved deliverable from motion-led video to still-led video.
-- **Silent runtime swap is forbidden.** If `render_runtime="hyperframes"` was locked and HyperFrames is unavailable, do NOT route to Remotion instead. Surface the blocker, propose options, get user approval, log a `render_runtime_selection` decision — then proceed.
+- **Silent runtime swap is forbidden.** If the selected `render_runtime="hyperframes"` is unavailable, do NOT route to Remotion instead. Surface the blocker, propose options, get user approval, log a `render_runtime_selection` decision — then proceed.
 - Bubble critical issues immediately. If the chosen runtime is unavailable, fails to render, or provider clip generation fails in a way that blocks the approved treatment, stop and tell the user before proceeding.
 - Do not spend more tokens or time on downgraded output unless the user explicitly approves the downgrade as an animatic or proof-of-concept.
 
@@ -454,9 +477,9 @@ See `remotion-composer/SCENE_TYPES.md` for the authoritative list and their cut 
 
 These stock scene-types are the **templated** path — fast and reliable, but they are why videos look alike. For **hero work, prefer atelier mode** (hand-authored composition) over this catalog; read those types as a *mechanics codex*, not a menu to assemble. See "Composition Authoring Mode" above and `skills/meta/bespoke-composition.md`.
 
-**When Remotion is NOT available** and `render_runtime="remotion"` was NOT locked, `video_compose` may use FFmpeg Ken Burns motion on still images. This still works but produces less engaging visuals. Mention this tradeoff in the proposal. When `render_runtime="remotion"` IS locked and Remotion is unavailable, that's a blocker — escalate, don't silently swap.
+When Remotion was not selected and is unavailable, `video_compose` may use FFmpeg Ken Burns motion on still images where the pipeline permits it. This produces less engaging visuals; mention the tradeoff in the proposal. When Remotion was selected and is unavailable, that's a blocker — escalate, don't silently swap.
 
-When `render_runtime="hyperframes"` is locked and HyperFrames is unavailable (Node < 22, missing `ffmpeg`/`npx`, or `hyperframes doctor` reports issues), that's also a blocker. Do not substitute Remotion or FFmpeg without user approval + a logged `render_runtime_selection` decision.
+When the selected runtime is HyperFrames and it is unavailable (Node < 22, missing `ffmpeg`/`npx`, or `hyperframes doctor` reports issues), that's also a blocker. Do not substitute Remotion or FFmpeg without user approval + a logged `render_runtime_selection` decision.
 
 Routing is automatic — `video_compose` reads `edit_decisions.render_runtime` and dispatches to the matching engine (`_render_via_hyperframes`, `_remotion_render`, or `_render_via_ffmpeg`). But the **agent must know both Remotion and HyperFrames exist at proposal time** so it can design the visual approach intentionally. Don't default to Remotion for motion-graphics-heavy concepts that HTML/GSAP would express more naturally, and don't default to HyperFrames for briefs that reuse the existing React scene stack.
 
@@ -629,7 +652,7 @@ The reviewer is a meta skill (`skills/meta/reviewer.md`) — advisory, never dir
 The checkpoint protocol meta skill (`skills/meta/checkpoint-protocol.md`) teaches the agent when to pause:
 
 - Read `human_approval_default` from the pipeline manifest per stage. **The manifest value is binding** — never re-judge it. `lib/checkpoint.py` enforces this: a gated stage cannot be written `completed` without `human_approved=True`.
-- Typical gated stages: `idea`/`proposal`, `script`, optional `narration_lines` (OpenMontage Studio), `scene_plan`, **`assets`** (review the generated assets scene-by-scene — the Backlot board's filmstrip — before compose locks them in), and `publish` where the pipeline has one. Most pipelines auto-proceed on `edit` and `compose`, but not all (documentary-montage gates `edit`) — the manifest you loaded is the stage authority, subject to the settled OpenMontage Studio optional-branch contract.
+- Typical gated stages in other pipelines include `idea`/`proposal`, `script`, `scene_plan`, `assets`, `edit`, `compose`, or `publish` according to their manifests. For `openmontage-studio`, only `script` and `compose` are gated; Proposal, Narration, Scene Plan, Assets, and Publish are ungated. Compose is the finished-video pre-export check, and Publish verifies its receipt before local export.
 - When approval is required: write the checkpoint as `awaiting_human`, present the readable projection, canonical digest, artifact summary, review findings, and cost snapshot — then **END YOUR TURN**. Doing further pipeline work in the same response is a gate violation.
 - **Approval is per-gate.** An early "go ahead" never covers later gates. For `openmontage-studio`, only Backlot Studio records human approval and an immutable receipt bound to the exact projection/artifact revisions; chat and broad pre-authorization do not approve Studio gates. A changed canonical revision invalidates affected downstream approvals.
 - Wait for human to approve, request revision, or abort. For `openmontage-studio`,
@@ -660,7 +683,7 @@ Checkpoint rules:
 - Write an `in_progress` checkpoint on entering each stage; during `assets`/`compose`, refresh `metadata.partial_progress` after each completed scene/asset unit — this powers live progress on the board.
 - `completed` and `awaiting_human` checkpoints must include the canonical artifact.
 - A gated stage (`human_approval_default: true`) can only be written `completed` with `human_approved=True` — the writer raises a GATE VIOLATION otherwise.
-- A `proposal` checkpoint can only be written `completed` when its `proposal_packet.approval.status` is `approved` or `approved_with_changes`; `human_approved=True` alone is not enough. Present the explicit `render_runtime` choice with the pending proposal so Studio can approve that exact plan. For an older pending packet without a runtime, Studio requires an explicit allowed choice during approval; do not rewrite an unchanged packet or approve in chat.
+- Other pipelines may require `proposal_packet.approval.status` before completion. For `openmontage-studio`, Proposal is explicitly ungated: validate its canonical artifact and complete it without manufacturing an approval or runtime receipt. Proposal edits remain subject to normal artifact validation and downstream invalidation.
 - Superseded checkpoints are archived automatically to `projects/<project_id>/history/` — stage re-runs never destroy run history.
 - Invalid checkpoints or invalid canonical artifacts are contract violations and should fail fast.
 

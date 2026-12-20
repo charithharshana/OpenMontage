@@ -3,7 +3,7 @@
 ## When to Use
 
 You are the script stage of an `openmontage-studio` film. You have a
-Backlot-Studio-approved `proposal_packet` with a selected concept, a runtime, a
+current canonical `proposal_packet` with a selected concept, a runtime, a
 playbook, a duration target, and an optional voice performance plan. Your job is
 to author the monolingual source script yourself that later stages slice into
 stable narration lines and then visual scenes.
@@ -26,7 +26,7 @@ and asset work all follow.
 
 ### Step 1: Extract the contract
 
-From the approved concept: hook, structure, duration target, audience, tone, key
+From the selected concept: hook, structure, duration target, audience, tone, key
 points, core message, and call to action. From `production_plan`: playbook,
 renderer family, and complexity budget. Confirm the duration target in words at
 the planned pace; state the word count band you are writing to.
@@ -35,7 +35,7 @@ the planned pace; state the word count band you are writing to.
 
 Write a section-by-section outline that covers hook, setup, build, climax, and
 landing. Assign each section a duration. The total must land within 10% of the
-approved target.
+selected target.
 
 ### Step 3: Write the source narration
 
@@ -80,7 +80,7 @@ and resume at `narration_lines` when selected, otherwise hand off to production 
 
 ## Quality Checklist
 
-- [ ] Word count inside the duration band for the approved pace
+- [ ] Word count inside the duration band for the selected pace
 - [ ] Arc holds from hook to landing
 - [ ] Speaker directions and delivery cues present per section
 - [ ] Provider-ready text variant present only when optional voice performance needs it

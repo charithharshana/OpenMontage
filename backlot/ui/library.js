@@ -82,7 +82,7 @@ function card(p) {
           class: "lib-action",
           href: studioHref,
           title: "Continue the workflow in Backlot Studio",
-        }, "Continue workflow")),
+        }, "Continue in Studio")),
     ),
   );
 }
@@ -234,7 +234,7 @@ async function render() {
     for (const [name, members] of bySeries) grid.append(seriesCard(name, members));
     return;
   }
-  empty.textContent = "No projects yet — new videos start with a setup workflow in chat; Backlot tracks each project once it exists.";
+  empty.textContent = "No projects yet — start or resume a video with `/openmontage-video` in Kilo; Backlot tracks each project once it exists.";
   empty.style.display = projects.length ? "none" : "block";
   for (const item of items) {
     grid.append(item.project_id ? card(item) : seriesCard(item.series, bySeries.get(item.series)));

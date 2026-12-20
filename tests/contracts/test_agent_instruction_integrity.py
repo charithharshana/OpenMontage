@@ -32,31 +32,17 @@ def test_explainer_directors_do_not_reference_fictitious_submit_functions() -> N
         assert "handle_explainer_" not in text
 
 
-def test_openmontage_setup_asks_source_language_only() -> None:
-    setup_path = REPO_ROOT.parent.parent / ".kilo" / "skills" / "openmontage-video-setup" / "SKILL.md"
-    if not setup_path.is_file():
+def test_openmontage_unified_workflow_defers_language_to_explicit_production_needs() -> None:
+    skill_path = REPO_ROOT.parent.parent / ".kilo" / "skills" / "openmontage-video" / "SKILL.md"
+    if not skill_path.is_file():
         import pytest
         pytest.skip("OpenMontage parent integration skills are not present in a standalone module checkout")
-    text = setup_path.read_text(encoding="utf-8")
-    step1 = text.split("## Step 1: Ask the setup questions", 1)[1].split("## Step 2:", 1)[0]
-    questions = [
-        re.sub(r"\s+", " ", match.group(1)).strip()
-        for match in re.finditer(r"(?ms)^- (.*?)(?=^- |\Z)", step1)
-    ]
-    assert any(question.startswith("Source language:") for question in questions)
-    language_questions = [
-        question for question in questions
-        if re.search(r"\b(?:source|target|translation|narration|production|audio)[ -]language\b", question, re.IGNORECASE)
-    ]
-    assert len(language_questions) == 1
-    assert language_questions[0].startswith("Source language:")
-
-    original_mistake = "- Languages: source language and, only when explicitly selected, an optional\n  target language for reviewed translation and/or narration."
-    original_questions = [
-        re.sub(r"\s+", " ", match.group(1)).strip()
-        for match in re.finditer(r"(?ms)^- (.*?)(?=^- |\Z)", original_mistake)
-    ]
-    assert any(re.search(r"\b(?:target|translation|narration)[ -]language\b", question, re.IGNORECASE) for question in original_questions)
+    text = skill_path.read_text(encoding="utf-8")
+    assert "monolingual source script" in text
+    assert "Ask only for missing information" in text
+    assert "Should the video use your generated voice, or should I plan it without narration?" in text
+    assert "Target or translation language" not in text
+    assert "Narration has quality checks, not a workflow approval gate" in text
 
 
 def test_openmontage_studio_instructions_exclude_translation_workflows() -> None:
@@ -129,6 +115,7 @@ def test_openmontage_workflow_instructions_exclude_text_generation_routes() -> N
     skill_paths = [
         parent_root / ".kilo" / "skills" / skill / "SKILL.md"
         for skill in (
+            "openmontage-video",
             "openmontage-video-setup",
             "openmontage-video-production",
             "openmontage-provider-routes",

@@ -2,11 +2,11 @@ name: openmontage-studio
 version: "1.0"
 description: >
   OpenMontage Studio film pipeline. Plans one film from a channel profile and
-  competitor research, gates the proposal, script, scene plan, narration lines
-  when selected, and assets, then edits, composes, and exports locally. The
-  agent authors the source script without a text provider. Production AI33 narration
-  is an independent optional branch with stable source-line identities. Setup asks for
-  source language only.
+  competitor research, requires approval of the source script and the rendered
+  finished video before local export, and leaves other work ungated. The agent
+  authors the source script without a text provider. Production AI33 narration
+  is an independent optional branch with stable source-line identities. The unified
+  conversation reuses supplied inputs and asks only for important missing information.
 category: custom
 stability: beta
 
@@ -94,7 +94,7 @@ stages:
       - decision_log
     tools_available: []
     checkpoint_required: true
-    human_approval_default: true
+    human_approval_default: false
     review_focus:
       - Concept options are genuinely different in structure, hook, and audience
       - Each concept is grounded in research findings, not generic claims
@@ -107,7 +107,7 @@ stages:
       - Schema-valid proposal_packet with at least 3 concept_options
       - selected_concept references a valid concept_id
       - cost_estimate line_items carry per-tool estimates; AI33/A6 uses standing authorization and other-provider budget verdicts remain explicit
-      - approval.status is "approved" or "approved_with_changes" before proceeding
+      - Proposal remains editable and has no approval gate; the agent records the selected concept, renderer, and music source
       - decision_log records render_runtime_selection, concept_selection, and music_source
 
   - name: script
@@ -147,7 +147,7 @@ stages:
       - tts_selector
       - transcriber
     checkpoint_required: true
-    human_approval_default: true
+    human_approval_default: false
     review_focus:
       - One stable source-line ID is shared by source text, takes, scenes, and exports
       - Source text matches the approved script revision
@@ -175,7 +175,7 @@ stages:
       - scene_plan
     tools_available: []
     checkpoint_required: true
-    human_approval_default: true
+    human_approval_default: false
     review_focus:
       - Full approved script duration is covered with no gaps
       - No three consecutive scenes share the same visual treatment
@@ -210,7 +210,7 @@ stages:
       - frame_sampler
       - transcriber
     checkpoint_required: true
-    human_approval_default: true
+    human_approval_default: false
     review_focus:
       - All asset files exist on disk and resolve from the manifest
       - Narration audio covers every approved narration line
@@ -270,8 +270,9 @@ stages:
       - audio_mixer
       - subtitle_gen
     checkpoint_required: true
-    human_approval_default: false
+    human_approval_default: true
     review_focus:
+      - Human plays and inspects the exact finished video before local export
       - Output video exists, plays, and matches the approved render_runtime
       - Duration is within 5% of the approved target
       - Narration is audible and balanced against music
@@ -281,6 +282,7 @@ stages:
       - Schema-valid render_report with output paths
       - Schema-valid final_review with status pass
       - Output file passes an ffprobe validation
+      - Human plays and inspects the exact finished video in Studio before local export; approval binds the render report, final review, document, and file digests
 
   - name: publish
     skill: pipelines/openmontage-studio/publish-director
@@ -298,7 +300,7 @@ stages:
     optional_tools:
       - subtitle_gen
     checkpoint_required: true
-    human_approval_default: true
+    human_approval_default: false
     review_focus:
       - Final export is the exact reviewed render, not a re-render
       - Export package holds video, narration audio, subtitle file, and metadata
@@ -308,4 +310,4 @@ stages:
     success_criteria:
       - Schema-valid publish_log with a local exported entry
       - Export file exists and passes ffprobe validation
-      - The export gate holds an explicit approval for this exact file
+      - Local export verifies the current compose approval receipt for the inspected finished video and exact source/export digests before packaging

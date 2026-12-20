@@ -243,7 +243,7 @@ def test_a6_translation_provenance_requires_the_selected_model(tmp_path):
         studio.save_narration_translations(tmp_path, payload)
 
 
-def test_narration_setup_lock_is_distinct_from_artifact_validity(tmp_path):
+def test_narration_remains_editable_after_legacy_approval_checkpoint(tmp_path):
     artifact = {"version": "1.0", "source_language": "en", "lines": [{"line_id": "s01-l001", "scene_id": "s01", "source_text": "Hello."}]}
     (tmp_path / "artifacts").mkdir()
     (tmp_path / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
@@ -253,8 +253,7 @@ def test_narration_setup_lock_is_distinct_from_artifact_validity(tmp_path):
     assert unlocked["target_language"] == ""
     assert unlocked["default_target_language"] == "si"
     assert "target_language" not in artifact
-    assert unlocked["setup_locked"] is False
-    assert unlocked["setup_locked_reason"] == ""
+    assert "setup_locked" not in unlocked
     assert unlocked["revision_document"] is None
 
     studio.save_document(tmp_path, "narration_lines", {
@@ -263,30 +262,36 @@ def test_narration_setup_lock_is_distinct_from_artifact_validity(tmp_path):
     })
     checkpoint = {
         "stage": "narration_lines", "status": "completed", "human_approved": True,
+        "pipeline_type": "openmontage-studio", "human_approval_required": True,
         "timestamp": "2026-01-01T00:00:00Z", "artifacts": {"narration_lines": artifact},
         "metadata": {},
     }
     (tmp_path / "checkpoint_narration_lines.json").write_text(json.dumps(checkpoint), encoding="utf-8")
 
-    locked = studio.get_narration(tmp_path)
-    assert locked["editable"] is True
-    assert locked["setup_locked"] is True
-    assert "canonical apply" in locked["setup_locked_reason"]
-    assert locked["revision_document"] == {"doc_id": "narration_lines", "latest_version": 1}
-    with pytest.raises(studio.StudioError, match="already approved"):
-        studio.save_narration_voice(tmp_path, {
-            "expected_digest": locked["artifact_digest"],
-            "voice_id": "clone_123", "voice_name": "Narrator",
-        })
+    current = studio.get_narration(tmp_path)
+    assert current["editable"] is True
+    assert "setup_locked" not in current
+    assert current["revision_document"] == {"doc_id": "narration_lines", "latest_version": 1}
+    updated = studio.save_narration_voice(tmp_path, {
+        "expected_digest": current["artifact_digest"],
+        "voice_id": "clone_123", "voice_name": "Narrator",
+    })
+    assert updated["voice_selection"]["voice_id"] == "clone_123"
+    checkpoint = json.loads((tmp_path / "checkpoint_narration_lines.json").read_text(encoding="utf-8"))
+    assert checkpoint["human_approval_required"] is False
+    assert checkpoint["status"] == "completed"
 
 
 def test_generation_plan_does_not_require_confirmation_and_rejects_tampering(tmp_path):
-    artifact = {"version": "1.0", "source_language": "en", "lines": [{"line_id": "s01-l001", "scene_id": "s01", "source_text": "Exact sample."}]}
+    artifact = {"version": "1.0", "source_language": "en", "lines": [
+        {"line_id": "s01-l001", "scene_id": "s01", "source_text": "Exact first line."},
+        {"line_id": "s01-l002", "scene_id": "s01", "source_text": "Exact second line."},
+    ]}
     (tmp_path / "artifacts").mkdir()
     (tmp_path / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
     digest = studio.get_narration(tmp_path)["artifact_digest"]
     digest = studio.save_narration_voice(tmp_path, {"expected_digest": digest, "voice_id": "clone_123", "voice_name": "Narrator"})["artifact_digest"]
-    request = {"consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator", "line_ids": ["s01-l001"], "expected_digest": digest, "generation_language": "source", "settings": {"speed": 1.0}, "output_locations": {"takes_root": "narration_takes", "format": "mp3"}, "confirmed": False}
+    request = {"consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator", "line_ids": ["s01-l001", "s01-l002"], "expected_digest": digest, "generation_language": "source", "settings": {"speed": 1.0}, "output_locations": {"takes_root": "narration_takes", "format": "mp3"}, "confirmed": False}
     plan = studio.create_voice_consent_plan(tmp_path, request)
     assert plan["authorization_policy"] == "openmotion-paid-ai33-a6-2026-12-20"
     tampered = dict(request, **plan)
@@ -298,22 +303,27 @@ def test_generation_plan_does_not_require_confirmation_and_rejects_tampering(tmp
 
 
 def test_voice_consent_plan_is_exact_and_single_use(tmp_path):
-    artifact = {"version": "1.0", "source_language": "en", "lines": [{"line_id": "s01-l001", "scene_id": "s01", "source_text": "Exact sample."}]}
+    artifact = {"version": "1.0", "source_language": "en", "lines": [
+        {"line_id": "s01-l001", "scene_id": "s01", "source_text": "Exact first line."},
+        {"line_id": "s01-l002", "scene_id": "s01", "source_text": "Exact second line."},
+    ]}
     (tmp_path / "artifacts").mkdir()
     (tmp_path / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
     digest = studio.get_narration(tmp_path)["artifact_digest"]
     digest = studio.save_narration_voice(tmp_path, {"expected_digest": digest, "voice_id": "clone_123", "voice_name": "Narrator"})["artifact_digest"]
-    request = {"consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator", "line_ids": ["s01-l001"], "expected_digest": digest, "generation_language": "source", "settings": {"speed": 1.0}, "output_locations": {"takes_root": "narration_takes", "format": "mp3"}}
+    request = {"consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator", "line_ids": ["s01-l001", "s01-l002"], "expected_digest": digest, "generation_language": "source", "settings": {"speed": 1.0}, "output_locations": {"takes_root": "narration_takes", "format": "mp3"}}
     plan = studio.create_voice_consent_plan(tmp_path, request)
-    assert plan["lines"][0]["text"] == "Exact sample."
-    assert plan["lines"][0]["output_path"].endswith(".mp3")
+    assert [line["text"] for line in plan["lines"]] == ["Exact first line.", "Exact second line."]
+    assert len({line["take_id"] for line in plan["lines"]}) == 2
+    assert all(line["output_path"].endswith(".mp3") for line in plan["lines"])
+    assert plan["consent_scope"] == "batch"
     consumed = studio.consume_voice_consent_plan(tmp_path, dict(request, **plan))
     assert consumed["lines"] == plan["lines"]
     with pytest.raises(studio.StudioError, match="unknown, expired, or already used"):
         studio.consume_voice_consent_plan(tmp_path, dict(request, **plan))
 
 
-def test_narration_gate_requires_selected_ai33_take_with_word_transcript(tmp_path):
+def test_studio_narration_is_ungated_but_take_evidence_remains_validatable(tmp_path):
     artifact = {"version": "1.0", "source_language": "en", "target_language": "si", "lines": [
         {"line_id": "s1-l001-en", "scene_id": "s1", "source_text": "Hello.", "translated_text": "හෙලෝ."},
     ]}
@@ -328,8 +338,9 @@ def test_narration_gate_requires_selected_ai33_take_with_word_transcript(tmp_pat
         "metadata": {},
     }
     (stage_dir / "checkpoint_narration_lines.json").write_text(json.dumps(checkpoint), encoding="utf-8")
-    with pytest.raises(studio.StudioError, match="selected AI33 take"):
-        studio._validate_narration_readiness(stage_dir, checkpoint)
+    from backlot.studio import _manifest_stage_gated
+    assert _manifest_stage_gated("openmontage-studio", "narration_lines") is False
+    assert checkpoint["pipeline_type"] == "openmontage-studio"
 
     payload = b"test audio bytes"
     saved = studio.save_take(stage_dir, "s1-l001-en", payload, "audio/wav", 1.0,
@@ -342,9 +353,21 @@ def test_narration_gate_requires_selected_ai33_take_with_word_transcript(tmp_pat
         "segments": [{"start": 0, "end": 1, "text": "හෙලෝ", "words": [{"word": "හෙලෝ", "start": 0, "end": 1}]}],
     })
     studio.select_take(stage_dir, "s1-l001-en", saved["take"]["take_id"])
-    # Finding 7: automatic transcription alone is not enough — the transcript
-    # must be explicitly reviewed before narration readiness passes.
+    # Studio leaves playback/transcript review in Narration without a workflow gate.
+    assert _manifest_stage_gated("openmontage-studio", "narration_lines") is False
+    # The validator remains available to a manifest-gated Narration pipeline.
     with pytest.raises(studio.StudioError, match="reviewed transcript evidence"):
         studio._validate_narration_readiness(stage_dir, checkpoint)
     studio.review_take_transcript(stage_dir, "s1-l001-en", saved["take"]["take_id"], reviewed=True)
     studio._validate_narration_readiness(stage_dir, checkpoint)
+
+
+def test_narration_readiness_validation_still_rejects_missing_selected_take(tmp_path):
+    artifact = {"version": "1.0", "source_language": "en", "lines": [{
+        "line_id": "s1-l001", "scene_id": "s1", "source_text": "Hello.",
+    }]}
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
+    checkpoint = {"artifacts": {"narration_lines": artifact}}
+    with pytest.raises(studio.StudioError, match="selected AI33 take"):
+        studio._validate_narration_readiness(tmp_path, checkpoint)

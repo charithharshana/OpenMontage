@@ -190,7 +190,7 @@ def test_project_pages_fit_mobile_and_tablet_widths(staged_backlot_server):
             for viewport in viewports:
                 page.set_viewport_size(viewport)
                 for path in project_paths:
-                    page.goto(staged_backlot_server + path, wait_until="networkidle")
+                    page.goto(staged_backlot_server + path, wait_until="domcontentloaded")
                     page.wait_for_timeout(300)
                     sizes = page.evaluate(
                         """() => ({
@@ -220,7 +220,7 @@ def test_static_navigation_invalid_route_and_active_takes(staged_backlot_server)
             assert open_link.inner_text() == "Open project"
             href = open_link.get_attribute("href")
             assert href and href.startswith("/p/") and "static=1" in href
-            assert card.locator("a.lib-action", has_text="Continue workflow").get_attribute("href").startswith("/studio/")
+            assert card.locator("a.lib-action", has_text="Continue in Studio").get_attribute("href").startswith("/studio/")
             assert card.locator("a.lib-title-link").get_attribute("href") == href
 
             response = page.goto(
@@ -323,14 +323,17 @@ def test_board_and_studio_share_one_project_workspace_shell(staged_backlot_serve
             assert studio_tab.get_attribute("href") == "/studio/the-last-lighthouse"
             assert page.get_by_role("link", name="Back to project library").is_visible()
 
-            page.goto(staged_backlot_server + "/studio/the-last-lighthouse", wait_until="networkidle")
+            page.goto(staged_backlot_server + "/studio/the-last-lighthouse", wait_until="domcontentloaded")
+            page.locator("#studioTitle").wait_for(state="visible")
+            page.get_by_role("tab", name="Progress").wait_for(state="visible")
             assert page.locator(".slate .project-crumbs").is_visible()
             assert "the last lighthouse" in page.locator("#studioTitle").inner_text().lower()
             assert page.locator("#projectIdLabel").inner_text() == "the-last-lighthouse"
             assert page.locator('.project-tab', has_text="Studio").get_attribute("aria-current") == "page"
             assert page.locator('.project-tab', has_text="Overview").get_attribute("aria-current") is None
-            # Studio's own sections stay one click away, including the workflow view.
-            assert page.get_by_role("tab", name="Workflow").is_visible()
+            # Studio's own sections stay one click away, with no Workflow tab.
+            assert page.get_by_role("tab", name="Progress").is_visible()
+            assert page.get_by_role("tab", name="Workflow").count() == 0
             assert page.get_by_role("tab", name="Documents").is_visible()
             assert page.get_by_role("tab", name="Narration").is_visible()
             assert page.get_by_role("link", name="Back to project library").is_visible()
@@ -348,16 +351,17 @@ def test_studio_section_links_are_hash_addressable(staged_backlot_server):
         browser = pw.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         try:
-            page.goto(staged_backlot_server + "/studio/the-last-lighthouse#documents", wait_until="networkidle")
+            page.goto(staged_backlot_server + "/studio/the-last-lighthouse#documents", wait_until="domcontentloaded")
+            page.get_by_role("tab", name="Documents").wait_for(state="visible")
             assert page.get_by_role("tab", name="Documents").get_attribute("aria-selected") == "true"
-            page.get_by_role("tab", name="Workflow").click()
-            assert page.get_by_role("tab", name="Workflow").get_attribute("aria-selected") == "true"
-            assert page.url.endswith("/studio/the-last-lighthouse")
+            page.get_by_role("tab", name="Progress").click()
+            assert page.get_by_role("tab", name="Progress").get_attribute("aria-selected") == "true"
+            assert page.url.endswith("/studio/the-last-lighthouse#progress")
         finally:
             browser.close()
 
 
-def test_library_project_card_exposes_open_project_and_continue_workflow(staged_backlot_server):
+def test_library_project_card_exposes_open_project_and_continue_in_studio(staged_backlot_server):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
@@ -365,7 +369,7 @@ def test_library_project_card_exposes_open_project_and_continue_workflow(staged_
             page.goto(staged_backlot_server + "/?static=1", wait_until="networkidle")
             card = page.locator("article.lib-card").first
             open_link = card.locator("a.lib-action.primary")
-            workflow_link = card.locator("a.lib-action", has_text="Continue workflow")
+            workflow_link = card.locator("a.lib-action", has_text="Continue in Studio")
             assert open_link.inner_text() == "Open project"
             assert open_link.get_attribute("href").startswith("/p/")
             assert "static=1" in open_link.get_attribute("href")
@@ -374,7 +378,7 @@ def test_library_project_card_exposes_open_project_and_continue_workflow(staged_
             for link in (open_link, workflow_link):
                 link.focus()
                 assert link.evaluate("el => el === document.activeElement")
-            # The setup hint clarifies Backlot tracks projects created in chat.
+            # The intro clarifies Backlot tracks projects from the unified Kilo skill.
             assert page.locator("#intro").is_visible()
         finally:
             browser.close()

@@ -16,7 +16,7 @@ def test_next_action_skips_completed_source_only_narration():
     ]
 
     assert _next_action_text(stages, None) == (
-        "Your agent is producing scene plan. This page updates as it finishes."
+        "Your agent is working on scene plan in the same conversation. This page updates as it finishes."
     )
 
 
@@ -29,7 +29,7 @@ def test_next_action_does_not_pick_pending_optional_narration_after_production_s
     ]
 
     assert _next_action_text(stages, None) == (
-        "Your agent is producing assets. This page updates as it finishes."
+        "Your agent is working on assets in the same conversation. This page updates as it finishes."
     )
 
 
@@ -42,7 +42,7 @@ def test_pending_narration_remains_active_before_production_starts():
 
     active = _first_applicable_incomplete_stage(stages)
     assert active["name"] == "narration_lines"
-    assert "finish setup at narration lines" in _next_action_text(stages, None)
+    assert "continue at narration lines in the same `/openmontage-video` conversation" in _next_action_text(stages, None)
 
 
 def test_explicit_source_only_marker_skips_narration_regardless_of_legacy_status():
@@ -80,7 +80,7 @@ def test_next_action_preserves_review_failure_and_completion_guidance():
     failed = _stage("assets", "failed")
     assert "assets stage failed" in _next_action_text([failed], None)
     complete = _stage("publish", "completed")
-    assert _next_action_text([complete], None) == "Every stage is complete. Review the published export."
+    assert _next_action_text([complete], None) == "Every stage is complete. Review the local export."
 
 
 def test_board_projects_existing_optional_branch_without_exposing_other_metadata():

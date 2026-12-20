@@ -815,8 +815,8 @@ async def narration_translation_preview(project_id: str, request: Request) -> di
         current = await _run(studio.get_narration, project_dir)
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
-    if not current.get("editable") or current.get("setup_locked"):
-        raise HTTPException(status_code=409, detail="narration revision changed or is approved; reload an editable revision before translation")
+    if not current.get("editable"):
+        raise HTTPException(status_code=409, detail="narration revision changed; reload an editable revision before translation")
     if expected != current.get("artifact_digest"):
         raise HTTPException(status_code=409, detail="narration revision changed; reload before translation")
     if consent.get("expected_digest") != expected or consent.get("target_language") != target or consent.get("model") != model:
@@ -920,17 +920,15 @@ async def narration_consent_plan(project_id: str, request: Request) -> dict:
 
 @router.post("/{project_id}/narration/voice-batch")
 async def narration_voice_batch(project_id: str, request: Request) -> dict:
-    """Generate an exact AI33 sample or sample-approved batch under standing authorization, without retries."""
+    """Generate an exact planned AI33 batch under standing authorization, without retries."""
     _guard(request)
     payload = await _json_body(request, 32 * 1024)
     project_dir = _project_dir(project_id)
     planned = None
     try:
         consent = studio.validate_voice_batch_consent(payload)
-        if consent["consent_scope"] == "sample" and not payload.get("plan_id"):
-            raise HTTPException(status_code=422, detail="prepare and validate an exact sample generation plan")
-        if consent["consent_scope"] == "batch" and payload.get("plan_id"):
-            raise HTTPException(status_code=422, detail="sample plans cannot be used for a remaining-line batch")
+        if not payload.get("plan_id"):
+            raise HTTPException(status_code=422, detail="prepare and validate an exact batch generation plan")
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
     voice_id = payload.get("voice_id")
@@ -955,26 +953,10 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
     missing_text = [line_id for line_id, line in selected.items() if not str(line.get("source_text" if language == "source" else "translated_text") or "").strip()]
     if missing_text:
         raise HTTPException(status_code=409, detail=f"save reviewed {language} text before AI33 generation: " + ", ".join(missing_text[:8]))
-    if consent["consent_scope"] == "batch":
-        try:
-            consent["sample_approval"] = await _run(
-                studio.verify_ai33_sample_approval, project_dir, consent["sample_approval"],
-                voice_id=voice_id, narration_digest=current["artifact_digest"],
-                settings=consent["settings"], generation_language=language,
-            )
-            sample_line = selected.get(consent["sample_approval"]["line_id"]) or next((line for line in current.get("lines", []) if line["line_id"] == consent["sample_approval"]["line_id"]), None)
-            sample_text = sample_line.get("source_text" if language == "source" else "translated_text") if sample_line else None
-            if consent["sample_approval"].get("generation_text") != sample_text or consent["sample_approval"].get("generation_text_sha256") != studio._sha256(str(sample_text or "").encode("utf-8")):
-                raise HTTPException(status_code=409, detail="approved sample was not generated from the exact current line text")
-            if consent["sample_approval"].get("consent_output_path") != consent["sample_approval"].get("media_path"):
-                raise HTTPException(status_code=409, detail="approved sample path does not match its exact generation record")
-        except studio.StudioError as exc:
-            raise _studio_error(exc) from exc
-    if payload.get("plan_id"):
-        try:
-            planned = await _run(studio.validate_voice_consent_plan, project_dir, payload)
-        except studio.StudioError as exc:
-            raise _studio_error(exc) from exc
+    try:
+        planned = await _run(studio.validate_voice_consent_plan, project_dir, payload)
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
     from tools.audio.ai33_tts import AI33TTS
     catalog = await asyncio.to_thread(AI33TTS().execute, {"operation": "list_voices"})
     if not catalog.success:
@@ -1012,8 +994,8 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
         line = selected[line_id]
         text = line.get("source_text") if language == "source" else line.get("translated_text")
         planned_line = planned_lines.get(line_id)
-        if planned_line and (planned_line["text"] != text or planned_line["text_sha256"] != studio._sha256(text.encode("utf-8"))):
-            raise HTTPException(status_code=409, detail="sample text changed after plan validation; generation stopped")
+        if not planned_line or planned_line["text"] != text or planned_line["text_sha256"] != studio._sha256(text.encode("utf-8")):
+            raise HTTPException(status_code=409, detail="line text changed after plan validation; generation stopped")
         extension = consent["output_locations"]["format"]
         voice_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", voice.strip()).strip("-_")[:48] or "voice"
         with tempfile.TemporaryDirectory(prefix="backlot-voice-") as temp_dir:
@@ -1022,7 +1004,6 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
                 "text": text, "voice_id": voice_id, "voice_name": voice.strip(), "preferred_tool": "ai33_tts",
                 "preferred_provider": "ai33", "allowed_providers": ["ai33"],
                 "output_path": str(requested_path), **consent["settings"],
-                "sample_mode": consent["consent_scope"] == "sample",
                 "task_context": {"intent": f"AI33 {language} narration; no automatic retry"},
             })
             output_value = (result.data or {}).get("output") if result.success else None
@@ -1064,9 +1045,9 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
                                 "consent_output_path": planned_line["output_path"] if planned_line else "",
                              }, take_id=planned_line["take_id"] if planned_line else None)
         take = saved["take"]
-        if planned_line and take.get("media_path") != planned_line["output_path"]:
+        if take.get("media_path") != planned_line["output_path"]:
             await _run(studio.delete_take, project_dir, line_id, take["take_id"])
-            raise HTTPException(status_code=409, detail="saved sample path differs from the exact planned output path; take rolled back")
+            raise HTTPException(status_code=409, detail="saved audio path differs from the exact planned output path; take rolled back")
         selected_takes = await _run(studio.select_take, project_dir, line_id, take["take_id"])
         take = next(item for item in selected_takes["takes"] if item["take_id"] == take["take_id"])
         try:
@@ -1075,7 +1056,7 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
             take["transcript_error"] = None
             take["needs_transcript_review"] = take["transcript"].get("reviewed") is not True
         except HTTPException as exc:
-            if exc.status_code in {404, 409}:
+            if exc.status_code == 404:
                 raise
             take = await _record_transcript_error(project_dir, line_id, take["take_id"], exc)
         except Exception as exc:
@@ -1295,7 +1276,7 @@ async def stage_decision(project_id: str, stage: str, request: Request) -> dict:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=422, detail="body must be a JSON object")
     try:
-        return await _run(
+        result = await _run(
             studio.record_gate_decision,
             project_dir,
             stage,
@@ -1303,9 +1284,168 @@ async def stage_decision(project_id: str, stage: str, request: Request) -> dict:
             payload.get("feedback") or "",
             payload.get("review_fingerprint"),
             render_runtime=payload.get("render_runtime"),
+            finished_video_played=payload.get("finished_video_played") is True,
+            finished_video_sha256=payload.get("finished_video_sha256"),
         )
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
+    from backlot.server import hub
+    hub.publish(project_id)
+    receipt = result.get("receipt") if isinstance(result, dict) else None
+    pipeline_type = (studio._load_checkpoint_file(project_dir, stage) or {}).get("pipeline_type")
+    if pipeline_type == "openmontage-studio" and stage in {"script", "compose"} and isinstance(receipt, dict) and result.get("action") == "approve":
+        receipt_id = receipt.get("receipt_id")
+        if isinstance(receipt_id, str) and studio.approval_receipt_is_current(project_dir, stage, receipt_id):
+            from backlot.continuation import notify_approval_committed
+            await _run(
+                notify_approval_committed, project_dir, stage, receipt_id,
+                f"http://127.0.0.1:{request.url.port}",
+            )
+    return result
+
+
+@router.get("/{project_id}/stages/{stage}/approval/{receipt_id}")
+async def approval_receipt_status(project_id: str, stage: str, receipt_id: str, request: Request) -> dict:
+    if stage not in {"script", "compose"} or not re.fullmatch(r"[0-9a-f]{64}", receipt_id):
+        raise HTTPException(status_code=404, detail="approval receipt not found")
+    token = request.headers.get("X-Openmotion-Kilo-Token")
+    if request.client is None or request.client.host not in {"127.0.0.1", "::1"} or not token:
+        raise HTTPException(status_code=403, detail="loopback integration token required")
+    if request.headers.get("origin") is not None or request.headers.get("referer") is not None:
+        raise HTTPException(status_code=403, detail="browser integration requests are forbidden")
+    from backlot.continuation import integration_token_is_current
+    if not integration_token_is_current(token):
+        raise HTTPException(status_code=403, detail="integration token is not current")
+    project_dir = _project_dir(project_id)
+    current = studio.approval_receipt_is_current(project_dir, stage, receipt_id)
+    return {
+        "version": 1, "current": current, "project_id": project_id,
+        "stage": stage, "receipt_id": receipt_id,
+    }
+
+
+@router.post("/{project_id}/publish/export")
+async def publish_local_export(project_id: str, request: Request) -> dict:
+    _guard(request)
+    project_dir = _project_dir(project_id)
+    payload = await _json_body(request, 64 * 1024)
+    title = payload.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise HTTPException(status_code=422, detail="A title is required for local export")
+    export_path = None
+    export_existed = False
+    previous_export_files: dict[Path, Optional[bytes]] = {}
+    checkpoint_path = project_dir / "checkpoint_publish.json"
+    artifact_path = project_dir / "artifacts" / "publish_log.json"
+    previous_records = {
+        path: path.read_bytes() if path.is_file() else None
+        for path in (checkpoint_path, artifact_path)
+    }
+    try:
+        compose_receipt = await _run(studio._latest_approval_receipt, project_dir, "compose")
+        receipt_id = (compose_receipt or {}).get("receipt_id")
+        finished = await _run(studio._finished_video_record, project_dir)
+        from tools.publishers.export_bundle import ExportBundle
+        inputs = {
+            key: value for key, value in payload.items()
+            if key not in {"compose_approval_receipt_id", "studio_project_dir", "video_path"}
+        }
+        inputs.update({
+            "title": title.strip(), "video_path": str(project_dir / finished["path"]),
+            "project_name": project_id, "studio_project_dir": str(project_dir),
+            "compose_approval_receipt_id": receipt_id,
+        })
+        requested_export = inputs.get("export_dir")
+        if requested_export:
+            export_path = Path(str(requested_export)).expanduser().resolve()
+        else:
+            export_path = ExportBundle._default_export_dir(
+                Path(inputs["video_path"]), inputs["project_name"],
+            ).expanduser().resolve()
+        export_existed = export_path.exists()
+        if export_existed and export_path.is_dir():
+            for path in export_path.rglob("*"):
+                if path.is_file():
+                    previous_export_files[path] = path.read_bytes()
+        result = await _run(ExportBundle().execute, inputs)
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+    if not result.success:
+        raise HTTPException(status_code=409, detail=result.error or "Local export failed")
+    data = result.data or {}
+    publish_log = data.get("publish_log")
+    if not isinstance(publish_log, dict):
+        raise HTTPException(status_code=409, detail="Local export did not return a publish log")
+    try:
+        checkpoint = studio._load_checkpoint_file(project_dir, "publish")
+        artifacts = dict((checkpoint or {}).get("artifacts") or {})
+        artifacts["publish_log"] = publish_log
+        from lib.checkpoint import write_checkpoint
+        await _run(
+            write_checkpoint, project_dir.parent, project_id, "publish", "completed",
+            artifacts, pipeline_type="openmontage-studio",
+            style_playbook=(checkpoint or {}).get("style_playbook"),
+            checkpoint_policy=(checkpoint or {}).get("checkpoint_policy") or "guided",
+            human_approval_required=False, human_approved=False,
+            review=(checkpoint or {}).get("review"),
+            cost_snapshot=(checkpoint or {}).get("cost_snapshot"),
+            metadata={
+                **((checkpoint or {}).get("metadata") or {}),
+                "compose_approval_receipt_id": receipt_id,
+                "compose_export_verified": True,
+            },
+        )
+        await _run(studio._atomic_write_json, project_dir / "artifacts" / "publish_log.json", publish_log)
+        document = await _run(studio.save_document, project_dir, "publish", {
+            "content": studio._artifact_markdown("publish_log", publish_log),
+            "title": "Local export", "kind": "publish", "artifact": publish_log,
+            "note": "exported after finished-video approval",
+        })
+    except Exception as exc:
+        if isinstance(exc, HTTPException):
+            raise
+        if export_path is not None and not export_existed and export_path.is_dir():
+            allowed_roots = (project_dir.resolve(), EXPORTS_DIR.resolve())
+            if any(export_path == root or root in export_path.parents for root in allowed_roots):
+                shutil.rmtree(export_path, ignore_errors=True)
+        for path, previous in previous_records.items():
+            try:
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(previous)
+            except OSError:
+                pass
+        if export_existed and export_path is not None and export_path.is_dir():
+            for path in export_path.rglob("*"):
+                if path.is_file() and path not in previous_export_files:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+            for path, previous in previous_export_files.items():
+                try:
+                    path.write_bytes(previous)
+                except OSError:
+                    pass
+        raise HTTPException(status_code=409, detail=f"Export was created but its Studio record could not be saved: {exc}") from exc
+    from backlot.server import hub
+    hub.publish(project_id)
+    return {"export": data, "publish_log": publish_log, "document": document}
+
+
+@router.get("/{project_id}/finished-video")
+async def finished_video_media(project_id: str, request: Request) -> FileResponse:
+    # The UI fetches this with X-Backlot-Token and plays an object URL.
+    _guard(request)
+    project_dir = _project_dir(project_id)
+    try:
+        video = studio._finished_video_record(project_dir)
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+    target = (project_dir / video["path"]).resolve()
+    media_types = {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime"}
+    return FileResponse(target, media_type=media_types.get(target.suffix.lower()))
 
 
 # ---- Take audio (read-only media, loopback only) -------------------------

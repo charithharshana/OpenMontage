@@ -102,9 +102,10 @@ Library → project is one workspace with two views, and both pages say so:
 Both pages carry the same breadcrumb (`Backlot / Library / <project title>`),
 the project title and id, a prominent Overview/Studio tab pair, and a
 **Back to project library** link. Library cards expose two explicit actions —
-**Open project** (board) and **Continue workflow** (Studio) — and the title
-links to the board. New videos are still started by the setup workflow in
-chat; Backlot tracks the project once it exists and does not launch it.
+**Open project** (board) and **Continue in Studio** — and the title
+links to the board. New and existing videos use the unified `/openmontage-video`
+conversation; Backlot tracks the project once it exists and does not launch a
+separate setup or production workflow.
 
 ## Series
 
@@ -126,8 +127,8 @@ show as loose cards, exactly as before.
 
 ## Deleting a project
 
-A project can be deleted permanently from its Studio page (Workflow tab,
-"Danger zone"). The confirmation dialog names the exact project id, lists what
+A project can be deleted permanently from its Studio Progress tab
+("Danger zone"). The confirmation dialog names the exact project id, lists what
 is destroyed (renders, assets, documents, gate history, narration takes), makes
 you type the id, and requires a separate acknowledgement checkbox. An optional
 "Also delete the export folder" checkbox also removes

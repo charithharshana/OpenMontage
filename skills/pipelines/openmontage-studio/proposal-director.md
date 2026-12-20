@@ -5,12 +5,13 @@
 You are the proposal stage of an `openmontage-studio` film. You have a validated
 `research_brief`, a channel profile, competitor context, and a scripted topic.
 Your job is to present genuinely different concepts, an honest production plan
-and informational cost estimate, and to lock the runtime before media generation.
+and informational cost estimate, and to record the selected runtime before media
+generation.
 
-This is the first editorial production-plan gate. AI33 voice and A6 image
-generation use standing authorization and require no budget or cost confirmation;
-other providers retain their approval policies. Chat presents the work and review
-link but never approves the gate.
+Proposal is editable and ungated. AI33 voice and A6 image generation use standing
+authorization and require no budget or cost confirmation; other providers retain
+their approval policies. Record choices in the canonical packet and decision log;
+do not manufacture a Proposal approval receipt.
 
 ## Prerequisites
 
@@ -25,8 +26,8 @@ link but never approves the gate.
 
 ## Runtime Selection (required field — `render_runtime`)
 
-Proposals must lock both a `renderer_family` (creative grammar) and a
-`render_runtime` (technical engine).
+Proposals must record both a `renderer_family` (creative grammar) and a
+`render_runtime` (technical engine) for the current revision.
 
 **Mandatory workflow — present both runtimes, do not silently default:**
 
@@ -36,10 +37,9 @@ Proposals must lock both a `renderer_family` (creative grammar) and a
    recommendation with the reason.
 3. If only one is available, say so explicitly and record that constraint.
 4. Ask the person to choose explicitly. Write that choice into
-   `proposal_packet.production_plan.render_runtime` before presenting the proposal
-   for Studio approval; approval locks the choice. For an older pending packet with
-   no runtime, use Studio's explicit approval-time selector from its applicable
-   options rather than applying an unchanged packet.
+   `proposal_packet.production_plan.render_runtime` through normal canonical
+   revision/apply. Proposal has no approval-time runtime selector or receipt.
+   Later changes require a logged decision and downstream invalidation.
 5. Log a `render_runtime_selection` decision in `decision_log` with both
    runtimes in `options_considered` (plus `ffmpeg` when it was realistic), the
    user's pick as `selected`, and the rationale as `reason`. An unavailable
@@ -54,7 +54,7 @@ Also present and log the **composition mode** (`composition_mode` decision:
 before the gate — check `registry.get_by_capability("music_library")`,
 `get_by_capability("music_search")`, and `get_by_capability("music_generation")`,
 then let the user pick a library track, bring their own, generate one, or go
-without.
+without, before media generation.
 
 ## Process
 
@@ -94,31 +94,23 @@ under standing authorization, not a spending-approval prompt. Show alternative p
 at different price and quality points, and name concrete savings options for other
 providers if their plan is near or over budget.
 
-### Step 6: Assemble the approval gate
+### Step 6: Assemble the editable proposal
 
-Set `approval.status: "pending"` until the user decides in Backlot Studio. Write
-the canonical packet and a readable, editable, versioned proposal projection.
-Present the concepts, plan, cost, runtime choice, projection/artifact digests, and
-your recommendation in Studio.
+Write the canonical packet and a readable, editable, versioned proposal projection.
+Present the concepts, plan, cost, runtime choice, and your recommendation in
+Studio. Preserve any existing approval metadata as history; do not reset it or
+manufacture a new approval.
 
-### Step 7: Gate
+### Step 7: Complete without a Proposal gate
 
-Write `checkpoint_proposal.json` with `status: "awaiting_human"`,
-`artifacts.proposal_packet`, and `artifacts.decision_log`, provide the Backlot
-Studio review link, then end the turn. Only Studio records approval and appends an
-immutable receipt binding the document version/digest, canonical artifact digest,
-and review fingerprint; chat never writes approval.
+Validate `proposal_packet` and `decision_log`, then write
+`checkpoint_proposal.json` with `status: "completed"`,
+`human_approval_required: false`, `artifacts.proposal_packet`, and
+`artifacts.decision_log`. Continue at `script`; no Proposal receipt is created.
 
 A projection edit requires explicit canonical apply, schema validation, and
-re-derivation. The new revision reopens this gate and marks every downstream stage
-stale while preserving prior versions and receipts.
-
-The proposal checkpoint can only complete from the current Studio decision with
-`approval.status` set to `approved` or `approved_with_changes`. The reviewed packet
-names `render_runtime`, or Studio records the person's explicit choice from the
-applicable options while approving an older packet that omitted it. After approval,
-read the completed checkpoint and receipt once and resume at `script`; do not apply
-or approve the proposal again.
+re-derivation. The new revision invalidates affected downstream work while
+preserving prior versions and receipts.
 
 ## Quality Checklist
 
@@ -127,14 +119,14 @@ or approve the proposal again.
 - [ ] Production plan matches the preflight envelope
 - [ ] Cost itemized for information; AI33/A6 needs no budget confirmation and other-provider verdicts are stated
 - [ ] Both runtimes presented and the choice logged
-- [ ] Reviewed proposal names `render_runtime`, or Studio's explicit approval-time selector supplies it for an older pending packet
+- [ ] Current proposal revision names the selected `render_runtime` and logs the choice
 - [ ] Composition mode presented and logged
 - [ ] Music plan resolved, not deferred
 - [ ] Voice selection names delivery style and pacing policy
 - [ ] `proposal_packet` and `decision_log` validate against their schemas
 - [ ] Readable proposal projection and canonical artifact have matching revision/digest state
-- [ ] Checkpoint is `awaiting_human`; Studio review link is provided; turn ends at the gate
-- [ ] Completion requires a current Studio approval receipt, not a chat reply
+- [ ] Checkpoint is `completed` without a Proposal approval receipt
+- [ ] Proposal remains readable/editable in Documents; dependent revisions are invalidated coherently
 
 ## Failure Handling
 
