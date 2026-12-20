@@ -5,8 +5,10 @@
 You are the assets stage of an `openmontage-studio` film. You have a
 Backlot-Studio-approved `scene_plan` and, only when selected, an approved
 `narration_lines` artifact. Your job is to produce every asset the plan requires,
-record provenance and rights, validate any narration handoff, and stay inside the
-approved budget. A source-only film has no narration handoff requirements.
+record provenance and rights, validate any narration handoff, and apply the
+standing AI33/A6 authorization without a budget or cost confirmation. Other
+provider budgets remain enforced. A source-only film has no narration handoff
+requirements.
 
 This is a Backlot Studio human gate. The user reviews the generated assets — the
 Backlot filmstrip and optional narration tab — before any draft render. Chat never
@@ -30,8 +32,9 @@ approves the gate.
 
 List every `required_asset` from the scene plan and, only when narration was
 selected, every stable narration line. For each, decide generate, source, or use
-the approved narration take. Read the proposed budget and optional approved voice
-plan before spending anything. A source-only film skips the take-ledger and
+the approved narration take. Read the optional approved voice plan and any other
+provider budget before generation. AI33/A6 generation uses standing authorization
+and needs no spending approval. A source-only film skips the take-ledger and
 narration-handoff requirements.
 
 ### Step 2: Read the optional AI33 take ledger; a selected take is not yet an asset
@@ -52,18 +55,20 @@ satisfied. Direct paid synthesis into production assets is not a supported
 shortcut. Also check `music_library/` before generating music. Do not pay to
 regenerate something the user already generated or supplied.
 
-### Step 3: Announce before spending
+### Step 3: Announce before generation
 
-Before the first paid call, state the tool, provider, model or voice ID, reason,
-and whether it is a sample or a batch. Announce every provider or model switch
-and get approval when the change is material.
+Before the first call, state the tool, provider, model or voice ID, reason,
+and whether it is a sample or a batch. AI33/A6 generation proceeds under standing
+authorization without a spending prompt. Announce every provider or model switch
+and get approval when the change is material or outside AI33/A6.
 
 ### Step 4: Generate in samples first
 
 Generate one sample per asset family, review it, then batch. When narration was
-selected, it was sampled and consented per batch in Backlot Studio during
-`narration_lines`; regenerate it only when a line is revised, explicitly applied,
-and re-gated with fresh exact consent. Apply the optional voice performance plan:
+selected, it was sampled and validated per batch in Backlot Studio during
+`narration_lines` under standing authorization; regenerate it only when a line is
+revised, explicitly applied, and re-gated with a fresh exact generation plan.
+Apply the optional voice performance plan:
 pacing, pauses, emphasis, pronunciation guides.
 
 ### Step 5: Read Layer 3 skills
@@ -107,9 +112,10 @@ provenance. A byte-for-byte copy is the default.
 
 Read the take's `label` and `provenance` before classifying it. AI33 takes are
 synthetic: record `state: "synthetic_voice"` with the take's `voice_id`,
-`voice_name`, exact Backlot Studio consent `decision_id`, and `narration_digest`.
-Every handoff row also carries its stable source `line_id` and visual `scene_id`.
-Do not synthesize paid audio directly into `assets/audio/` to bypass the selected
+`voice_name`, exact Backlot Studio generation-plan/receipt `decision_id`, and
+`narration_digest`. Every handoff row also carries its stable source `line_id`
+and visual `scene_id`. Do not synthesize AI33 audio directly into `assets/audio/`
+to bypass the selected
 take and validated handoff.
 
 Keep the join outside `narration_lines`: that artifact rejects unknown fields, so
@@ -135,7 +141,7 @@ The manifest entry uses only existing schema fields:
   "duration_seconds": 4.2,
   "cost_usd": 0,
   "license": "synthetic-ai33",
-  "generation_summary": "AI33 clone voice Aaron Ralby (clone_2698781) for line s02-l003, consent voice-consent-..., copied from narration_takes/s02-l003/take_20261215T101500123456Z.wav; sha256 9f2c..."
+  "generation_summary": "AI33 clone voice Aaron Ralby (clone_2698781) for line s02-l003, generation receipt voice-consent-..., copied from narration_takes/s02-l003/take_20261215T101500123456Z.wav; sha256 9f2c..."
 }
 ```
 
@@ -166,7 +172,7 @@ so no schema change) with the narration digest once per artifact:
       "transcoded": false,
       "voice_id": "clone_2698781",
       "voice_name": "Aaron Ralby",
-      "decision_id": "voice-consent-...",
+      "decision_id": "voice-generation-receipt-...",
       "transcript": {
         "path": "assets/audio/transcripts/s02-l003_take-20261215T101500123456Z.json",
       "language": "en",
@@ -179,7 +185,7 @@ so no schema change) with the narration digest once per artifact:
 
 An AI33 take row records `state: "synthetic_voice"`, the stable line and scene
 IDs, the take fields, the `voice_id`, `voice_name`, and exact Backlot Studio
-consent `decision_id`. A direct paid-audio path without a selected Backlot take is
+generation-plan/receipt `decision_id`. A direct AI33-audio path without a selected Backlot take is
 not an accepted handoff.
 
 `narration_artifact_digest` is the sha256 of the raw bytes of
@@ -197,7 +203,8 @@ from Step 7 and carry its provenance summary. Validate against the schema.
 ### Step 9: Verify, validate the handoff, and gate
 
 Verify every path resolves to a real file on disk, check style consistency
-across images and clips, and total the spend against the approved budget.
+across images and clips, and record spend for information. AI33/A6 generation is
+covered by standing authorization; other provider totals still check their approved budgets.
 
 For a source-only film, validate the required visual/audio assets without creating
 a narration handoff. When narration is selected, validate the handoff before any
@@ -208,8 +215,8 @@ checkpoint write:
 - every row's `asset_path` resolves inside the project and its digest matches the
   copied file;
 - every row's `take_id` still equals the line's current `selected_take_id` in the
-  AI33 take ledger, and its `voice_id` and exact Backlot Studio consent
-  `decision_id` match the approved narration batch;
+  AI33 take ledger, and its `voice_id` and exact Backlot Studio generation-plan/receipt
+  `decision_id` match the validated narration batch;
 - every row preserves the stable source `line_id` and current visual `scene_id`;
 - `narration_artifact_digest` equals the digest in the current Studio narration
   approval receipt.
@@ -235,8 +242,8 @@ The checkpoint's inline `asset_manifest` carries the full ledger, so the gate
 record and the per-line rows travel together. Maintain a readable, editable,
 versioned asset projection beside the canonical manifest; explicit canonical apply
 is required for edits and invalidates affected downstream reviews. Present the
-asset list, filmstrip, optional narration handoff count, current digests, and spend
-in Backlot Studio, provide the review link, then end the turn. Only Studio approval
+asset list, filmstrip, optional narration handoff count, current digests, and informational
+spend in Backlot Studio, provide the review link, then end the turn. Only Studio approval
 creates the immutable receipt; chat does not approve. After approval, read current
 state once and resume at `edit` if it is incomplete, otherwise at `compose`; do not
 reopen assets or apply an unchanged manifest. Edit then completes automatically.
@@ -247,13 +254,13 @@ reopen assets or apply an unchanged manifest. Edit then completes automatically.
 - [ ] Source-only branch skips narration requirements; selected narration has a selected AI33 take with local ASR word timings for every stable line
 - [ ] Every selected AI33 take is copied under `assets/audio/` with a matching digest through the explicit handoff
 - [ ] Every selected stable line has exactly one manifest entry and one handoff ledger row
-- [ ] Every handoff row names stable `line_id`, visual `scene_id`, asset id, path, `take_id`, `voice_id`, exact Studio consent `decision_id`, and transcript evidence
+- [ ] Every handoff row names stable `line_id`, visual `scene_id`, asset id, path, `take_id`, `voice_id`, exact Studio generation-plan/receipt `decision_id`, and transcript evidence
 - [ ] `narration_artifact_digest` matches the current Studio-approved narration artifact and receipt
 - [ ] Every manifest path resolves to an existing file under the project
-- [ ] Costs recorded per asset and total inside the approved budget
+- [ ] Costs recorded per asset for information; AI33/A6 needs no budget gate and other providers stay inside their approved budgets
 - [ ] Rights and provenance recorded for sourced media
 - [ ] Style consistent across images and clips
-- [ ] Paid calls announced; material swaps approved and logged
+- [ ] Generation calls announced; material swaps approved and logged
 - [ ] `asset_manifest` validates against its schema and its readable projection shows synchronized canonical state
 - [ ] Checkpoint is `awaiting_human` with any required verified handoff; Studio review link is provided; turn ends at the gate
 - [ ] Completion requires a current Backlot Studio approval receipt for the exact projection and canonical revision
@@ -263,11 +270,11 @@ reopen assets or apply an unchanged manifest. Edit then completes automatically.
 | Situation | Action |
 |-----------|--------|
 | Provider unavailable | Surface the family as degraded or blocked; do not silently substitute |
-| Over budget mid-run | Stop, report spend, present cheaper options, wait |
+| Over another provider's budget mid-run | Stop, report spend, present cheaper options, wait |
 | Generated asset lacks rights | Do not use it; source a cleared alternative |
 | Narration not selected | Skip take-ledger and handoff requirements; validate only required plan assets |
-| A line needs a new AI33 take | Revise and explicitly apply `narration_lines`, obtain fresh Studio narration approval and exact paid consent, then re-gate before assets |
-| No selected AI33 take for a selected line | Block that line; select or generate a consented AI33 take in Backlot Studio |
+| A line needs a new AI33 take | Revise and explicitly apply `narration_lines`, obtain fresh Studio narration approval and validate a fresh generation plan under standing authorization, then re-gate before assets |
+| No selected AI33 take for a selected line | Block that line; select or generate a validated AI33 take in Backlot Studio |
 | Selected take lacks timed transcript | Re-run local ASR for the selected take before the handoff |
 | Copied take digest differs | Re-copy from the take folder; never record an unverified copy |
 | AI33 take reselected after materialization | Re-run Step 7 for that stable line, update the row, re-verify, and invalidate downstream edit/compose/export reviews |

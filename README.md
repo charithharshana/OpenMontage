@@ -398,7 +398,7 @@ Edit your own talking-head footage. Generate a fully animated explainer from scr
 - **Both free/local AND cloud providers** — every capability supports open-source local alternatives alongside premium APIs. Use what you have.
 - **No vendor lock-in** — swap providers freely. The scored selector ranks every provider across 7 dimensions (task fit, output quality, control, reliability, cost efficiency, latency, continuity) and picks the best match automatically.
 - **Production-grade quality gates** — delivery promise enforcement blocks slideshow-looking renders, pre-compose validation catches broken plans before wasting GPU time, and mandatory post-render self-review (ffprobe + frame extraction + audio analysis) ensures the agent never presents garbage. Every provider choice, style decision, and fallback gets logged in an auditable decision trail.
-- **Budget governance built in** — cost estimation before execution, spend caps, per-action approval thresholds. No surprise bills.
+- **Budget governance built in** — cost estimation before execution, spend caps, and per-action approval thresholds. Exact AI33 voice and A6 image generation use standing authorization without budget confirmation; other providers retain their approval policies.
 
 ---
 

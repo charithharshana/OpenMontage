@@ -42,6 +42,7 @@ from tools.base_tool import (
     ToolStatus,
 )
 from tools.provider_pricing import PriceQuoteRequired
+from lib.paid_outcomes import finish_paid_call, paid_post_finished, paid_post_response, paid_post_started
 
 TOKEN_ENV = "A6_API"
 MODEL_ENV = "A6_CHAT_MODEL"
@@ -313,6 +314,7 @@ class A6LLM(BaseTool):
             model = self._model(inputs)
             return self.generate(inputs, token, model)
         except Exception as exc:
+            finish_paid_call()
             return ToolResult(
                 success=False,
                 error=f"{self.name}: {type(exc).__name__}: {self._redact(str(exc))}",
@@ -323,6 +325,7 @@ class A6LLM(BaseTool):
 
         base = self._base_url()
         url = base + ENDPOINT_PATH
+        timeout = self._timeout(inputs)
         messages = []
         system_prompt = inputs.get("system_prompt")
         if isinstance(system_prompt, str) and system_prompt.strip():
@@ -337,16 +340,22 @@ class A6LLM(BaseTool):
 
         # One submission only. A failed or ambiguous POST is reported, never
         # replayed, and redirects are refused so the token stays on this host.
-        response = requests.post(
-            url,
-            json=body,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-            timeout=self._timeout(inputs),
-            allow_redirects=False,
-        )
+        paid_post_started(self.provider, "text_generation")
+        try:
+            response = requests.post(
+                url,
+                json=body,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                timeout=timeout,
+                allow_redirects=False,
+            )
+        except Exception:
+            paid_post_finished("unknown")
+            raise
+        paid_post_response(response.status_code)
 
         if response.status_code >= 300:
             detail = str(getattr(response, "text", "") or "")[:300]
@@ -365,6 +374,7 @@ class A6LLM(BaseTool):
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
             raise ValueError("A6 completion contained no text")
+        paid_post_finished("resolved")
 
         returned_model = payload.get("model")
         returned_model = (

@@ -17,13 +17,32 @@ from pathlib import Path
 
 __version__ = "0.1.0"
 
+STANDING_PAID_GENERATION_POLICY = "openmotion-paid-ai33-a6-2026-12-20"
+STANDING_PAID_GENERATION_SCOPE = {
+    "authorization": "user-standing-workflow-policy",
+    "authorized_on": "2026-12-20",
+    "providers": ("ai33", "a6"),
+    "operations": ("voice_generation", "image_generation"),
+    "budget_or_cost_confirmation": "not_required",
+}
+
 DEFAULT_PORT = 4750
 BUILD_HEADER = "X-Backlot-Build"
+INSTANCE_HEADER = "X-Backlot-Instance"
+LAUNCHER_OWNED_HEADER = "X-Backlot-Launcher-Owned"
+ACTIVE_OPERATIONS_HEADER = "X-Backlot-Active-Operations"
+PAID_UNKNOWN_HEADER = "X-Backlot-Paid-Unknown"
+WORK_ACTIVE_HEADER = "X-Backlot-Work-Active"
+RECOVERY_HEADER = "X-Backlot-Recovery"
 BUILD_FILES = (
     "lib/checkpoint.py",
     "lib/events.py",
     "lib/paths.py",
     "lib/pipeline_loader.py",
+    "lib/paid_outcomes.py",
+    "tools/audio/ai33_tts.py",
+    "tools/graphics/a6_image.py",
+    "tools/text/a6_llm.py",
 )
 BUILD_DIRECTORIES = ("backlot", "schemas", "pipeline_defs")
 BUILD_SUFFIXES = {".py", ".html", ".css", ".js", ".json", ".yaml", ".yml"}

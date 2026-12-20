@@ -2473,8 +2473,8 @@ function narrationBatchBlocked() {
   return narrationInteractionBlocked() || !narration || narration.editable !== true || Boolean(narrationRevisionWarning);
 }
 
-// Rebuild the batch from the saved takes, never from an earlier paid response.
-// A matching take is not an approval: listening and both confirmations still apply.
+// Rebuild the batch from the saved takes, never from an earlier generation response.
+// A matching take is not an approval: sample listening and the explicit Generate/Continue action still apply.
 function narrationBatchPlan(language = narrationAudioLanguage) {
   const voice = selectedVoice();
   const remaining = [];
@@ -2764,7 +2764,7 @@ function renderNarration() {
     el("div", { class: "studio-row narration-launch-row" },
       el("button", { type: "button", class: "studio-btn primary", onclick: openNarrationStudio }, "Open production narration workbench"),
       el("button", { type: "button", class: "studio-btn", onclick: reloadNarration }, "Reload"),
-      el("span", { class: "studio-muted" }, "Persistent source/target lines · takes · local transcript review · consented AI33 generation")),
+      el("span", { class: "studio-muted" }, "Persistent source/target lines · takes · local transcript review · standing-authorized AI33 generation")),
     el("p", { class: "studio-muted" },
       "Opening this tab does not create or select narration. Source text and stable line IDs remain canonical and read-only; production translation editing is available inside the explicitly opened workbench. Script reading previews never enter this production state."),
     narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null,
@@ -2945,14 +2945,14 @@ async function confirmNarrationVoiceConsent() {
   }
   if (narrationRevisionWarning || narrationDraft.digest !== consent.digest || narrationConsentConflictBlocked()) {
     narrationVoiceConsent = null;
-    narrationVoiceError = "Narration changed before paid confirmation. Review the current Studio state and retry.";
+    narrationVoiceError = "Narration changed before the selected generation. Review the current Studio state and explicitly select Generate again.";
     refreshNarrationTranslationState();
     return;
   }
   const voice = selectedVoice();
   if (!voice || voice.id !== consent.voice.id || voice.name !== consent.voice.name || !narrationCanonicalVoiceMatches()) {
     narrationVoiceConsent = null;
-    narrationVoiceError = "The canonical voice changed. Save and review the exact voice again before paid generation.";
+    narrationVoiceError = "The canonical voice changed. Save and review the exact voice again before generation.";
     refreshNarrationTranslationState();
     return;
   }
@@ -3006,7 +3006,7 @@ function narrationVoiceConsentContent(consent) {
       el("h3", { id: "narration-voice-consent-title" }, "Confirm canonical AI33 voice"),
       el("p", {}, `Save ${consent.voice.name} (${consent.voice.id}) as this film's canonical voice?`),
       el("dl", { class: "narration-translation-consent-details" }, detail("Narration revision", consent.digest)),
-      el("p", { class: "narration-translation-consent-warning" }, "This appends a voice_selection decision and changes the narration revision. Approvals bound to the old revision must be reviewed again. This does not authorize paid generation."),
+      el("p", { class: "narration-translation-consent-warning" }, "This appends a voice_selection decision and changes the narration revision. Approvals bound to the old revision must be reviewed again. This validates voice identity only; generation uses the standing AI33/A6 authorization."),
       el("div", { class: "narration-translation-consent-actions" },
         el("button", { type: "button", class: "studio-btn primary", "data-narration-confirm-voice": "1", onclick: confirmNarrationVoiceConsent }, "Save canonical voice"),
         el("button", { type: "button", class: "studio-btn", "data-narration-cancel-voice": "1", onclick: cancelNarrationVoiceConsent }, "Cancel")));
@@ -3030,33 +3030,20 @@ function narrationVoiceConsentContent(consent) {
       el("dl", { class: "narration-translation-consent-details" },
         detail("Sample line", sample.lineId), detail("Take", sample.takeId), detail("SHA-256", sample.sha256),
         detail("Saved output", sample.outputPath)),
-      el("p", { class: "narration-translation-consent-warning" }, "Listen before continuing. If the words or language are wrong, cancel and change the voice or regenerate this line. Continuing shows the remaining lines without starting generation."),
+      el("p", { class: "narration-translation-consent-warning" }, "Listen before continuing. If the words or language are wrong, cancel and change the voice or regenerate this line. Continuing generates the explicitly selected remaining lines after exact sample validation, with no automatic retry."),
       el("div", { class: "narration-translation-consent-actions" },
         el("button", { type: "button", class: "studio-btn primary", disabled: verifyFirst ? "disabled" : null, "data-narration-confirm-sample-review": "1", onclick: () => prepareNarrationVoiceBatch(consent.request, { sampleReviewed: true }) }, "I heard the correct sentence · Continue"),
         el("button", { type: "button", class: "studio-btn", "data-narration-cancel-voice": "1", onclick: cancelNarrationVoiceConsent }, "Cancel")));
   }
-  const paid = consent.kind === "sample";
-  return el("section", { class: "narration-translation-consent", role: "dialog", "aria-modal": "false", "aria-labelledby": "narration-voice-consent-title", "data-narration-voice-consent": consent.kind },
-    el("h3", { id: "narration-voice-consent-title" }, paid ? "Confirm paid AI33 sample generation" : "Confirm paid AI33 remaining-line batch"),
-    el("p", {}, paid ? "Generate one paid sample with no automatic retry?" : `Generate ${consent.request.line_ids.length} paid remaining lines with no automatic retry?`),
-    el("dl", { class: "narration-translation-consent-details" },
-      detail("Provider", "AI33 via OpenMontage tts_selector"), detail("Voice", `${consent.voice.name} (${consent.voice.id})`),
-      detail("Narration revision", consent.digest), detail("Language", consent.request.generation_language),
-      detail("Settings", JSON.stringify(consent.request.settings)), detail("Output", JSON.stringify(consent.request.output_locations)),
-      detail("Line IDs", consent.request.line_ids.join(", ")), detail("Cost", "unquoted; account pricing applies."),
-      ...(consent.exact ? [detail("Exact sample text", consent.exact.text), detail("Exact output path", consent.exact.output_path)] : []),
-      ...(!paid && consent.sample ? [detail("Approved sample take", consent.sample.takeId), detail("Approved sample SHA-256", consent.sample.sha256), detail("Approved sample text", consent.sample.text), detail("Saved sample path", consent.sample.outputPath)] : [])),
-    el("p", { class: "studio-muted" }, "Each completed take is selected immediately and remains playable even if local ASR fails. Transcription failure requires review; it does not discard audio or authorize a retry."),
-    el("div", { class: "narration-translation-consent-actions" },
-       el("button", { type: "button", class: "studio-btn primary", "data-narration-confirm-paid-voice": "1", onclick: confirmNarrationVoiceConsent }, paid ? "Generate paid sample" : `Generate ${consent.request.line_ids.length} remaining lines (paid)`),
-      el("button", { type: "button", class: "studio-btn", "data-narration-cancel-voice": "1", onclick: cancelNarrationVoiceConsent }, "Cancel")));
+  return el("section", { class: "narration-translation-consent", role: "status", "aria-live": "polite", "data-narration-voice-consent": consent.kind },
+    el("p", {}, "Generating the explicitly selected AI33 audio. Exact revision, voice, lines, settings, and output paths are validated; no automatic retry."));
 }
 
 function narrationTranslationStateContent() {
   if (narrationVoiceConsent) return narrationVoiceConsentContent(narrationVoiceConsent);
-  if (voiceBatchBusy) return el("p", { class: "studio-inline-status narration-translation-progress", role: "status", "aria-live": "polite", "data-narration-voice-progress": "1" }, "Generating consented AI33 audio — no automatic retry…");
+  if (voiceBatchBusy) return el("p", { class: "studio-inline-status narration-translation-progress", role: "status", "aria-live": "polite", "data-narration-voice-progress": "1" }, "Generating selected AI33 audio — no automatic retry…");
   if (narrationVoiceSaving) return el("p", { class: "studio-inline-status narration-translation-progress", role: "status", "aria-live": "polite", "data-narration-voice-progress": "1" }, "Saving canonical AI33 voice…");
-  if (narrationVoicePlanBusy) return el("p", { class: "studio-inline-status narration-translation-progress", role: "status", "aria-live": "polite", "data-narration-voice-plan-progress": "1" }, "Preparing exact AI33 consent plan…");
+  if (narrationVoicePlanBusy) return el("p", { class: "studio-inline-status narration-translation-progress", role: "status", "aria-live": "polite", "data-narration-voice-plan-progress": "1" }, "Validating the selected AI33 generation…");
   if (narrationVoiceError) return el("div", { class: "studio-error narration-translation-error", role: "alert", "data-narration-voice-error": "1" }, el("p", {}, narrationVoiceError));
   const consent = narrationTranslationConsent;
   if (consent) {
@@ -3150,7 +3137,7 @@ function refreshNarrationTranslationState({ focus = "none" } = {}) {
     cell.setAttribute("data-placeholder", editable ? `${narrationLanguageName(targetLanguage)} line…` : "No saved translation");
     cell.setAttribute("tabindex", editable ? "0" : "-1");
   });
-  // Start at the terms, not the paid action, even when the details need scrolling.
+  // Start at the terms, not the generation action, even when the details need scrolling.
   if (focus === "consent" || focus === "voice-consent") {
     const heading = host?.querySelector("h3");
     if (heading) {
@@ -3518,7 +3505,7 @@ async function openNarrationStudio() {
     class: "studio-input", "aria-label": "Production narration audio language",
     disabled: narrationInteractionBlocked() ? "disabled" : null,
     onchange: (event) => {
-      if (narrationDirty && event.target.value === "translation" && !window.confirm("Continue with unsaved translation edits in the editor? Save before paid generation.")) {
+      if (narrationDirty && event.target.value === "translation" && !window.confirm("Continue with unsaved translation edits in the editor? Save before generation.")) {
         event.target.value = narrationAudioLanguage;
         return;
       }
@@ -3552,13 +3539,13 @@ async function openNarrationStudio() {
   const generateBatchButton = el("button", { type: "button", class: "studio-btn primary", "data-narration-generate-batch": "1", onclick: () => generateVoiceBatch({}) });
   updateNarrationBatchControls(generateBatchButton, batchSummary);
   if (narrationInteractionBlocked()) close.disabled = true;
-  const generationConsent = el("div", { class: "narration-consent", role: "note", "aria-label": "Paid AI narration consent boundary" },
-    el("strong", {}, "Paid AI33 generation"),
-    el("p", {}, "Confirm a single sample first. After listening, confirm the remaining lines separately. No microphone recording or upload is needed."));
+  const generationConsent = el("div", { class: "narration-consent", role: "note", "aria-label": "AI narration generation authorization" },
+    el("strong", {}, "AI33 generation authorized"),
+    el("p", {}, "Standing user authorization covers premium AI33 voice and A6 image generation; no budget or cost confirmation is required. Generate the exact selected sample; after listening, Continue generates the selected remaining lines. Revision, voice, lines, settings, and output paths are validated. No microphone recording or upload; no automatic retry for ambiguous outcomes."));
   const voiceStatus = narration.voice_selection ? el("p", { class: `studio-muted narration-voice-status${narration.voice_selection.stale ? " warn" : ""}`, "data-narration-voice-status": "1" },
     narration.voice_selection.stale
       ? `Choose a voice and save it before generating audio. Saved voice: ${narration.voice_selection.voice_name || "unresolved name"}${narration.voice_selection.voice_id ? ` (${narration.voice_selection.voice_id})` : " (no exact voice ID)"}. ${narration.voice_selection.stale_reason || ""} No default voice will be substituted.`
-      : `Canonical AI33 voice: ${narration.voice_selection.voice_name} (${narration.voice_selection.voice_id}). Live catalog must verify it again before paid generation.`)
+      : `Canonical AI33 voice: ${narration.voice_selection.voice_name} (${narration.voice_selection.voice_id}). Live catalog must verify it again before generation.`)
     : el("p", { class: "studio-muted narration-voice-status warn", "data-narration-voice-status": "1" }, "No canonical AI33 voice is saved. Choose a live-catalog voice and Save canonical voice; no default will be substituted.");
   const settings = narrationPopup("settings", "narration-utility", "Project settings & AI narration", "Settings & AI",
     el("p", { class: "studio-muted narration-project-name" }, projectName),
@@ -3579,8 +3566,8 @@ async function openNarrationStudio() {
         el("summary", { class: "studio-muted" }, "Translation and consent notes"),
         el("p", { class: "studio-muted" }, `A6 fills the editable ${targetName} cells. Review them, then use `, el("strong", {}, "Save lines"), ` to store ${sourceName} and ${targetName} together. Paid translation requires explicit model-specific consent.`)),
       el("details", { class: "narration-editor-help narration-help" },
-        el("summary", { class: "studio-muted" }, "Editing, saving, and paid-generation notes"),
-        el("p", { class: "studio-muted" }, `Edit ${targetName} in place. ${sourceName} source and line IDs are read-only. Save lines stores both languages together for this project and is digest-bound, not stage approval. Choose the audio language in Project settings & AI narration. Each row's Play uses that generated take; Generate or Regenerate starts one paid AI33 request after confirmation. No microphone upload or recording in this workflow.`))),
+        el("summary", { class: "studio-muted" }, "Editing, saving, and generation notes"),
+        el("p", { class: "studio-muted" }, `Edit ${targetName} in place. ${sourceName} source and line IDs are read-only. Save lines stores both languages together for this project and is digest-bound, not stage approval. Choose the audio language in Project settings & AI narration. Each row's Play uses that generated take; Generate or Regenerate uses the standing AI33 authorization after server-side plan validation. No microphone upload or recording in this workflow.`))),
     el("div", { class: "narration-translation-toolbar", role: "group", "aria-label": `${sourceName} to ${targetName} translation controls` },
       el("div", { class: "narration-translation-fields" },
         el("label", { class: "studio-field" }, el("span", {}, "A6 translation model"), translationModel),
@@ -3628,7 +3615,7 @@ async function openNarrationStudio() {
     const duration = displayed ? formatNarrationTakeDuration(displayed) : "—";
     const batchSelect = el("input", {
       type: "checkbox", checked: voiceBatchSelection.has(line.line_id) ? "checked" : null,
-      "aria-label": `Include ${line.line_id} in paid voice batch`,
+      "aria-label": `Include ${line.line_id} in voice generation batch`,
       onchange: (event) => {
         if (event.target.checked && voiceBatchSelection.size >= 200) { event.target.checked = false; flash("AI33 batches are capped at 200 lines", "warn"); return; }
         if (event.target.checked) voiceBatchSelection.add(line.line_id); else voiceBatchSelection.delete(line.line_id);
@@ -3639,7 +3626,7 @@ async function openNarrationStudio() {
     const reRecord = el("button", {
       type: "button", class: "studio-btn narration-rerecord",
       disabled: generationBlocked ? "disabled" : null,
-      title: generationBlocked ? "Save and provide the required source/translated text before paid generation" : "Generate or replace this line through the same exact AI33 sample and paid-consent flow",
+      title: generationBlocked ? "Save and provide the required source/translated text before generation" : "Generate or replace this line through the exact AI33 sample and generation-plan flow",
       "aria-label": `${selected ? "Regenerate" : "Generate"} AI narration for line ${String(lineIndex + 1).padStart(2, "0")}`,
       onclick: () => {
         generateVoiceBatch({ lineId: line.line_id });
@@ -3702,7 +3689,7 @@ async function openNarrationStudio() {
     const reviewControls = el("div", { class: "narration-review-controls" },
       el("div", { class: `narration-line-status${attention.length ? " warn" : ""}` }, attention.length ? `Needs attention: ${attention.join(" · ")}` : displayed ? "Ready for review" : "No takes yet"),
       line.takes?.length ? takeChips(line) : null,
-      el("label", { class: "narration-batch-select" }, batchSelect, el("span", {}, "Paid batch")));
+      el("label", { class: "narration-batch-select" }, batchSelect, el("span", {}, "Generation batch")));
     reviewItems.push({ line, lineIndex, reviewControls });
     list.append(row);
   });
@@ -3730,7 +3717,7 @@ async function openNarrationStudio() {
           narrationRevisionWarning ? el("p", { class: "studio-error", role: "alert", "data-narration-revision-warning": "1" }, narrationRevisionWarning) : null,
           narration.setup_locked ? el("div", { class: "studio-error", role: "status", "data-narration-setup-locked": "1" },
             el("p", {}, narration.setup_locked_reason || "Narration is approved and its setup is locked."),
-            el("p", {}, "Playback, transcript review, and separately consented generation remain available. To change the canonical voice or translation, explicitly apply a canonical narration revision and complete a new approval; every paid operation still requires its own consent."),
+            el("p", {}, "Playback, transcript review, and generation under the standing AI33/A6 authorization remain available. To change the canonical voice or translation, explicitly apply a canonical narration revision and complete a new editorial approval; exact generation-plan validation still applies."),
             revisionDocument ? el("button", {
               type: "button", class: "studio-btn primary", "data-narration-revision-document": revisionDocument.doc_id,
               onclick: async () => {
@@ -3937,24 +3924,24 @@ async function transcribeTake(line, take) {
 async function generateVoiceBatch({ lineId = null } = {}) {
   if (!narrationStudioOpen || !narration || !narrationDraft || narrationSaving || narrationConsentConflictBlocked() || narrationVoiceConsent) return;
   narrationVoiceError = "";
-  if (narrationRevisionWarning) { flash("Reload the changed narration revision before paid generation", "warn"); return; }
+  if (narrationRevisionWarning) { flash("Reload the changed narration revision before generation", "warn"); return; }
   if (narration.editable !== true) { flash("Narration setup is not editable", "warn"); return; }
   const singleLine = Boolean(lineId);
   const generationLanguage = narrationAudioLanguage;
   if (generationLanguage === "translation" && !narrationDraft.targetLanguage.trim()) { flash("Choose the production narration language for translated audio", "warn"); return; }
-  if (narrationDirty && generationLanguage === "translation") { flash("Save the production translation before generating paid audio", "warn"); return; }
+  if (narrationDirty && generationLanguage === "translation") { flash("Save the production translation before generating audio", "warn"); return; }
   const settings = narrationVoiceSettings;
   const outputLocations = narrationOutputLocations;
   const voice = selectedVoice();
   if (!voice) { flash("Choose a voice from the live AI33 clone catalog", "warn"); return; }
-  if (!narrationCanonicalVoiceMatches()) { flash("Save this exact live-catalog voice as canonical before paid generation", "warn"); return; }
+  if (!narrationCanonicalVoiceMatches()) { flash("Save this exact live-catalog voice as canonical before generation", "warn"); return; }
   const { sample, remaining, mismatch } = narrationBatchPlan();
   if (!singleLine && mismatch) { flash("Resolve the mismatched recording before continuing.", "warn"); return; }
   const chosenIds = lineId ? [lineId] : remaining;
   if (!chosenIds.length) { flash("No selected lines need audio. Use Regenerate on a specific line to replace its take.", "warn"); return; }
   if (chosenIds.length > 200) { flash("AI33 batches are capped at 200 lines; select a subset first", "warn"); return; }
   const request = {
-    confirmed: true, consent_scope: "sample", voice_id: voice.id, voice_name: voice.name,
+    consent_scope: "sample", voice_id: voice.id, voice_name: voice.name,
     line_ids: [chosenIds[0]], expected_digest: narrationDraft.digest,
     generation_language: generationLanguage, settings, output_locations: outputLocations, sample_approval: null,
   };
@@ -3989,14 +3976,15 @@ async function prepareNarrationVoiceBatch(request, { sampleReviewed = false, con
       refreshNarrationTranslationState();
       return;
     }
-    narrationVoiceConsent = {
+    const consent = {
       kind: "batch", voice: review.voice, digest: review.digest, sample: review.sample,
       request: { ...request, line_ids: lineIds, consent_scope: "batch", sample_approval: {
         line_id: review.sample.lineId, take_id: review.sample.takeId,
         sha256: review.sample.sha256, reviewed: true,
       } },
     };
-    refreshNarrationTranslationState({ focus: "voice-consent" });
+    narrationVoiceConsent = consent;
+    await confirmNarrationVoiceConsent();
     return;
   }
   narrationVoicePlanBusy = true;
@@ -4007,15 +3995,18 @@ async function prepareNarrationVoiceBatch(request, { sampleReviewed = false, con
     const plan = await sendJSON(`/api/studio/${pid}/narration/consent-plan`, "POST", request);
     const voice = selectedVoice();
     if (narrationRevisionWarning || narrationDraft.digest !== plan.expected_digest || !voice || voice.id !== request.voice_id || voice.name !== request.voice_name || !narrationCanonicalVoiceMatches()) {
-      narrationVoiceError = "Voice or narration revision changed while preparing consent. Review the current Studio state and retry.";
+      narrationVoiceError = "Voice or narration revision changed while preparing generation. Review the current Studio state and retry.";
       return;
     }
     const exact = plan.lines[0];
-    narrationVoiceConsent = {
-      kind: "sample", continueBatch, request: { ...request, ...plan, confirmed: true },
+    const consent = {
+      kind: "sample", continueBatch, request: { ...request, ...plan },
       voice: { id: voice.id, name: voice.name }, digest: plan.expected_digest,
       exact: { text: exact.text, output_path: exact.output_path },
     };
+    narrationVoiceConsent = consent;
+    narrationVoicePlanBusy = false;
+    await confirmNarrationVoiceConsent();
   } catch (err) { narrationVoiceError = String(err.message || err); }
   finally {
     narrationVoicePlanBusy = false;

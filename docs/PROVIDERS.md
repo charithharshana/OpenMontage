@@ -811,7 +811,8 @@ To pin image generation to A6 in one checkout, put `OPENMONTAGE_IMAGE_PROVIDER=a
 - `POST https://media.a6api.net/v1/images/generations` for text-to-image; `POST .../v1/images/edits` with one `image` part when `image_path` is set
 - `size` is a `WxH` request (default `1280x720`), not a guarantee — decode the output before an exact-size use
 - `quality` is one of `low`, `medium`, `high` (default), `auto`
-- returns `model`, `mode`, `output`, `images_generated`, `request_id`, and `cost_status: "unquoted"`
+- returns `model`, `mode`, `output`, `images_generated`, `request_id`, and `cost_status: "unquoted"` for compatibility; unquoted pricing is informational, not a confirmation gate
+- A6 image generation uses standing workflow policy `openmotion-paid-ai33-a6-2026-12-20`; no budget, estimated-cost, spending, or per-call paid approval is requested. Exact model/prompt/reference/output validation remains
 - pricing is account-specific, so `estimate_cost` requires a quote and nothing is guessed
 - one POST per call; redirects are refused and the token is never forwarded to another host
 - downloads must be HTTPS and stay under the size cap
@@ -859,7 +860,8 @@ There is no model ID. The default voice name `Aaron Ralby` must resolve to exact
 - `POST /v3/text-to-speech` as multipart with `voice_id` and `text`, plus `speed` (0.5–1.5)
 - polls `GET /v1/task/{task_id}` with doubling backoff, honoring HTTP 429 `Retry-After` and retrying 5xx responses
 - `operation` supports `generate` (paid), `list_voices` (`GET /v3/voices?provider=clone`), and `create_clone` with `confirm_clone_creation`
-- returns `operation`, `voice_id`, `task_id`, `output`, and `cost_status: "unquoted"`
+- returns `operation`, `voice_id`, `task_id`, `output`, and `cost_status: "unquoted"` for compatibility; unquoted pricing is informational, not a confirmation gate
+- AI33 voice generation uses standing workflow policy `openmotion-paid-ai33-a6-2026-12-20`; no budget, estimated-cost, spending, or per-call paid approval is requested. Exact voice/text/speed/output validation remains
 - pricing is account-specific, so `estimate_cost` requires a quote
 - one paid POST per call; a clone is never created to satisfy a narration request
 

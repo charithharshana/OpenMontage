@@ -44,6 +44,13 @@ from tools.base_tool import (
     ToolTier,
 )
 from tools.provider_pricing import PriceQuoteRequired
+from lib.paid_outcomes import (
+    finish_paid_call,
+    paid_post_finished,
+    paid_post_response,
+    paid_post_started,
+    paid_post_transport_error,
+)
 
 TOKEN_ENV = "AI33_API"
 BASE_URL = "https://api.ai33.pro"
@@ -117,7 +124,7 @@ class AI33TTS(BaseTool):
                 "type": "string",
                 "enum": ["generate", "list_voices", "create_clone"],
                 "default": "generate",
-                "description": "Read-only listing, paid generation, or explicit clone creation.",
+                "description": "Read-only listing, standing-authorized voice generation, or separately approved clone creation.",
             },
             "text": {
                 "type": "string",
@@ -238,6 +245,7 @@ class AI33TTS(BaseTool):
                 raise ValueError(f"unsupported operation {operation!r}")
             return self._generate(inputs, token)
         except Exception as exc:
+            finish_paid_call()
             return ToolResult(
                 success=False,
                 error=f"{self.name}: {type(exc).__name__}: {self._redact(str(exc))}",
@@ -350,19 +358,31 @@ class AI33TTS(BaseTool):
             file_field="audio_file",
             file_path=reference,
         )
-        status, _headers, content = self._request(
-            "POST",
-            BASE_URL + "/v3/text-to-speech/voice-clone",
-            token,
-            data=body,
-            content_type=content_type,
-        )
+        paid_post_started(self.provider, "clone_creation")
+        try:
+            status, _headers, content = self._request(
+                "POST",
+                BASE_URL + "/v3/text-to-speech/voice-clone",
+                token,
+                data=body,
+                content_type=content_type,
+                raise_for_status=False,
+            )
+        except Exception:
+            paid_post_transport_error()
+            raise
+        paid_post_response(status)
+        if status < 200 or status >= 300:
+            detail = self._detail_body(content)
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"HTTP {status}{suffix}")
         payload = self._json_object(content, "clone response")
         voice_id = self._created_voice_id(payload)
         if not voice_id:
             raise ValueError("clone response contained no voice ID")
         if not voice_id.startswith("clone_"):
             voice_id = "clone_" + voice_id
+        paid_post_finished("resolved")
         data = {
             "provider": self.provider,
             "operation": "create_clone",
@@ -479,24 +499,41 @@ class AI33TTS(BaseTool):
                 "with_transcript": "false",
             }
         )
-        status, headers, content = self._request(
-            "POST",
-            BASE_URL + "/v3/text-to-speech",
-            token,
-            data=body,
-            content_type=content_type,
-        )
+        paid_post_started(self.provider, "voice_generation")
+        try:
+            status, headers, content = self._request(
+                "POST",
+                BASE_URL + "/v3/text-to-speech",
+                token,
+                data=body,
+                content_type=content_type,
+                raise_for_status=False,
+            )
+        except Exception:
+            paid_post_transport_error()
+            raise
+        paid_post_response(status)
+        if status < 200 or status >= 300:
+            detail = self._detail_body(content)
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"HTTP {status}{suffix}")
         payload = self._json_object(content, "speech response")
         request_id = self._header(headers, "x-request-id") or self._header(
             headers, "x-oneapi-request-id"
         )
         if payload.get("success") is False:
+            paid_post_finished("rejected")
             detail = self._detail(payload)
             raise RuntimeError(f"AI33 rejected the task{': ' + detail if detail else ''}")
         task_id = str(payload.get("task_id") or "").strip()
         if not task_id:
             raise ValueError("speech response contained no task_id")
         immediate = self._audio_url(payload)
+        if immediate is not None:
+            parts = urlsplit(immediate)
+            if parts.scheme != "https" or not parts.netloc:
+                raise ValueError("audio URL must be an https URL")
+        paid_post_finished("resolved")
         return task_id, immediate, request_id
 
     def _poll_task(self, token: str, task_id: str) -> dict[str, Any]:

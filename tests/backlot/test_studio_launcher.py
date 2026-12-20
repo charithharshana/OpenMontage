@@ -52,17 +52,25 @@ def opened(monkeypatch):
 
 
 def _fake_ports(monkeypatch, health, available, ready=None):
-    spawns = []
+    class SpawnList(list):
+        pass
+
+    spawns = SpawnList()
+    cleanups = []
     states = {True: "current", False: "stale_build", None: "unreachable"}
+
+    class FakeProcess:
+        pass
 
     def probe(port, scope, build_id=None):
         value = health.get(port)
         return states.get(value, value)
 
-    def spawn(port):
+    def spawn(port, scope=None):
         spawns.append(port)
         if ready is None:
             health[port] = "current"
+        return FakeProcess(), {"instance": "child", "scope": scope}
 
     def wait(port, scope, build_id=None):
         if ready is not None:
@@ -75,6 +83,12 @@ def _fake_ports(monkeypatch, health, available, ready=None):
     )
     monkeypatch.setattr(cli, "_spawn_server", spawn)
     monkeypatch.setattr(cli, "_wait_for_studio", wait, raising=False)
+    monkeypatch.setattr(
+        cli,
+        "_cleanup_spawned",
+        lambda process, record, scope: cleanups.append((process, record, scope)) or True,
+    )
+    spawns.cleanups = cleanups
     return spawns
 
 
@@ -685,7 +699,7 @@ def test_windows_listener_parser_reports_pid_without_command_line(monkeypatch):
         "  TCP    127.0.0.1:4751     0.0.0.0:0              LISTENING       5678\r\n"
         "  TCP    127.0.0.1:9999     127.0.0.1:4750         ESTABLISHED     9999\r\n"
     )
-    monkeypatch.setattr(cli, "_run_read_only", lambda command, timeout=3, env=None: (0, output))
+    monkeypatch.setattr(cli, "_run_read_only", lambda command, timeout=cli._DIAGNOSTIC_TIMEOUT_SECONDS, env=None: (0, output))
 
     assert cli._windows_listeners(4750) == [
         {
@@ -713,7 +727,7 @@ def test_windows_owner_preserves_unknown_command_classification(monkeypatch, pay
     }])
     calls = []
 
-    def run(command, timeout=3, env=None):
+    def run(command, timeout=cli._DIAGNOSTIC_TIMEOUT_SECONDS, env=None):
         calls.append((command, env))
         return 0, json.dumps(payload)
 
@@ -740,7 +754,7 @@ def test_windows_owner_rejects_mismatched_returned_pid(monkeypatch):
     monkeypatch.setattr(
         cli,
         "_run_read_only",
-        lambda command, timeout=3, env=None: (
+        lambda command, timeout=cli._DIAGNOSTIC_TIMEOUT_SECONDS, env=None: (
             0,
             json.dumps({"Name": "other", "Id": 9999, "Path": None, "BacklotCommand": True}),
         ),
@@ -751,6 +765,20 @@ def test_windows_owner_rejects_mismatched_returned_pid(monkeypatch):
     assert owners[0]["name"] is None
     assert owners[0]["backlot_command"] is None
     assert "different PID" in owners[0]["owner_error"]
+
+
+def test_diagnostic_timeout_is_bounded_above_observed_slow_windows_queries(monkeypatch):
+    assert cli._DIAGNOSTIC_TIMEOUT_SECONDS == 10.0
+    captured = {}
+
+    def run(*args, **kwargs):
+        captured.update(kwargs)
+        return type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(cli, "_read_only_executable", lambda command: "diagnostic")
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    assert cli._run_read_only(["diagnostic"]) == (0, "")
+    assert captured["timeout"] == 10.0
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows PowerShell")
@@ -937,9 +965,16 @@ def test_serve_loads_module_env_before_starting_uvicorn(monkeypatch, tmp_path):
     monkeypatch.delenv("A6_API_PRESET", raising=False)
 
     class FakeUvicorn:
-        @staticmethod
-        def run(*args, **kwargs):
-            events.append(("serve", os.environ.get("A6_API"), os.environ.get("AI33_API")))
+        class Config:
+            def __init__(self, app, **kwargs):
+                self.app = app
+
+        class Server:
+            def __init__(self, config):
+                self.config = config
+
+            def run(self):
+                events.append(("serve", os.environ.get("A6_API"), os.environ.get("AI33_API")))
 
     monkeypatch.setitem(sys.modules, "uvicorn", FakeUvicorn())
 

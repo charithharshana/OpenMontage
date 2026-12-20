@@ -25,7 +25,7 @@ the smallest affected lines and invalidate every dependent downstream review.
 | Prior artifact | `script` | Agent-authored source-language text, sections, optional delivery cues |
 | Backlot | `GET /api/studio/<project-id>/narration` | Rendered line view |
 | Backlot | Production narration workbench | Per-line AI33 generation, full-track playback, word highlight, approvals and receipts |
-| Provider routes | `openmontage-provider-routes`, `ai33-tts` | Exact AI33 clone voice IDs, sample-first consent, failure handling |
+| Provider routes | `openmontage-provider-routes`, `ai33-tts` | Exact AI33 clone voice IDs, sample-first plan validation, failure handling |
 | Meta | `skills/meta/voice-performance-director.md` | Optional per-line delivery |
 | Meta | `skills/meta/reviewer.md` | Self-review before checkpoint |
 
@@ -87,11 +87,13 @@ clone voice ID from the live AI33 clone catalog and keep the exact returned
 `voice_id` and name. A missing or ambiguous match fails closed; never substitute
 another provider or clone, and never create a clone to satisfy a narration request.
 
-Paid AI33 narration is sample-first and consented per batch in Backlot Studio.
-Before any paid call, bind the batch's immutable consent to the exact
-script/narration revision, exact clone voice ID and name, exact stable line IDs
-and count, reviewed sample, speed/settings, output paths, and unquoted spend. A
-broad "go ahead", chat reply, or earlier gate never covers it.
+AI33 narration is sample-first under the user's standing premium-generation
+authorization. No budget, estimated-cost, spending, or per-batch paid-consent
+prompt is required. Studio validates and records the exact script/narration
+revision, exact clone voice ID and name, exact stable line IDs and count,
+reviewed sample, speed/settings, and output paths before Generate/Continue;
+there is no second paid dialog. Sample/editorial review and major voice-change
+approval remain human gates. A broad "go ahead" does not waive exact validation.
 Generate one request per selected line with its stable source-line ID through
 `tts_selector`. Keep the selected AI33 take and automatic post-generation local
 ASR word timings from `transcriber` in the line's Backlot take ledger. The local
@@ -145,8 +147,8 @@ parallel format.
 
 Write `checkpoint_narration_lines.json` with `status: "awaiting_human"` and the
 canonical artifact. In Backlot Studio present the stable line count, selected AI33
-take and timed transcript coverage, projection and artifact digests, and exact paid
-consent/spend. Provide the review link and end the turn. Chat never marks the gate
+take and timed transcript coverage, projection and artifact digests, and exact
+generation-plan receipts under standing authorization. Provide the review link and end the turn. Chat never marks the gate
 approved.
 
 Studio approval appends an immutable receipt binding the project, stage, actor,
@@ -156,12 +158,14 @@ applied edit reopens the narration gate and invalidates the handoff and every
 affected downstream stage. After approval, read current state once and hand off to
 production at `scene_plan`; do not repeat narration or apply an unchanged projection.
 
-## Paid Voice Boundary
+## Standing AI33 Generation Boundary
 
-Paid AI33 narration is a separate optional batch decision from the narration gate.
-Each batch needs exact Backlot Studio consent; a broad "go ahead" or earlier gate
-never covers it, and a paid voice call is never a free take or a reason to substitute
-another provider or clone. Production audio enters only through the validated asset
+AI33 narration uses the user's standing premium-generation authorization, recorded
+on 2026-12-20; no budget, estimated-cost, spending, or per-batch paid-consent prompt.
+Each batch still requires exact Backlot Studio generation-plan validation bound to
+revision, clone voice, stable line IDs, sample, settings, and outputs. Editorial
+sample review and major voice changes remain human gates. No provider/clone
+substitution is allowed. Production audio enters only through the validated asset
 handoff, not direct synthesis into assets.
 
 ## Take Ledger Boundary
@@ -191,7 +195,7 @@ not satisfied for the assets gate.
 - [ ] No duplicate or silently renumbered stable line ID
 - [ ] Every selected narrated line has a selected AI33 take with automatic local ASR word timings
 - [ ] Full-track playback, line controls, seek, auto-advance, and synchronized source-text highlight verified when selected
-- [ ] Paid batches have exact Backlot Studio consent for revision, clone voice, stable line IDs, sample, settings, outputs, and spend
+- [ ] Generation batches have exact Backlot Studio plan/receipt validation for revision, clone voice, stable line IDs, sample, settings, and outputs under standing authorization
 - [ ] No take, asset, or approval-status field added to any line
 - [ ] `narration_lines` validates against its registered schema or schema drift is reported
 - [ ] Backlot Studio projection and Narration tab show the same lines, source language, text, takes, transcripts, and digest state

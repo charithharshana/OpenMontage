@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from lib.config_model import BudgetMode
-from tools.cost_tracker import CostTracker
+from tools.cost_tracker import ApprovalRequiredError, BudgetExceededError, CostTracker
 
 
 class CostTrackerGovernanceTests(unittest.TestCase):
@@ -82,6 +82,53 @@ class CostTrackerGovernanceTests(unittest.TestCase):
 
         tracker.reserve(entry_id)
         with self.assertRaisesRegex(ValueError, "Cannot reserve.*reserved"):
+            tracker.reserve(entry_id)
+
+    def test_standing_generation_skips_only_confirmation_gates(self) -> None:
+        for tool, operation in (
+            ("ai33_tts", "generate"),
+            ("a6_image", "generate"),
+            ("a6_image", "edit"),
+        ):
+            with self.subTest(tool=tool, operation=operation):
+                tracker = CostTracker(mode=BudgetMode.WARN)
+                entry_id = tracker.estimate(tool, operation, 1.0)
+                tracker.reserve(entry_id)
+                self.assertEqual(tracker.entries[0]["status"], "reserved")
+                self.assertEqual(
+                    tracker.entries[0]["standing_authorization"],
+                    "openmotion-paid-ai33-a6-2026-12-20",
+                )
+
+    def test_other_operations_and_providers_keep_confirmation_gates(self) -> None:
+        for tool, operation in (
+            ("ai33_tts", "create_clone"),
+            ("a6_llm", "generate"),
+            ("a6_image", "chat_generate"),
+            ("a6", "text_generation"),
+            ("a6", "generate"),
+            ("a6", "edit"),
+            ("a6", "narration_translation"),
+            ("ai33", "generate"),
+            ("ai33", "clone_creation"),
+            ("image_selector", "generate"),
+            ("tts_selector", "generate"),
+            ("other_provider", "generate"),
+        ):
+            with self.subTest(tool=tool, operation=operation):
+                tracker = CostTracker(mode=BudgetMode.WARN)
+                entry_id = tracker.estimate(tool, operation, 1.0)
+                with self.assertRaises(ApprovalRequiredError):
+                    tracker.reserve(entry_id)
+
+    def test_standing_generation_does_not_bypass_budget_cap(self) -> None:
+        tracker = CostTracker(
+            budget_total_usd=1.0,
+            reserve_pct=0.0,
+            mode=BudgetMode.CAP,
+        )
+        entry_id = tracker.estimate("a6_image", "generate", 2.0)
+        with self.assertRaises(BudgetExceededError):
             tracker.reserve(entry_id)
 
 

@@ -154,7 +154,7 @@ def test_synthetic_take_keeps_recording_selected_and_records_provenance(tmp_path
 def test_voice_batch_consent_records_exact_digest_voice_and_lines(tmp_path):
     digest = "a" * 64
     decision_id = studio.record_voice_batch_consent(tmp_path, {
-        "confirmed": True, "voice_id": "clone_123", "voice_name": "Aria", "line_ids": ["s1-l1-si", "s2-l1-si"],
+        "voice_id": "clone_123", "voice_name": "Aria", "line_ids": ["s1-l1-si", "s2-l1-si"],
         "narration_digest": digest,
     })
     entries = (studio.studio_root(tmp_path) / "narration_voice_consents.jsonl").read_text(encoding="utf-8").splitlines()
@@ -164,12 +164,15 @@ def test_voice_batch_consent_records_exact_digest_voice_and_lines(tmp_path):
     assert consent["voice_id"] == "clone_123"
     assert consent["line_ids"] == ["s1-l1-si", "s2-l1-si"]
     assert consent["narration_digest"] == digest
+    assert consent["authorization_policy"] == "openmotion-paid-ai33-a6-2026-12-20"
+    assert consent["cost_status"] == "not_required_under_standing_policy"
+    assert "confirmed" not in consent
 
 
 def test_voice_batch_consent_requires_ai33_clone_id(tmp_path):
     with pytest.raises(studio.StudioError, match="AI33 clone voice id"):
         studio.record_voice_batch_consent(tmp_path, {
-            "confirmed": True, "voice_id": "not-a-clone", "voice_name": "Aria",
+            "voice_id": "not-a-clone", "voice_name": "Aria",
             "line_ids": ["s1-l1-si"], "narration_digest": "a" * 64,
         })
 
@@ -277,13 +280,30 @@ def test_narration_setup_lock_is_distinct_from_artifact_validity(tmp_path):
         })
 
 
+def test_generation_plan_does_not_require_confirmation_and_rejects_tampering(tmp_path):
+    artifact = {"version": "1.0", "source_language": "en", "lines": [{"line_id": "s01-l001", "scene_id": "s01", "source_text": "Exact sample."}]}
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
+    digest = studio.get_narration(tmp_path)["artifact_digest"]
+    digest = studio.save_narration_voice(tmp_path, {"expected_digest": digest, "voice_id": "clone_123", "voice_name": "Narrator"})["artifact_digest"]
+    request = {"consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator", "line_ids": ["s01-l001"], "expected_digest": digest, "generation_language": "source", "settings": {"speed": 1.0}, "output_locations": {"takes_root": "narration_takes", "format": "mp3"}, "confirmed": False}
+    plan = studio.create_voice_consent_plan(tmp_path, request)
+    assert plan["authorization_policy"] == "openmotion-paid-ai33-a6-2026-12-20"
+    tampered = dict(request, **plan)
+    tampered["lines"] = [dict(plan["lines"][0], output_path="narration_takes/other/output.mp3")]
+    with pytest.raises(studio.StudioError, match="does not match the validated plan"):
+        studio.validate_voice_consent_plan(tmp_path, tampered)
+    consumed = studio.consume_voice_consent_plan(tmp_path, dict(request, **plan))
+    assert consumed["lines"] == plan["lines"]
+
+
 def test_voice_consent_plan_is_exact_and_single_use(tmp_path):
     artifact = {"version": "1.0", "source_language": "en", "lines": [{"line_id": "s01-l001", "scene_id": "s01", "source_text": "Exact sample."}]}
     (tmp_path / "artifacts").mkdir()
     (tmp_path / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
     digest = studio.get_narration(tmp_path)["artifact_digest"]
     digest = studio.save_narration_voice(tmp_path, {"expected_digest": digest, "voice_id": "clone_123", "voice_name": "Narrator"})["artifact_digest"]
-    request = {"confirmed": True, "consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator", "line_ids": ["s01-l001"], "expected_digest": digest, "generation_language": "source", "settings": {"speed": 1.0}, "output_locations": {"takes_root": "narration_takes", "format": "mp3"}}
+    request = {"consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator", "line_ids": ["s01-l001"], "expected_digest": digest, "generation_language": "source", "settings": {"speed": 1.0}, "output_locations": {"takes_root": "narration_takes", "format": "mp3"}}
     plan = studio.create_voice_consent_plan(tmp_path, request)
     assert plan["lines"][0]["text"] == "Exact sample."
     assert plan["lines"][0]["output_path"].endswith(".mp3")

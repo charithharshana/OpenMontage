@@ -43,6 +43,7 @@ from tools.base_tool import (
     ToolStatus,
 )
 from tools.provider_pricing import PriceQuoteRequired
+from lib.paid_outcomes import finish_paid_call, paid_post_finished, paid_post_response, paid_post_started
 
 TOKEN_ENV = "A6_API"
 MEDIA_BASE = "https://media.a6api.net"
@@ -270,6 +271,7 @@ class A6Image(BaseTool):
                 reference=reference,
             )
         except Exception as exc:
+            finish_paid_call()
             return ToolResult(
                 success=False,
                 error=f"{self.name}: {type(exc).__name__}: {self._redact(str(exc))}",
@@ -301,6 +303,7 @@ class A6Image(BaseTool):
                 token,
                 data=body,
                 content_type=content_type,
+                operation="image_generation",
             )
         else:
             mode = "generate"
@@ -320,9 +323,12 @@ class A6Image(BaseTool):
                 token,
                 data=body,
                 content_type="application/json",
+                operation="image_generation",
             )
 
         payload = self._json_object(content, "image response")
+        self._image_source(payload, token)
+        paid_post_finished("resolved")
         image_bytes = self._image_bytes(payload, token)
         path = self._output_path(inputs.get("output_path"))
         self._write_atomic(path, image_bytes)
@@ -381,10 +387,13 @@ class A6Image(BaseTool):
             token,
             data=body,
             content_type="application/json",
+            operation="chat_image_generation",
         )
 
         payload = self._json_object(content, "chat image response")
-        image_bytes = self._chat_image_bytes(payload)
+        sources = self._chat_image_sources(payload)
+        paid_post_finished("resolved")
+        image_bytes = self._chat_image_bytes(sources)
         path = self._output_path(inputs.get("output_path"))
         self._write_atomic(path, image_bytes)
 
@@ -423,9 +432,11 @@ class A6Image(BaseTool):
         *,
         data: bytes,
         content_type: str,
+        operation: str = "image_generation",
     ) -> tuple[int, Any, bytes]:
         import requests
 
+        paid_post_started("a6", operation)
         try:
             response = requests.post(
                 url,
@@ -440,9 +451,11 @@ class A6Image(BaseTool):
                 allow_redirects=False,
             )
         except Exception as exc:
+            paid_post_finished("unknown")
             raise RuntimeError(f"network error: {type(exc).__name__}") from exc
 
         status = int(getattr(response, "status_code", 0))
+        paid_post_response(status)
         headers = getattr(response, "headers", {}) or {}
         content = getattr(response, "content", b"") or b""
         if not isinstance(content, (bytes, bytearray)):
@@ -504,7 +517,7 @@ class A6Image(BaseTool):
             raise ValueError(f"{what} was not a JSON object")
         return payload
 
-    def _image_bytes(self, payload: dict[str, Any], token: str) -> bytes:
+    def _image_source(self, payload: dict[str, Any], token: str) -> tuple[str, str]:
         data = payload.get("data")
         if isinstance(data, list) and data:
             item = data[0] if isinstance(data[0], dict) else {}
@@ -514,47 +527,53 @@ class A6Image(BaseTool):
             item = {}
         encoded = item.get("b64_json") or item.get("b64") or payload.get("b64_json")
         url = item.get("url") or payload.get("url")
-
         if isinstance(encoded, str) and encoded.strip():
-            raw = encoded.split(",", 1)[1] if encoded.startswith("data:") else encoded
-            try:
-                image = base64.b64decode(raw, validate=True)
-            except (binascii.Error, ValueError) as exc:
-                raise ValueError("image response contained invalid base64") from exc
-            if not image:
-                raise ValueError("image response contained empty base64")
-            return image
+            self._image_payload_bytes(encoded)
+            return "inline", encoded
         if isinstance(url, str) and url.strip():
-            return self._download(url.strip())
+            parts = urlsplit(url.strip())
+            if parts.scheme != "https" or not parts.netloc:
+                raise ValueError("image URL must be an https URL")
+            return "url", url.strip()
         detail = self._detail(json.dumps(payload).encode("utf-8"), token)
         suffix = f" ({detail})" if detail else ""
         raise ValueError(f"image response contained neither b64_json nor url{suffix}")
 
-    def _chat_image_bytes(self, payload: dict[str, Any]) -> bytes:
-        """Extract one image from a chat-completions reply, or fail closed.
+    def _image_bytes(self, payload: dict[str, Any], token: str) -> bytes:
+        kind, source = self._image_source(payload, token)
+        if kind == "url":
+            return self._download(source)
+        return self._image_payload_bytes(source)
 
-        Only three result shapes are accepted: ``message.images`` entries, image
-        content parts, and a bare base64 data URL as the message content. A
-        plain text reply, an unrecognized shape, or several different images is
-        an error, so no file is written for an ambiguous response.
-        """
+    def _chat_image_sources(self, payload: dict[str, Any]) -> list[tuple[str, Any]]:
         choices = payload.get("choices")
         first = choices[0] if isinstance(choices, list) and choices else None
         message = first.get("message") if isinstance(first, dict) else None
         if not isinstance(message, dict):
             raise ValueError("chat image response contained no assistant message")
-
         candidates = self._message_image_candidates(message)
         if not candidates:
             raise ValueError(
                 "chat image response was text-only; no image data URL, inline "
                 "image, or message.images entry was present"
             )
-
-        images: list[bytes] = []
+        sources: list[tuple[str, Any]] = []
         for candidate in candidates:
-            image = self._candidate_bytes(candidate)
-            if image and image not in images:
+            kind, value = self._candidate_source(candidate)
+            if kind == "inline":
+                self._image_payload_bytes(value)
+            sources.append((kind, value))
+        return sources
+
+    def _chat_image_bytes(self, sources: list[tuple[str, Any]]) -> bytes:
+        images: list[bytes] = []
+        for kind, value in sources:
+            image = (
+                self._download(value)
+                if kind == "url"
+                else self._image_payload_bytes(value)
+            )
+            if image not in images:
                 images.append(image)
         if not images:
             raise ValueError("chat image response contained no image bytes")
@@ -564,6 +583,28 @@ class A6Image(BaseTool):
                 "refusing to choose one"
             )
         return images[0]
+
+    def _candidate_source(self, candidate: Any) -> tuple[str, str]:
+        if isinstance(candidate, str):
+            return "inline", candidate.strip()
+        if not isinstance(candidate, dict):
+            raise ValueError("image candidate was not an object")
+        source = candidate.get("image_url")
+        if isinstance(source, dict):
+            source = source.get("url")
+        if isinstance(source, str) and source.strip():
+            value = source.strip()
+            if value.startswith("data:"):
+                return "inline", value
+            parts = urlsplit(value)
+            if parts.scheme != "https" or not parts.netloc:
+                raise ValueError("image URL must be an https URL")
+            return "url", value
+        for key in ("b64_json", "data"):
+            value = candidate.get(key)
+            if isinstance(value, str) and value.strip():
+                return "inline", value.strip()
+        raise ValueError("image candidate carried no image_url or image payload")
 
     @staticmethod
     def _message_image_candidates(message: dict[str, Any]) -> list[Any]:

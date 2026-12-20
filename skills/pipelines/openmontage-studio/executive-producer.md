@@ -118,11 +118,13 @@ drift; do not silently generate mandatory narration or accept chat approval.
   line IDs and timings but does not rename lines or silently change spoken timing.
   Visual-only remapping invalidates scene plan and downstream work; narration content
   or timing changes also reopen narration.
-- **Paid narration is consented per batch in Backlot Studio.** Sample-first; exact
-  script/narration revision, exact clone voice ID and name, exact stable line IDs
-  and count, sample, speed/settings, output paths, and unquoted spend; no silent
-  substitution; an ambiguous paid request stops for deliberate reconciliation with
-  no automatic retry.
+- **AI33 narration uses standing premium-generation authorization.** Sample-first;
+  no budget, estimated-cost, spending, or per-batch paid-consent prompt. Studio
+  validates and records the exact script/narration revision, clone voice ID and
+  name, stable line IDs and count, sample, speed/settings, and output paths before
+  Generate/Continue. Editorial sample review and major voice-change approval stay
+  human gates; no silent substitution. Ambiguous requests stop for deliberate
+  reconciliation with no automatic retry.
 - **Backlot narration may start early only as candidate preparation.** The agent
   reconciles it against the approved script, preserves stable line IDs, then writes
   the canonical `narration_lines` artifact through explicit apply and the normal
@@ -137,13 +139,13 @@ drift; do not silently generate mandatory narration or accept chat approval.
 
 - Planning the scene plan before the applicable script gate and, when selected,
   the `narration_lines` Studio gate, so an upstream revision invalidates it.
-- Generating paid narration from a draft that is not bound to the current
-  `narration_lines` digest and exact Backlot Studio batch consent.
+- Generating AI33 narration from a draft that is not bound to the current
+  `narration_lines` digest and exact Backlot Studio generation-plan receipt.
 - Treating a Backlot document version, checkpoint flag, or chat reply as the gate.
   The current Studio decision and immutable receipt are the approval authority.
 - Letting projection edits change canonical JSON without explicit validated apply.
-- Letting the assets gate pass on paths, digests, takes, or consent evidence that
-  do not resolve and match on disk.
+- Letting the assets gate pass on paths, digests, takes, or generation-plan/receipt
+  evidence that do not resolve and match on disk.
 - Re-rendering at publish instead of exporting the exact reviewed final picture.
 
 ## Completion
@@ -153,6 +155,6 @@ Backlot Studio approval receipt for its exact projection and canonical artifact;
 and changed upstream revisions have invalidated all affected downstream reviews.
 For a source-only film, no production narration requirements apply. When narration is
 selected, every stable source line selected for narration has a selected AI33 take with
-local ASR word timings and consented synthetic source materialized through the validated
-assets handoff. The export is the exact reviewed final picture in a verified local
+local ASR word timings and plan-validated synthetic source materialized through the
+validated assets handoff. The export is the exact reviewed final picture in a verified local
 package and is approved and reported in Studio.

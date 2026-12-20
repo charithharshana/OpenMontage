@@ -43,6 +43,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from backlot import STANDING_PAID_GENERATION_POLICY
 from lib.paths import REPO_ROOT
 from lib.checkpoint import validation_error_detail
 
@@ -1697,7 +1698,7 @@ def save_take(
         take_id = _require_id(take_id or f"take-{stamp}", "take id")
         filename = f"{take_id}{extension}"
         if (folder / filename).exists() or any(item.get("take_id") == take_id for item in index["takes"]):
-            raise StudioError(409, "take output path already exists; prepare a new consent plan")
+            raise StudioError(409, "take output path already exists; prepare a new generation plan")
         _atomic_write_bytes(folder / filename, data)
         take = {
             "take_id": take_id,
@@ -1717,7 +1718,7 @@ def save_take(
         while len(index["takes"]) > MAX_TAKES_PER_LINE:
             candidates = [item for item in index["takes"] if item.get("kind") != "synthetic" and not (item.get("provenance") or {}).get("consent_output_path")]
             if not candidates:
-                raise StudioError(409, "take retention limit reached; consented synthetic takes are preserved and cannot be cleaned automatically")
+                raise StudioError(409, "take retention limit reached; planned synthetic takes are preserved and cannot be cleaned automatically")
             dropped = candidates[0]
             index["takes"].remove(dropped)
             try:
@@ -1875,9 +1876,9 @@ def create_voice_consent_plan(project_dir: Path, payload: dict) -> dict:
     project_dir = Path(project_dir)
     if not isinstance(payload, dict):
         raise StudioError(422, "body must be a JSON object")
-    consent = validate_voice_batch_consent(dict(payload, confirmed=True))
+    consent = validate_voice_batch_generation(payload)
     if consent["consent_scope"] != "sample":
-        raise StudioError(422, "a consent plan is prepared for one sample before paid generation")
+        raise StudioError(422, "a generation plan is prepared for one sample before generation")
     voice_id = _clean_text(payload.get("voice_id"), "voice_id", 120, required=True)
     voice_name = _clean_text(payload.get("voice_name"), "voice_name", 120, required=True)
     if not re.fullmatch(r"clone_[A-Za-z0-9_-]{1,100}", voice_id):
@@ -1887,16 +1888,16 @@ def create_voice_consent_plan(project_dir: Path, payload: dict) -> dict:
         raise StudioError(422, "expected_digest must be the artifact sha256 digest")
     line_ids = payload.get("line_ids")
     if not isinstance(line_ids, list) or len(line_ids) != 1:
-        raise StudioError(422, "sample consent must select exactly one line")
+        raise StudioError(422, "sample generation must select exactly one line")
     line_id = _require_line_id(line_ids[0])
     with _LOCK:
         _reject_source_only_narration(project_dir)
         current = get_narration(project_dir)
         if not current.get("editable") or current.get("artifact_digest") != expected:
-            raise StudioError(409, "narration revision changed; reload before preparing consent")
+            raise StudioError(409, "narration revision changed; reload before preparing generation")
         canonical = current.get("voice_selection")
         if not isinstance(canonical, dict) or canonical.get("stale") or canonical.get("voice_id") != voice_id or canonical.get("voice_name") != voice_name:
-            raise StudioError(409, "save the exact live-catalog voice as canonical before preparing paid consent")
+            raise StudioError(409, "save the exact live-catalog voice as canonical before preparing generation")
         line = next((item for item in current.get("lines", []) if item["line_id"] == line_id), None)
         if line is None:
             raise StudioError(422, "unknown narration line")
@@ -1914,7 +1915,8 @@ def create_voice_consent_plan(project_dir: Path, payload: dict) -> dict:
         plan = {
             "plan_id": plan_id, "created_at": created.isoformat(),
             "expires_at": (created + timedelta(minutes=15)).isoformat(), "consumed_at": None,
-            "provider": "ai33", "voice_id": voice_id, "voice_name": voice_name,
+            "provider": "ai33", "authorization_policy": STANDING_PAID_GENERATION_POLICY,
+            "voice_id": voice_id, "voice_name": voice_name,
             "expected_digest": expected, "line_ids": [line_id],
             "generation_language": language, "settings": consent["settings"],
             "output_locations": consent["output_locations"], "consent_scope": "sample",
@@ -1936,21 +1938,21 @@ def _public_voice_consent_plan(plan: dict) -> dict:
 
 def validate_voice_consent_plan(project_dir: Path, payload: dict) -> dict:
     project_dir = Path(project_dir)
-    if not isinstance(payload, dict) or payload.get("confirmed") is not True:
-        raise StudioError(422, "explicit AI33 generation consent is required")
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
     plan_id = _clean_text(payload.get("plan_id"), "plan_id", 80, required=True)
     with _LOCK:
         plans = _purge_voice_consent_plans(project_dir, _load_voice_consent_plans(project_dir))
         plan = plans.get(plan_id)
         if plan is None:
-            raise StudioError(409, "consent plan is unknown, expired, or already used; prepare a new one")
+            raise StudioError(409, "generation plan is unknown, expired, or already used; prepare a new one")
         expected_public = _public_voice_consent_plan(plan)
         for field in ("voice_id", "voice_name", "expected_digest", "line_ids", "generation_language", "settings", "output_locations", "consent_scope", "lines"):
             if payload.get(field) != expected_public.get(field):
-                raise StudioError(409, f"consent {field} does not match the reviewed plan; prepare a new one")
+                raise StudioError(409, f"generation {field} does not match the validated plan; prepare a new one")
         current = get_narration(project_dir)
         if current.get("artifact_digest") != plan["expected_digest"]:
-            raise StudioError(409, "narration revision changed; prepare a new consent plan")
+            raise StudioError(409, "narration revision changed; prepare a new generation plan")
         return copy.deepcopy(plan)
 
 
@@ -1961,19 +1963,19 @@ def consume_voice_consent_plan(project_dir: Path, payload: dict) -> dict:
         plans = _load_voice_consent_plans(project_dir)
         current = plans.get(plan_id)
         if current is None or current.get("consumed_at") or current != plan:
-            raise StudioError(409, "consent plan changed before use; prepare and review a new one")
+            raise StudioError(409, "generation plan changed before use; prepare and validate a new one")
         consumed = dict(plan, consumed_at=_now_iso())
         plans[plan_id] = consumed
         _atomic_write_json(_voice_consent_plan_path(project_dir), {"version": "1.0", "plans": plans})
     return consumed
 
 
-def validate_voice_batch_consent(payload: dict) -> dict:
-    if not isinstance(payload, dict) or payload.get("confirmed") is not True:
-        raise StudioError(422, "explicit AI33 generation consent is required")
+def validate_voice_batch_generation(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
     scope = payload.get("consent_scope")
     if scope not in {"sample", "batch"}:
-        raise StudioError(422, "consent_scope must be sample or batch")
+        raise StudioError(422, "generation scope must be sample or batch")
     settings = payload.get("settings")
     if not isinstance(settings, dict) or set(settings) != {"speed"}:
         raise StudioError(422, "exact AI33 settings are required; this provider supports settings.speed only")
@@ -1993,6 +1995,7 @@ def validate_voice_batch_consent(payload: dict) -> dict:
     if language not in {"source", "translation"}:
         raise StudioError(422, "generation_language must be source or translation")
     consent = {
+        "authorization_policy": STANDING_PAID_GENERATION_POLICY,
         "consent_scope": scope,
         "settings": dict(settings),
         "output_locations": dict(locations),
@@ -2003,12 +2006,12 @@ def validate_voice_batch_consent(payload: dict) -> dict:
         raise StudioError(422, f"voice batch must contain 1–{MAX_TTS_BATCH_LINES} line ids")
     if scope == "sample":
         if len(line_ids) != 1:
-            raise StudioError(422, "sample consent must select exactly one line")
+            raise StudioError(422, "sample generation must select exactly one line")
         consent["sample_approval"] = None
     else:
         sample = payload.get("sample_approval")
         if not isinstance(sample, dict) or sample.get("reviewed") is not True:
-            raise StudioError(422, "batch consent requires an explicitly reviewed AI33 sample")
+            raise StudioError(422, "batch generation requires an explicitly reviewed AI33 sample")
         consent["sample_approval"] = {
             "line_id": _require_line_id(sample.get("line_id")),
             "take_id": _require_id(sample.get("take_id"), "sample take id"),
@@ -2018,6 +2021,9 @@ def validate_voice_batch_consent(payload: dict) -> dict:
         if not _DIGEST_RE.match(consent["sample_approval"]["sha256"]):
             raise StudioError(422, "sample_approval.sha256 must be a file digest")
     return consent
+
+
+validate_voice_batch_consent = validate_voice_batch_generation
 
 
 def verify_ai33_sample_approval(project_dir: Path, sample: dict, *, voice_id: str, narration_digest: str, settings: dict, generation_language: str) -> dict:
@@ -2047,16 +2053,16 @@ def verify_ai33_sample_approval(project_dir: Path, sample: dict, *, voice_id: st
 
 
 def record_voice_batch_consent(project_dir: Path, payload: dict) -> str:
-    """Persist the exact per-batch authorization before any TTS request."""
-    if not isinstance(payload, dict) or payload.get("confirmed") is not True:
-        raise StudioError(422, "explicit voice-batch consent is required")
+    """Persist the exact generation plan under the standing paid-generation policy."""
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
     if isinstance(payload.get("lines"), list):
         for line in payload["lines"]:
             if not isinstance(line, dict):
-                raise StudioError(422, "consented lines must include exact text and output paths")
+                raise StudioError(422, "generation lines must include exact text and output paths")
             for field in ("line_id", "take_id", "text", "text_sha256", "output_path"):
                 if not isinstance(line.get(field), str) or not line[field]:
-                    raise StudioError(422, f"consented line is missing {field}")
+                    raise StudioError(422, f"generation line is missing {field}")
     digest = _clean_text(payload.get("narration_digest"), "narration_digest", 64)
     if not _DIGEST_RE.match(digest):
         raise StudioError(422, "narration_digest must be an artifact sha256 digest")
@@ -2076,6 +2082,8 @@ def record_voice_batch_consent(project_dir: Path, payload: dict) -> str:
         "decided_at": _now_iso(),
         "provider": "ai33",
         "source_tool": "tts_selector",
+        "authorization_policy": STANDING_PAID_GENERATION_POLICY,
+        "authorization_scope": "user-standing-workflow-policy; no budget or cost confirmation required",
         "voice_id": voice_id,
         "voice_name": voice,
         "line_ids": clean_ids,
@@ -2090,8 +2098,7 @@ def record_voice_batch_consent(project_dir: Path, payload: dict) -> str:
         "output_locations": payload.get("output_locations"),
         "lines": payload.get("lines"),
         "plan_id": payload.get("plan_id"),
-        "cost_status": "unquoted",
-        "confirmed": True,
+        "cost_status": "not_required_under_standing_policy",
     }
     path = studio_root(Path(project_dir)) / "narration_voice_consents.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2372,7 +2379,7 @@ def save_narration_voice(project_dir: Path, payload: dict) -> dict:
             "decision_id": decision_id, "stage": NARRATION_STAGE, "category": "voice_selection", "subject": subject,
             "options_considered": options,
             "selected": voice_id,
-            "reason": f"Saved exact live-catalog voice {voice_name} ({voice_id}) for narration revision {expected}. Paid generation consent remains separate.",
+            "reason": f"Saved exact live-catalog voice {voice_name} ({voice_id}) for narration revision {expected}. Generation uses standing AI33/A6 authorization; editorial approvals remain separate.",
             "user_visible": True, "user_approved": True, "confidence": 1.0,
         }
         updated_logs = []

@@ -64,7 +64,7 @@ Before generating anything:
   - Switch expensive tools to cheaper alternatives (use `tts_selector` with `preferred_provider` to route to cheaper TTS; use `image_selector` to route to cheaper image providers)
    - Reduce image count (combine similar scenes)
    - Skip optional assets (SFX, B-roll)
-4. Get cost approval via cost tracker before proceeding
+4. Get cost approval via cost tracker before proceeding, except exact AI33 voice-generation and A6 image-generation/edit calls covered by standing policy `openmotion-paid-ai33-a6-2026-12-20`; budget caps still apply and other providers/operations retain approval.
 
 ### Step 2b: Sample Preview (Prevents Wasted Spend)
 

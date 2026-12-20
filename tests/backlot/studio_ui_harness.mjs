@@ -1034,20 +1034,33 @@ await new Promise((resolve) => setImmediate(resolve));
 context.confirmations = [];
 const beforeExactConsent = requests.length;
 await elements.modal.querySelector(".narration-rerecord").dispatch("click");
-await new Promise((resolve) => setImmediate(resolve));
+for (let index = 0; index < 12; index += 1) await new Promise((resolve) => setImmediate(resolve));
 const planRequest = requests.slice(beforeExactConsent).find((request) => String(request.url).endsWith("/narration/consent-plan"));
-assert(planRequest, "Sample generation did not prepare an exact consent plan");
-assert(!requests.slice(beforeExactConsent).some((request) => String(request.url).endsWith("/narration/voice-batch")), "Opening exact consent called paid generation");
-const exactConsent = elements.modal.querySelector('[data-narration-voice-consent="sample"]');
-assert(exactConsent && exactConsent.textContent.includes("Hello world") && exactConsent.textContent.includes("narration_takes/s01-l001/take-plan-test.mp3"), "Sample consent omitted exact text or output path");
-assert(narrationPopup("settings").open && exactConsent.closest(".narration-popup") === narrationPopup("settings"), "Direct line consent did not auto-open Settings");
-assertSharedTranslationState("Direct line consent", "settings");
-assert(context.confirmations.length === 0, "Paid sample consent opened a native dialog");
-await elements.modal.querySelector("[data-narration-cancel-voice]").dispatch("click");
-assert(narrationPopup("settings").open, "Cancelling line consent dismissed Settings");
-assertSharedTranslationState("Cancelled direct line consent", "settings");
-assert(!requests.slice(beforeExactConsent).some((request) => String(request.url).endsWith("/narration/voice-batch")), "Declined exact consent still called paid generation");
-assert(!api.getState().voiceBatchBusy && !api.getState().narrationVoiceConsent, "Declined sample consent left the workbench busy");
+assert(planRequest, "Sample generation did not validate an exact plan");
+const sampleBatch = requests.slice(beforeExactConsent).find((request) => String(request.url).endsWith("/narration/voice-batch"));
+assert(sampleBatch, "Explicit Generate did not proceed to the selected sample");
+const sampleBody = JSON.parse(sampleBatch.options.body);
+assert(!("confirmed" in sampleBody) && !("authorization_policy" in sampleBody) && sampleBody.consent_scope === "sample" && sampleBody.plan_id === "plan-test", "Generate added a confirmation gate instead of submitting the exact validated sample plan");
+assert(sampleBody.lines[0].text === "Hello world" && sampleBody.lines[0].output_path === "narration_takes/s01-l001/take-plan-test.mp3", "Generate omitted exact sample text or output path");
+assert(!elements.modal.querySelector("[data-narration-confirm-paid-voice]"), "Generate still requires a second paid confirmation");
+assert(elements.modal.querySelectorAll("[data-narration-translation-state]").length === 1, "Direct line Generate duplicated shared translation state");
+assert(context.confirmations.length === 0, "Paid sample generation opened a native dialog");
+assert(!api.getState().voiceBatchBusy && !api.getState().narrationVoiceConsent, "Completed sample generation left the workbench busy");
+
+const beforeRejectedPlan = requests.length;
+mockNarrationResponse = (url, options) => {
+  if (String(url).endsWith("/narration/consent-plan")) {
+    const body = JSON.parse(options.body);
+    return { ...body, plan_id: "plan-test", expires_at: "2030-01-01T00:00:00Z", expected_digest: "f".repeat(64), lines: [{ line_id: body.line_ids[0], take_id: "take-plan-test", text: "Hello world", text_sha256: "a".repeat(64), output_path: "narration_takes/s01-l001/take-plan-test.mp3" }] };
+  }
+  if (String(url).endsWith("/narration")) return api.getState().narration;
+  return null;
+};
+await elements.modal.querySelector(".narration-rerecord").dispatch("click");
+for (let index = 0; index < 12; index += 1) await new Promise((resolve) => setImmediate(resolve));
+assert(!requests.slice(beforeRejectedPlan).some((request) => String(request.url).endsWith("/narration/voice-batch")), "Stale plan validation still submitted a generation batch");
+assert(api.getState().narrationVoiceError.includes("changed while preparing generation"), "Stale plan validation did not stop with a review error");
+assert(!api.getState().voiceBatchBusy && !api.getState().narrationVoiceConsent, "Rejected plan left generation busy or pending confirmation");
 mockNarrationResponse = null;
 
 // A fresh page has only the persisted take, not the sample POST response.
@@ -1082,14 +1095,15 @@ mockNarrationResponse = null;
   await generate();
   const transcriptConfirm = elements.modal.querySelector("[data-narration-confirm-sample-review]");
   assert(transcriptConfirm && !transcriptConfirm.disabled, "Translated sample review stayed disabled after a local transcript arrived");
+  mockNarrationResponse = url => url.endsWith("/narration") && !url.endsWith("/consent-plan") ? fixture : null;
   await transcriptConfirm.dispatch("click");
-  assert(!requests.slice(start).some(r => r.url.endsWith("/voice-batch")), "Sample approval alone started the paid batch");
-  mockNarrationResponse = url => url.endsWith("/narration") ? fixture : null;
-  await elements.modal.querySelector("[data-narration-confirm-paid-voice]").dispatch("click");
+  for (let index = 0; index < 12; index += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert(!elements.modal.querySelector("[data-narration-confirm-paid-voice]"), "Sample review still requires a second paid confirmation");
   const batches = requests.slice(start).filter(r => r.url.endsWith("/voice-batch")).map(r => JSON.parse(r.options.body));
   assert(batches.length === 1 && batches[0].consent_scope === "batch" && batches[0].generation_language === "translation"
     && batches[0].sample_approval.take_id === sample.take_id && !batches[0].plan_id
-    && JSON.stringify(batches[0].line_ids) === JSON.stringify(lines.slice(1).map(line => line.line_id)), "Expected a single confirmed request for Sinhala lines 02–15 only");
+    && !("confirmed" in batches[0]) && !("authorization_policy" in batches[0])
+    && JSON.stringify(batches[0].line_ids) === JSON.stringify(lines.slice(1).map(line => line.line_id)), "Expected one standing-authorized request for Sinhala lines 02–15 only");
   mockNarrationResponse = null;
   selection.clear();
   oldSelection.forEach(id => selection.add(id));

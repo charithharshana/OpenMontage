@@ -13,8 +13,11 @@ raw file writes.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import secrets
+import threading
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -22,10 +25,22 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
-from backlot import BUILD_HEADER, local_guard, server_identity, source_build_id
+from backlot import (
+    ACTIVE_OPERATIONS_HEADER,
+    BUILD_HEADER,
+    INSTANCE_HEADER,
+    LAUNCHER_OWNED_HEADER,
+    PAID_UNKNOWN_HEADER,
+    RECOVERY_HEADER,
+    WORK_ACTIVE_HEADER,
+    local_guard,
+    server_identity,
+    source_build_id,
+)
 from backlot.state import (
     PROJECTS_DIR,
     REPO_ROOT,
@@ -35,6 +50,13 @@ from backlot.state import (
     summarize_project,
 )
 from lib.paths import EXPORTS_DIR
+from lib.paid_outcomes import (
+    PaidOutcomeError,
+    PaidOutcomeLedger,
+    finish_paid_call,
+    reset_current_ledger,
+    set_current_ledger,
+)
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
 THUMB_CACHE_DIR = REPO_ROOT / ".backlot" / "thumbs"
@@ -45,6 +67,60 @@ _IGNORE_PARTS = {"node_modules", ".git", "__pycache__", ".cache"}
 
 SSE_HEARTBEAT_SECONDS = 15
 STUDIO_CAPABILITY = "renderer-approval-v1"
+PAID_OUTCOME_STATE = REPO_ROOT / ".backlot" / "paid-outcomes.json"
+
+
+class RecoveryStarted(RuntimeError):
+    pass
+
+
+class ActivityTracker:
+    def __init__(self, ledger: PaidOutcomeLedger | None = None) -> None:
+        self._lock = threading.Lock()
+        self._ledger = ledger
+        self._active = 0
+        self._paid_unknown = False
+        self._recovering = False
+
+    def start(self) -> None:
+        with self._lock:
+            if self._recovering:
+                raise RecoveryStarted("Backlot recovery has started")
+            self._active += 1
+
+    def finish(self, paid_unknown: bool = False) -> None:
+        with self._lock:
+            self._active = max(0, self._active - 1)
+            already_unknown = self._paid_unknown_locked()
+            self._paid_unknown = self._paid_unknown or paid_unknown
+            if paid_unknown and not already_unknown and self._ledger is not None:
+                self._ledger.mark_unknown()
+
+    def paid_post_started(self) -> str:
+        if self._ledger is None:
+            raise PaidOutcomeError("durable paid-outcome ledger is not configured")
+        return self._ledger.paid_post_started("studio", "paid_post")
+
+    def paid_post_finished(self, operation_id: str, outcome: str) -> None:
+        if self._ledger is None:
+            raise PaidOutcomeError("durable paid-outcome ledger is not configured")
+        self._ledger.paid_post_finished(operation_id, outcome)
+
+    def _paid_unknown_locked(self) -> bool:
+        return self._paid_unknown or (
+            self._ledger is not None and self._ledger.has_unknown()
+        )
+
+    def snapshot(self) -> tuple[int, bool]:
+        with self._lock:
+            return self._active, self._paid_unknown_locked()
+
+    def begin_recovery(self) -> bool:
+        with self._lock:
+            if self._active or self._paid_unknown_locked() or self._recovering:
+                return False
+            self._recovering = True
+            return True
 
 
 def studio_scope() -> str:
@@ -184,17 +260,53 @@ async def _lifespan(app: FastAPI):
             await task
 
 
-def create_app(build_id: str | None = None) -> FastAPI:
+def create_app(
+    build_id: str | None = None,
+    instance_id: str | None = None,
+    launcher_owned: bool | None = None,
+    recovery_token: str | None = None,
+    paid_outcome_path: Path | None = None,
+) -> FastAPI:
+    outcome_path = paid_outcome_path or Path(
+        os.environ.get("BACKLOT_PAID_OUTCOME_PATH") or PAID_OUTCOME_STATE
+    )
     app = FastAPI(title="Backlot", docs_url=None, redoc_url=None, lifespan=_lifespan)
+    owned = os.environ.get("BACKLOT_LAUNCHER_OWNED") == "1" if launcher_owned is None else launcher_owned
+    app.state.instance_id = instance_id or os.environ.get("BACKLOT_INSTANCE_ID") or secrets.token_hex(16)
+    app.state.launcher_owned = owned
+    app.state.recovery_token = recovery_token or os.environ.get("BACKLOT_RECOVERY_TOKEN")
+    app.state.paid_outcomes = PaidOutcomeLedger(outcome_path)
+    app.state.activity = ActivityTracker(app.state.paid_outcomes)
+    app.state.uvicorn_server = None
+    app.state.recovery_accepted = False
 
     # ---- API ----------------------------------------------------------
 
     @app.get("/api/health")
     async def health(response: Response, request: Request) -> dict:
+        active, paid_unknown = request.app.state.activity.snapshot()
+        work_active = _work_active()
         response.headers["X-Backlot-Studio"] = STUDIO_CAPABILITY
         response.headers["X-Backlot-Scope"] = studio_scope()
         response.headers[BUILD_HEADER] = request.app.state.source_build_id
+        response.headers[INSTANCE_HEADER] = request.app.state.instance_id
+        response.headers[LAUNCHER_OWNED_HEADER] = "1" if request.app.state.launcher_owned else "0"
+        response.headers[ACTIVE_OPERATIONS_HEADER] = str(active)
+        response.headers[PAID_UNKNOWN_HEADER] = "1" if paid_unknown else "0"
+        response.headers[WORK_ACTIVE_HEADER] = "1" if work_active else "0"
         return {"ok": True, "app": "backlot"}
+
+    @app.post("/api/backlot/recovery")
+    async def prepare_recovery(request: Request) -> JSONResponse:
+        request.app.state.recovery_accepted = True
+
+        def stop_server() -> None:
+            request.app.state.uvicorn_server.should_exit = True
+
+        return JSONResponse(
+            {"ok": True, "instance": request.app.state.instance_id},
+            background=BackgroundTask(stop_server),
+        )
 
     @app.get("/api/projects")
     async def projects() -> list:
@@ -334,8 +446,50 @@ def create_app(build_id: str | None = None) -> FastAPI:
     # show up on a plain refresh. Media/thumb responses keep normal caching.
     @app.middleware("http")
     async def ui_no_cache(request, call_next):
-        response = await call_next(request)
         path = request.url.path
+        if request.method == "POST" and path == "/api/backlot/recovery":
+            supplied = request.headers.get(RECOVERY_HEADER, "")
+            expected = request.app.state.recovery_token
+            if (
+                not request.app.state.launcher_owned
+                or not expected
+                or not secrets.compare_digest(supplied, expected)
+            ):
+                return Response(status_code=404)
+            if (
+                request.app.state.uvicorn_server is None
+                or _work_active()
+                or not request.app.state.activity.begin_recovery()
+            ):
+                return Response(status_code=409)
+            response = await call_next(request)
+            if response.status_code != 200:
+                request.app.state.recovery_accepted = False
+            return response
+        studio_write = request.method in {"POST", "PUT", "PATCH", "DELETE"} and (
+            path.startswith("/api/studio") or path.startswith("/api/studio-library")
+        )
+        started = False
+        tracker_token = None
+        try:
+            if studio_write:
+                tracker_token = set_current_ledger(request.app.state.paid_outcomes)
+                request.app.state.activity.start()
+                started = True
+            response = await call_next(request)
+        except (RecoveryStarted, PaidOutcomeError):
+            return Response(status_code=409)
+        except Exception:
+            if finish_paid_call() is not None:
+                request.state.paid_outcome_unknown = True
+            raise
+        finally:
+            if started:
+                request.app.state.activity.finish(
+                    paid_unknown=bool(getattr(request.state, "paid_outcome_unknown", False))
+                )
+            if tracker_token is not None:
+                reset_current_ledger(tracker_token)
         if path == "/" or path.startswith("/ui") or path.startswith("/p/") or path.startswith("/studio/"):
             response.headers["Cache-Control"] = "no-cache"
         return response
@@ -346,6 +500,30 @@ def create_app(build_id: str | None = None) -> FastAPI:
     )
     app.state.source_build_id = build_id or source_build_id()
     return app
+
+
+def _work_active() -> bool:
+    if not PROJECTS_DIR.is_dir():
+        return False
+    try:
+        projects = list(PROJECTS_DIR.iterdir())
+    except OSError:
+        return True
+    for project in projects:
+        if not project.is_dir():
+            continue
+        try:
+            checkpoints = list(project.glob("checkpoint_*.json"))
+        except OSError:
+            return True
+        for checkpoint in checkpoints:
+            try:
+                payload = json.loads(checkpoint.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                return True
+            if isinstance(payload, dict) and payload.get("status") == "in_progress":
+                return True
+    return False
 
 
 def _safe_project_dir(project_id: str) -> Path:

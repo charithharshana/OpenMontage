@@ -30,8 +30,14 @@ from __future__ import annotations
 
 import os
 import socket
+import tempfile
 
 import pytest
+
+_PAID_OUTCOME_TEST_DIR = tempfile.TemporaryDirectory(prefix="openmontage-paid-outcomes-")
+os.environ["BACKLOT_PAID_OUTCOME_PATH"] = str(
+    os.path.join(_PAID_OUTCOME_TEST_DIR.name, "import-paid-outcomes.json")
+)
 
 _ALLOW_ENV_FLAG = "OPENMONTAGE_ALLOW_NETWORK"
 
@@ -140,6 +146,11 @@ def _isolate_checkout_provider_pins(tmp_path_factory):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+@pytest.fixture(autouse=True)
+def _isolate_paid_outcome_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("BACKLOT_PAID_OUTCOME_PATH", str(tmp_path / "paid-outcomes.json"))
 
 
 def pytest_configure(config):

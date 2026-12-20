@@ -60,7 +60,8 @@ metadata:
   delivery: local_export_only
   document_store: backlot_studio
   narration_artifact: narration_lines
-  paid_voice_consent: per_revision_and_voice
+  standing_generation_authorization: openmotion-paid-ai33-a6-2026-12-20
+  paid_voice_consent: not_required_under_standing_authorization
 
 stages:
   # ── Pre-production ──────────────────────────────────────────────
@@ -98,14 +99,14 @@ stages:
       - Concept options are genuinely different in structure, hook, and audience
       - Each concept is grounded in research findings, not generic claims
       - Production plan reflects the preflight capability envelope
-      - Cost estimate is itemized and honest about paid providers
+      - Cost estimate is informational; standing AI33/A6 generation needs no budget confirmation and other-provider costs are honest
       - Both composition runtimes are presented before render_runtime is locked
       - Music plan is explicit (library, search, generated, or none)
       - Rendered review fingerprint is shown before the gate
     success_criteria:
       - Schema-valid proposal_packet with at least 3 concept_options
       - selected_concept references a valid concept_id
-      - cost_estimate line_items carry per-tool costs and a budget verdict
+      - cost_estimate line_items carry per-tool estimates; AI33/A6 uses standing authorization and other-provider budget verdicts remain explicit
       - approval.status is "approved" or "approved_with_changes" before proceeding
       - decision_log records render_runtime_selection, concept_selection, and music_source
 
@@ -154,7 +155,7 @@ stages:
       - AI33 voice IDs resolve from the live clone catalog
       - Every selected take has local word-timed transcription evidence
       - Backlot full-track playback highlights the spoken source words
-      - Paid voice batches have exact revision, voice ID, line IDs, sample, settings, outputs, and consent
+      - Voice generation plans have exact revision, voice ID, line IDs, sample, settings, and outputs under the standing AI33/A6 authorization; no budget or cost confirmation
     success_criteria:
       - Schema-valid narration_lines artifact with source_language
       - No duplicate stable line_id
@@ -213,14 +214,14 @@ stages:
     review_focus:
       - All asset files exist on disk and resolve from the manifest
       - Narration audio covers every approved narration line
-      - Selected AI33 takes are present for every approved narration line and match their exact batch consent
+      - Selected AI33 takes are present for every approved narration line and match their exact generation plan/receipt
       - Image and clip style is consistent across scenes
-      - Total spend stays inside the approved budget
+      - AI33/A6 generation proceeds under standing authorization without a budget or cost gate; other provider budgets remain enforced
       - Rights and provenance are recorded per asset
     success_criteria:
       - Schema-valid asset_manifest with every required asset present
       - Every file path resolves to an existing file under the project
-      - Every paid asset maps to an approved line item
+      - Every asset maps to its validated generation plan, standing AI33/A6 authorization, or other provider's approved line item
 
   - name: edit
     skill: pipelines/openmontage-studio/edit-director

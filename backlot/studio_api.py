@@ -31,6 +31,7 @@ from fastapi.responses import FileResponse
 
 from backlot import local_guard, studio
 from lib.paths import EXPORTS_DIR
+from lib.paid_outcomes import finish_paid_call
 
 router = APIRouter(prefix="/api/studio", tags=["studio"])
 library_router = APIRouter(prefix="/api/studio-library", tags=["studio-library"])
@@ -305,6 +306,25 @@ def _run(fn, *args, **kwargs):
     return asyncio.to_thread(fn, *args, **kwargs)
 
 
+async def _paid_call(request: Request, fn, *args, **kwargs):
+    request.state.paid_outcome_pending = True
+
+    def invoke():
+        try:
+            result = fn(*args, **kwargs)
+        except Exception:
+            if finish_paid_call() is not None:
+                request.state.paid_outcome_unknown = True
+            raise
+        if finish_paid_call() is not None:
+            request.state.paid_outcome_unknown = True
+        else:
+            request.state.paid_outcome_pending = False
+        return result
+
+    return await asyncio.to_thread(invoke)
+
+
 @router.get("/{project_id}")
 async def studio_state(project_id: str, request: Request) -> dict:
     _guard(request)
@@ -439,7 +459,7 @@ async def script_translation_preview(project_id: str, request: Request) -> dict:
     if len(section_ids) != len(set(section_ids)):
         raise HTTPException(status_code=409, detail="source Script section ids are not unique")
     from tools.text.a6_llm import A6LLM
-    result = await asyncio.to_thread(A6LLM().execute, {
+    result = await _paid_call(request, A6LLM().execute, {
         "system_prompt": (
             "Translate the source Script into the requested language only as a personal reading aid. "
             "Preserve section IDs, proper names, quantities, and meaning. Do not add production directions, "
@@ -826,7 +846,7 @@ async def narration_translation_preview(project_id: str, request: Request) -> di
         raise HTTPException(status_code=503, detail="A6 model catalog unavailable; refresh models before translation") from exc
     if model not in {item["id"] for item in catalog}:
         raise HTTPException(status_code=422, detail="selected model is not in the live A6 chat catalog; refresh models")
-    result = await asyncio.to_thread(provider.execute, {
+    result = await _paid_call(request, provider.execute, {
         "model": model,
         "system_prompt": (
             "Translate production narration from English into the requested target language. "
@@ -900,7 +920,7 @@ async def narration_consent_plan(project_id: str, request: Request) -> dict:
 
 @router.post("/{project_id}/narration/voice-batch")
 async def narration_voice_batch(project_id: str, request: Request) -> dict:
-    """Generate one consented AI33 sample or a sample-approved batch, without retries."""
+    """Generate an exact AI33 sample or sample-approved batch under standing authorization, without retries."""
     _guard(request)
     payload = await _json_body(request, 32 * 1024)
     project_dir = _project_dir(project_id)
@@ -908,9 +928,9 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
     try:
         consent = studio.validate_voice_batch_consent(payload)
         if consent["consent_scope"] == "sample" and not payload.get("plan_id"):
-            raise HTTPException(status_code=422, detail="prepare and review an exact sample consent plan before paid generation")
+            raise HTTPException(status_code=422, detail="prepare and validate an exact sample generation plan")
         if consent["consent_scope"] == "batch" and payload.get("plan_id"):
-            raise HTTPException(status_code=422, detail="sample plans cannot authorize a remaining-line batch")
+            raise HTTPException(status_code=422, detail="sample plans cannot be used for a remaining-line batch")
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
     voice_id = payload.get("voice_id")
@@ -927,7 +947,7 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
         raise HTTPException(status_code=409, detail="narration revision changed; reload before generating audio")
     canonical_voice = current.get("voice_selection")
     if not isinstance(canonical_voice, dict) or canonical_voice.get("stale") or canonical_voice.get("voice_id") != voice_id or canonical_voice.get("voice_name") != voice.strip():
-        raise HTTPException(status_code=409, detail="save the exact live-catalog voice as canonical before paid generation")
+        raise HTTPException(status_code=409, detail="save the exact live-catalog voice as canonical before generation")
     selected = {line["line_id"]: line for line in current.get("lines", []) if line["line_id"] in line_ids}
     if len(line_ids) != len(set(line_ids)) or len(selected) != len(line_ids):
         raise HTTPException(status_code=422, detail="selected lines include an unknown or duplicate line id")
@@ -947,7 +967,7 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
             if consent["sample_approval"].get("generation_text") != sample_text or consent["sample_approval"].get("generation_text_sha256") != studio._sha256(str(sample_text or "").encode("utf-8")):
                 raise HTTPException(status_code=409, detail="approved sample was not generated from the exact current line text")
             if consent["sample_approval"].get("consent_output_path") != consent["sample_approval"].get("media_path"):
-                raise HTTPException(status_code=409, detail="approved sample path does not match its exact consent record")
+                raise HTTPException(status_code=409, detail="approved sample path does not match its exact generation record")
         except studio.StudioError as exc:
             raise _studio_error(exc) from exc
     if payload.get("plan_id"):
@@ -987,18 +1007,18 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
         if latest_before_call.get("artifact_digest") != current["artifact_digest"]:
             return {"expected_digest": current["artifact_digest"], "voice_id": voice_id, "voice": voice.strip(),
                     "decision_id": decision_id, "generated": generated,
-                    "failure": {"line_id": line_id, "detail": "narration changed before this paid request"},
+                    "failure": {"line_id": line_id, "detail": "narration changed before this AI33 request"},
                     "stopped_after_failure": True}
         line = selected[line_id]
         text = line.get("source_text") if language == "source" else line.get("translated_text")
         planned_line = planned_lines.get(line_id)
         if planned_line and (planned_line["text"] != text or planned_line["text_sha256"] != studio._sha256(text.encode("utf-8"))):
-            raise HTTPException(status_code=409, detail="sample text changed after consent; generation stopped")
+            raise HTTPException(status_code=409, detail="sample text changed after plan validation; generation stopped")
         extension = consent["output_locations"]["format"]
         voice_slug = re.sub(r"[^A-Za-z0-9_-]+", "-", voice.strip()).strip("-_")[:48] or "voice"
         with tempfile.TemporaryDirectory(prefix="backlot-voice-") as temp_dir:
             requested_path = Path(temp_dir) / f"audition_{voice_slug}.{extension}"
-            result = await asyncio.to_thread(TTSSelector().execute, {
+            result = await _paid_call(request, TTSSelector().execute, {
                 "text": text, "voice_id": voice_id, "voice_name": voice.strip(), "preferred_tool": "ai33_tts",
                 "preferred_provider": "ai33", "allowed_providers": ["ai33"],
                 "output_path": str(requested_path), **consent["settings"],
@@ -1015,7 +1035,7 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
             if planned_line and output_path.suffix.lower() != f".{extension}":
                 return {"expected_digest": current["artifact_digest"], "voice_id": voice_id, "voice": voice.strip(),
                         "decision_id": decision_id, "generated": generated,
-                        "failure": {"line_id": line_id, "detail": "AI33 output format differs from the exact consented path; no file was saved"},
+                        "failure": {"line_id": line_id, "detail": "AI33 output format differs from the exact planned path; no file was saved"},
                         "stopped_after_failure": True}
             audio_bytes = output_path.read_bytes()
             mime = "audio/wav" if output_path.suffix.lower() == ".wav" else "audio/mpeg"
@@ -1028,7 +1048,7 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
         if latest.get("artifact_digest") != current["artifact_digest"]:
             return {"expected_digest": current["artifact_digest"], "voice_id": voice_id, "voice": voice.strip(),
                     "decision_id": decision_id, "generated": generated,
-                    "failure": {"line_id": line_id, "detail": "narration changed during paid generation"},
+                    "failure": {"line_id": line_id, "detail": "narration changed during AI33 generation"},
                     "stopped_after_failure": True}
         saved = await _run(studio.save_take, project_dir, line_id, audio_bytes, mime,
                            None, f"AI33 {consent['consent_scope']} · {voice.strip()}",
@@ -1046,7 +1066,7 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
         take = saved["take"]
         if planned_line and take.get("media_path") != planned_line["output_path"]:
             await _run(studio.delete_take, project_dir, line_id, take["take_id"])
-            raise HTTPException(status_code=409, detail="saved sample path differs from the exact consented output path; take rolled back")
+            raise HTTPException(status_code=409, detail="saved sample path differs from the exact planned output path; take rolled back")
         selected_takes = await _run(studio.select_take, project_dir, line_id, take["take_id"])
         take = next(item for item in selected_takes["takes"] if item["take_id"] == take["take_id"])
         try:

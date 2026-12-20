@@ -15,10 +15,13 @@ candidate (default 4751). A server is reused only when its health response
 identifies the renderer-approval capability, the same installation, projects
 and exports scope, and the same source build. The scope and build markers are
 SHA-256 hashes, not paths, tokens, or secrets. Any responsive Backlot listener
-that is not an exact current match blocks launching, including stale, unknown,
-or wrong-scope servers, so fallback cannot create two writers for one scope.
-Only a positively unrelated HTTP service or a verified free port can use the
-next candidate. If launch is blocked, no browser opens and no process is killed.
+that is not an exact current match blocks launching, including unknown or
+wrong-scope servers, so fallback cannot create two writers for one scope. One
+stale server is stopped only when its launcher registry record, listener PID,
+process start identity, executable, command, instance, and idle health all
+match exactly. Only a positively unrelated HTTP service or a verified free port
+can use the next candidate. If launch is blocked, no browser opens and no
+process is killed.
 
 ``doctor`` performs the same loopback health probes, inspects listener owners
 where the operating system permits, and prints recovery steps. It never starts
@@ -33,7 +36,9 @@ import http.client
 import json
 import os
 import re
+import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -43,7 +48,18 @@ import time
 import webbrowser
 from pathlib import Path
 
-from backlot import BUILD_HEADER, DEFAULT_PORT, server_identity, source_build_id
+from backlot import (
+    ACTIVE_OPERATIONS_HEADER,
+    BUILD_HEADER,
+    DEFAULT_PORT,
+    INSTANCE_HEADER,
+    LAUNCHER_OWNED_HEADER,
+    PAID_UNKNOWN_HEADER,
+    RECOVERY_HEADER,
+    WORK_ACTIVE_HEADER,
+    server_identity,
+    source_build_id,
+)
 from lib.paths import EXPORTS_DIR, PROJECTS_DIR, REPO_ROOT
 
 STUDIO_CAPABILITY = "renderer-approval-v1"
@@ -55,11 +71,14 @@ _STUDIO_LAUNCH_LOCK = threading.Lock()
 _BLOCKING_HEALTH_STATES = {
     "stale_build",
     "wrong_scope",
-        "incompatible",
-        "unidentified",
-        "occupied_unidentified",
+    "incompatible",
+    "unidentified",
+    "occupied_unidentified",
 }
-
+_REGISTRY_VERSION = 1
+_DIAGNOSTIC_TIMEOUT_SECONDS = 10.0
+_UVICORN_GRACEFUL_TIMEOUT_SECONDS = 20.0
+_STOP_TIMEOUT_SECONDS = _UVICORN_GRACEFUL_TIMEOUT_SECONDS + 5.0
 
 
 class LaunchLockUnavailable(RuntimeError):
@@ -94,6 +113,27 @@ def _studio_scope() -> str:
     return server_identity(REPO_ROOT, PROJECTS_DIR, EXPORTS_DIR)
 
 
+def _recovery_identity_complete(detail: dict) -> bool:
+    return (
+        isinstance(detail.get("instance"), str)
+        and bool(re.fullmatch(r"[0-9a-f]{32}", detail["instance"]))
+        and detail.get("launcher_owned") in {True, False}
+        and isinstance(detail.get("active_operations"), int)
+        and detail.get("paid_unknown") in {True, False}
+        and detail.get("work_active") in {True, False}
+    )
+
+
+def _health_count(value: str | None) -> int | None:
+    if value is None or not re.fullmatch(r"[0-9]+", value):
+        return None
+    return int(value)
+
+
+def _health_bool(value: str | None) -> bool | None:
+    return {"1": True, "0": False}.get(value)
+
+
 def _studio_health_detail(port: int, scope: str, build_id: str) -> dict:
     detail = {
         "port": port,
@@ -102,6 +142,11 @@ def _studio_health_detail(port: int, scope: str, build_id: str) -> dict:
         "scope": None,
         "build": None,
         "http_status": None,
+        "instance": None,
+        "launcher_owned": None,
+        "active_operations": None,
+        "paid_unknown": None,
+        "work_active": None,
     }
     connection = None
     try:
@@ -121,6 +166,12 @@ def _studio_health_detail(port: int, scope: str, build_id: str) -> dict:
         detail["capability"] = response.getheader(STUDIO_HEADER)
         detail["scope"] = response.getheader(SCOPE_HEADER)
         detail["build"] = response.getheader(BUILD_HEADER)
+        detail["instance"] = response.getheader(INSTANCE_HEADER)
+        owned = response.getheader(LAUNCHER_OWNED_HEADER)
+        detail["launcher_owned"] = {"1": True, "0": False}.get(owned)
+        detail["active_operations"] = _health_count(response.getheader(ACTIVE_OPERATIONS_HEADER))
+        detail["paid_unknown"] = _health_bool(response.getheader(PAID_UNKNOWN_HEADER))
+        detail["work_active"] = _health_bool(response.getheader(WORK_ACTIVE_HEADER))
         if response.status != 200 or len(body) > _MAX_HEALTH_BYTES:
             detail["state"] = "incompatible"
             return detail
@@ -167,6 +218,87 @@ def _studio_health(port: int, scope: str, build_id: str | None = None) -> str:
     return _studio_health_detail(port, scope, build_id)["state"]
 
 
+def _request_studio_stop(
+    port: int,
+    record: dict,
+    detail: dict,
+    expected_states: tuple[str, ...] = ("stale_build",),
+) -> bool:
+    if not _record_matches_process(record):
+        return False
+    listeners, owner_error = _listener_owners(port)
+    if (
+        owner_error is not None
+        or record.get("port") != port
+        or len(listeners) != 1
+        or listeners[0].get("pid") != record.get("pid")
+        or listeners[0].get("backlot_command") is not True
+        or listeners[0].get("owner_error") is not None
+    ):
+        return False
+    if (
+        detail.get("state") not in expected_states
+        or not _recovery_identity_complete(detail)
+        or detail.get("instance") != record.get("instance")
+        or detail.get("launcher_owned") is not True
+        or detail.get("active_operations") != 0
+        or detail.get("paid_unknown") is not False
+        or detail.get("work_active") is not False
+    ):
+        return False
+    connection = None
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        connection.request(
+            "POST",
+            "/api/backlot/recovery",
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                RECOVERY_HEADER: str(record["recovery_token"]),
+                "Content-Length": "0",
+                "Connection": "close",
+            },
+        )
+        response = connection.getresponse()
+        body = response.read(_MAX_HEALTH_BYTES + 1)
+        payload = json.loads(body.decode("utf-8")) if len(body) <= _MAX_HEALTH_BYTES else None
+        if response.status != 200 or not isinstance(payload, dict) or payload.get("instance") != record.get("instance"):
+            return False
+        return True
+    except (OSError, http.client.HTTPException, ValueError, UnicodeError, KeyError, TypeError):
+        return False
+    finally:
+        if connection is not None:
+            with contextlib.suppress(Exception):
+                connection.close()
+
+
+def _recover_owned_stale(port: int, scope: str, build_id: str) -> str | None:
+    record = _read_registry(scope)
+    if record is None:
+        return None
+    detail = _studio_health_detail(port, scope, build_id)
+    if detail.get("state") != "stale_build":
+        return None
+    if not _request_studio_stop(port, record, detail):
+        return "recovery_refused"
+    deadline = time.monotonic() + _STOP_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        listeners, owner_error = _listener_owners(port)
+        identity = _process_identity(int(record["pid"]))
+        exists = _process_exists(int(record["pid"]))
+        if (
+            identity is None
+            and exists is False
+            and owner_error is None
+            and all(item.get("pid") != record.get("pid") for item in listeners)
+        ):
+            _remove_registry(scope, str(record.get("instance")))
+            return "recovered"
+        time.sleep(0.1)
+    return "recovery_timeout"
+
+
 def _port_available(port: int) -> bool:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -183,21 +315,288 @@ def _studio_ports() -> tuple[int, ...]:
     return (primary, primary + 1)
 
 
-def _spawn_server(port: int) -> None:
-    """Start the server as a detached background process."""
+def _registry_path(scope: str) -> Path:
+    return Path(tempfile.gettempdir()) / f"backlot-instance-{scope}.json"
+
+
+def _read_registry(scope: str) -> dict | None:
+    try:
+        payload = json.loads(_registry_path(scope).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("version") != _REGISTRY_VERSION:
+        return None
+    if payload.get("scope") != scope:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", scope):
+        return None
+    if not isinstance(payload.get("instance"), str) or not re.fullmatch(r"[0-9a-f]{32}", payload["instance"]):
+        return None
+    if not isinstance(payload.get("recovery_token"), str) or len(payload["recovery_token"]) < 32:
+        return None
+    if type(payload.get("pid")) is not int or payload["pid"] <= 0:
+        return None
+    if type(payload.get("port")) is not int or not 1 <= payload["port"] <= 65535:
+        return None
+    if any(not isinstance(payload.get(key), str) or not payload[key] for key in (
+        "start_identity", "executable", "command_line"
+    )):
+        return None
+    return payload
+
+
+def _write_registry(scope: str, record: dict) -> None:
+    path = _registry_path(scope)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(record))
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    finally:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+
+
+def _remove_registry(scope: str, instance: str) -> None:
+    record = _read_registry(scope)
+    if record is not None and record.get("instance") == instance:
+        with contextlib.suppress(OSError):
+            _registry_path(scope).unlink()
+
+
+def _process_identity(pid: int) -> dict | None:
+    if os.name == "nt":
+        command = (
+            "$p = Get-Process -Id $env:BACKLOT_DIAGNOSTIC_PID -ErrorAction Stop; "
+            "$c = Get-CimInstance Win32_Process -Filter \"ProcessId=$($p.Id)\" -ErrorAction Stop; "
+            "[PSCustomObject]@{ Id = $p.Id; Path = $p.Path; StartTime = $p.StartTime.ToUniversalTime().Ticks; "
+            "CommandLine = $c.CommandLine } | ConvertTo-Json -Compress"
+        )
+        result = _run_read_only(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+            env={**os.environ, "BACKLOT_DIAGNOSTIC_PID": str(pid)},
+        )
+        if result is None or result[0] != 0 or not result[1]:
+            return None
+        try:
+            payload = json.loads(result[1])
+        except ValueError:
+            return None
+        if payload.get("Id") != pid:
+            return None
+        start = payload.get("StartTime")
+        executable = payload.get("Path")
+        command_line = payload.get("CommandLine")
+        if not isinstance(start, (int, float)) or not isinstance(executable, str) or not isinstance(command_line, str):
+            return None
+        return {
+            "pid": pid,
+            "start_identity": str(int(start)),
+            "executable": str(Path(executable).resolve()),
+            "command_line": command_line,
+        }
+    result = _run_read_only(["ps", "-p", str(pid), "-o", "lstart=", "-o", "args="])
+    if result is None or result[0] != 0 or not result[1]:
+        return None
+    executable = Path(sys.executable).resolve()
+    proc_exe = Path(f"/proc/{pid}/exe")
+    try:
+        executable = proc_exe.resolve()
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        start_identity = stat.rsplit(") ", 1)[1].split()[19]
+    except (OSError, ValueError, IndexError):
+        return None
+    return {
+        "pid": pid,
+        "start_identity": start_identity,
+        "executable": str(executable),
+        "command_line": result[1],
+    }
+
+
+def _process_exists(pid: int) -> bool | None:
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            error = ctypes.get_last_error()
+            if error == 87:
+                return False
+            if error == 5:
+                return None
+            return None
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return None
+            return code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OSError):
+        return None
+
+
+def _same_process(record: dict, identity: dict | None) -> bool:
+    if identity is None:
+        return False
+    if any(record.get(key) != identity.get(key) for key in (
+        "pid", "start_identity", "executable", "command_line"
+    )):
+        return False
+    return True
+
+
+def _launcher_command(record: dict) -> bool:
+    command_line = record.get("command_line")
+    if not isinstance(command_line, str):
+        return False
+    return bool(
+        re.search(r"(?:^|[\s\"'])-m(?:[\s\"'])+backlot(?:[\s\"']|$)", command_line, re.I)
+        and re.search(r"(?:^|[\s\"'])serve(?:[\s\"']|$)", command_line, re.I)
+        and re.search(
+            rf"(?:^|[\s\"'])--port(?:[\s\"']+|=){record.get('port')}(?:[\s\"']|$)",
+            command_line,
+            re.I,
+        )
+    )
+
+
+def _record_matches_process(record: dict) -> bool:
+    if not _launcher_command(record):
+        return False
+    pid = record.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return False
+    return _same_process(record, _process_identity(pid))
+
+
+def _spawn_server(port: int, scope: str | None = None):
+    if scope is None:
+        scope = _studio_scope()
+    instance = secrets.token_hex(16)
+    recovery_token = secrets.token_urlsafe(32)
     cmd = [sys.executable, "-m", "backlot", "serve", "--port", str(port)]
     kwargs: dict = {
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "stdin": subprocess.DEVNULL,
+        "cwd": str(Path(REPO_ROOT).resolve()),
+        "env": {
+            **os.environ,
+            "BACKLOT_INSTANCE_ID": instance,
+            "BACKLOT_LAUNCHER_OWNED": "1",
+            "BACKLOT_RECOVERY_TOKEN": recovery_token,
+        },
     }
     if os.name == "nt":
-        kwargs["creationflags"] = (
-            subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-        )
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    subprocess.Popen(cmd, **kwargs)
+    process = subprocess.Popen(cmd, **kwargs)
+    record = {
+        "version": _REGISTRY_VERSION,
+        "scope": scope,
+        "instance": instance,
+        "recovery_token": recovery_token,
+        "port": port,
+        "pid": process.pid,
+        "start_identity": "",
+        "executable": "",
+        "command_line": "",
+    }
+    try:
+        identity = _process_identity(process.pid)
+        if identity is None:
+            raise RuntimeError("spawned process identity could not be verified")
+        record.update(identity)
+        _write_registry(scope, record)
+        return process, record
+    except Exception:
+        _cleanup_spawned(process, record, scope)
+        raise
+
+
+def _terminate_new_child(process: subprocess.Popen, record: dict) -> bool:
+    if process.poll() is not None:
+        return True
+    if not _record_matches_process(record):
+        return False
+    try:
+        if os.name == "nt":
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            process.terminate()
+        process.wait(timeout=_STOP_TIMEOUT_SECONDS)
+        return True
+    except subprocess.TimeoutExpired:
+        pass
+    except (OSError, subprocess.SubprocessError):
+        return process.poll() is not None
+    if process.poll() is not None:
+        return True
+    if not _record_matches_process(record):
+        return False
+    try:
+        process.kill()
+        process.wait(timeout=_STOP_TIMEOUT_SECONDS)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return process.poll() is not None
+
+
+def _cleanup_spawned(process: subprocess.Popen, record: dict, scope: str) -> bool:
+    if process.poll() is not None:
+        _remove_registry(scope, record["instance"])
+        return True
+    detail = _studio_health_detail(record["port"], scope, source_build_id())
+    responsive = detail.get("http_status") is not None
+    if responsive:
+        if (
+            detail.get("instance") != record.get("instance")
+            or detail.get("launcher_owned") is not True
+            or not _recovery_identity_complete(detail)
+            or detail.get("active_operations") != 0
+            or detail.get("paid_unknown") is not False
+            or detail.get("work_active") is not False
+        ):
+            return False
+        if not _request_studio_stop(
+            record["port"], record, detail, expected_states=("stale_build", "current")
+        ):
+            return False
+        deadline = time.monotonic() + _STOP_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                _remove_registry(scope, record["instance"])
+                return True
+            time.sleep(0.1)
+        return False
+    stopped = _terminate_new_child(process, record)
+    if stopped:
+        _remove_registry(scope, record["instance"])
+    return stopped
 
 
 def _wait_for_studio(port: int, scope: str, build_id: str | None = None) -> str:
@@ -297,6 +696,31 @@ def _select_studio_port(
     for _ in range(4):
         states = probe()
         port, reused, blocked = _current_or_blocked(states)
+        if blocked == "stale_build":
+            stale_ports = [candidate for candidate in ports if states[candidate] == "stale_build"]
+            other_blockers = [
+                state for state in states.values()
+                if state in _BLOCKING_HEALTH_STATES and state != "stale_build"
+            ]
+            alternate_safe = all(
+                candidate == stale_ports[0]
+                or states[candidate] == "unrelated"
+                or (states[candidate] == "unreachable" and _port_available(candidate))
+                for candidate in ports
+            ) if len(stale_ports) == 1 else False
+            if alternate_safe and not other_blockers and list(states.values()).count("current") == 0:
+                recovery = _recover_owned_stale(stale_ports[0], scope, build_id)
+                if recovery == "recovered":
+                    continue
+                if recovery is not None:
+                    return None, False, recovery
+                return None, False, blocked
+            if any(
+                states[candidate] == "unreachable" and not _port_available(candidate)
+                for candidate in ports
+            ):
+                return None, False, "occupied_unidentified"
+            return None, False, blocked
         if blocked is not None:
             return None, False, blocked
         availability = {candidate: _port_available(candidate) for candidate in ports}
@@ -310,6 +734,8 @@ def _select_studio_port(
                 _wait_for_studio(candidate, scope, build_id)
             states = probe()
             port, reused, blocked = _current_or_blocked(states)
+            if blocked == "stale_build":
+                return None, False, blocked
             if blocked is not None:
                 return None, False, blocked
             if any(
@@ -364,28 +790,49 @@ def _launch_server(scope: str, ports: tuple[int, ...], build_id: str, label: str
                 print("backlot: run `python -m backlot doctor` for owner evidence and safe recovery")
                 return None
             if not reused:
+                process = None
+                record = None
                 try:
-                    _spawn_server(port)
+                    process, record = _spawn_server(port, scope)
                 except Exception:
                     print(
                         f"backlot: could not start {label} on 127.0.0.1:{port}; "
                         "no browser opened"
                     )
                     return None
-                state = _wait_for_studio(port, scope, build_id)
-                if state != "current":
-                    print(
-                        f"backlot: {label} on 127.0.0.1:{port} did not become current "
-                        f"(health={state}); no browser opened"
+                launch_error = None
+                try:
+                    state = _wait_for_studio(port, scope, build_id)
+                    if state != "current":
+                        launch_error = (
+                            f"backlot: {label} on 127.0.0.1:{port} did not become current "
+                            f"(health={state}); no browser opened"
+                        )
+                    else:
+                        states = {
+                            candidate: _studio_health(candidate, scope, build_id)
+                            for candidate in ports
+                        }
+                        verified_port, verified_reused, blocked = _current_or_blocked(states)
+                        if (
+                            blocked is not None
+                            or verified_port != port
+                            or not verified_reused
+                            or states.get(port) != "current"
+                        ):
+                            launch_error = (
+                                f"backlot: {label} launch changed during startup "
+                                f"(reason={blocked or 'selected server is no longer uniquely current'}); "
+                                "no browser opened"
+                            )
+                except Exception as exc:
+                    launch_error = (
+                        f"backlot: {label} launch verification failed ({exc}); no browser opened"
                     )
-                    return None
-                verified_port, verified_reused, blocked = _select_studio_port(scope, ports, build_id)
-                if blocked is not None or verified_port != port or not verified_reused:
-                    print(
-                        f"backlot: {label} launch changed during startup "
-                        f"(reason={blocked or 'selected server is no longer uniquely current'}); "
-                        "no browser opened"
-                    )
+                if launch_error is not None:
+                    if not _cleanup_spawned(process, record, scope):
+                        launch_error += "; spawned child cleanup requires manual attention"
+                    print(launch_error)
                     return None
             return port
     except LaunchLockUnavailable:
@@ -472,7 +919,7 @@ def _read_only_executable(command: str) -> str | None:
 
 
 def _run_read_only(
-    command: list[str], timeout: float = 3, env: dict[str, str] | None = None
+    command: list[str], timeout: float = _DIAGNOSTIC_TIMEOUT_SECONDS, env: dict[str, str] | None = None
 ) -> tuple[int, str] | None:
     executable = _read_only_executable(command[0])
     if not executable:
@@ -558,22 +1005,27 @@ def _listener_owners(port: int) -> tuple[list[dict], str | None]:
                 [
                     "powershell", "-NoProfile", "-NonInteractive", "-Command",
                     "$processId = [int]$env:BACKLOT_DIAGNOSTIC_PID; "
+                    "$diagnosticPort = [int]$env:BACKLOT_DIAGNOSTIC_PORT; "
                     "$p = Get-Process -Id $processId -ErrorAction SilentlyContinue; "
                     "if ($null -ne $p) { "
                     "$command = $null; "
                     "try { $command = (Get-CimInstance Win32_Process -Filter \"ProcessId=$($p.Id)\").CommandLine } catch {}; "
                     "$isBacklot = $null; "
                     "if ($null -ne $command) { "
-                    "$isBacklot = ($command -match '(?i)(^|\\s)backlot(\\.exe)?(\\s|$)') -and "
-                    "($command -match '(?i)(^|\\s)serve(\\s|$)') -and "
-                    "($command -match '(?i)(^|\\s)-m(\\s|$)'); "
+                    "$isBacklot = ($command -match '(?i)(^|[\\s\"''])-m[\\s\"'']+backlot([\\s\"'']|$)') -and "
+                    "($command -match '(?i)(^|[\\s\"''])serve([\\s\"'']|$)') -and "
+                    "($command -match ('(?i)(^|[\\s\"''])--port([\\s\"'']+|=)' + $diagnosticPort + '([\\s\"'']|$)')); "
                     "} "
                     "[PSCustomObject]@{ Name = $p.ProcessName; Id = $p.Id; "
                     "Path = $p.Path; BacklotCommand = $isBacklot; "
                     "CommandAvailable = ($null -ne $command) } | ConvertTo-Json -Compress "
                     "}",
                 ],
-                env={**os.environ, "BACKLOT_DIAGNOSTIC_PID": str(pid)},
+                env={
+                    **os.environ,
+                    "BACKLOT_DIAGNOSTIC_PID": str(pid),
+                    "BACKLOT_DIAGNOSTIC_PORT": str(port),
+                },
             )
             if details is not None and details[0] == 0 and details[1]:
                 try:
@@ -658,18 +1110,17 @@ def cmd_doctor(port: int | None = None) -> int:
         for candidate, state in states.items()
     )
     print(
-        "recovery: `python -m backlot studio <project-id>` reuses only one exact current "
-        "server. A stale, unknown, wrong-scope, incompatible, or unidentified listener "
+        "recovery: `python -m backlot studio <project-id>` reuses one exact current server "
+        "or gracefully recovers one exactly verified launcher-owned idle stale server. "
+        "Other stale, unknown, wrong-scope, busy, active, multiple, or unidentified listeners "
         "blocks launch; the next port is used only for a free port or unrelated HTTP service."
     )
     print(
-        "If launch is blocked, show this evidence to the user. Verify the PID, executable, "
-        "and command line with Windows Task Manager/Process Explorer or your OS process "
-        "tools; unknown owner evidence is not proof that the process is Backlot. Only the "
-        "user may approve stopping a specifically identified stale Backlot process. After "
-        "that approved stop, rerun doctor, then studio. Never kill by port alone; preserve "
-        "projects/, exports/, checkpoints, history, receipts, and pending reviews. Doctor "
-        "and the launcher do not stop processes or automatically recover a stale server."
+        "If launch is blocked, show this evidence to the user. Unknown owner evidence is "
+        "not proof that the process is Backlot. Manual processes, active operations, "
+        "in-progress checkpoints, and unresolved paid outcomes are never stopped. Never "
+        "kill by port alone; preserve projects/, exports/, checkpoints, history, receipts, "
+        "and pending reviews. Doctor never stops processes or changes launch state."
     )
     return 0 if ready else 1
 
@@ -685,7 +1136,19 @@ def cmd_serve(port: int) -> int:
     load_env(REPO_ROOT)
     import uvicorn
 
-    uvicorn.run("backlot.server:app", host="127.0.0.1", port=port, log_level="warning")
+    from backlot.server import create_app
+
+    app = create_app()
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="warning",
+        timeout_graceful_shutdown=_UVICORN_GRACEFUL_TIMEOUT_SECONDS,
+    )
+    server = uvicorn.Server(config)
+    app.state.uvicorn_server = server
+    server.run()
     return 0
 
 

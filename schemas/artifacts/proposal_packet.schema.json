@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "openmontage/artifacts/proposal_packet",
   "title": "Proposal Packet",
-  "description": "Pre-production proposal containing concept options, production plan, cost estimate, and approval gate. The user reviews and approves this before any assets are generated or money is spent.",
+  "description": "Pre-production proposal containing concept options, production plan, informational cost estimate, and editorial approval gate. AI33/A6 generation uses standing authorization without a spending confirmation; other providers retain budget approval.",
   "type": "object",
   "required": ["version", "concept_options", "selected_concept", "production_plan", "cost_estimate", "approval"],
   "properties": {
@@ -301,12 +301,12 @@
         "budget_cap_usd": {
           "type": "number",
           "minimum": 0,
-          "description": "User-set budget cap, if any"
+          "description": "Optional informational cap for providers that still require budget governance; not an AI33/A6 spending-confirmation gate"
         },
         "budget_verdict": {
           "type": "string",
           "enum": ["within_budget", "near_limit", "over_budget", "no_budget_set"],
-          "description": "How the estimate compares to the budget cap"
+          "description": "Informational comparison for providers with budget governance; AI33/A6 may use no_budget_set under standing authorization"
         },
         "savings_options": {
           "type": "array",
@@ -326,7 +326,7 @@
           "description": "User's approval decision"
         },
         "user_notes": { "type": "string", "description": "Any feedback or changes requested" },
-        "approved_budget_usd": { "type": "number", "minimum": 0, "description": "Budget the user explicitly approved" }
+          "approved_budget_usd": { "type": "number", "minimum": 0, "description": "Optional budget explicitly approved for providers outside standing AI33/A6 generation authorization" }
       },
       "additionalProperties": false
     },

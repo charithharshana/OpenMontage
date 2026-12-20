@@ -333,8 +333,9 @@ reconcile(entry_id, $)     # records actual spend
 ### Controls
 - **Total budget** (default: $10.00)
 - **Reserve holdback** (default: 10%) — kept as safety margin
-- **Single-action approval threshold** (default: $0.50) — pause for approval above this
-- **New paid tool approval** — first-time use of any paid tool requires confirmation
+- **Single-action approval threshold** (default: $0.50) — pause for approval above this, except exact AI33 voice-generation and A6 image-generation/edit entries under standing policy `openmotion-paid-ai33-a6-2026-12-20`
+- **New paid tool approval** — first-time use requires confirmation except those exact standing-authorized generation entries; other providers and operations are unchanged
+- Budget caps and warnings still apply to standing-authorized generation
 - Persists to `cost_log.json` per project
 
 ---

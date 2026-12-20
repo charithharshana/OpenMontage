@@ -54,6 +54,21 @@ def test_openmontage_studio_prepares_approved_narration_before_scene_planning() 
     assert "a6_llm" not in script["tools_available"]
 
 
+def test_openmontage_studio_records_standing_generation_authorization() -> None:
+    manifest = load_pipeline("openmontage-studio")
+    metadata = manifest["metadata"]
+    assert metadata["standing_generation_authorization"] == "openmotion-paid-ai33-a6-2026-12-20"
+    assert metadata["paid_voice_consent"] == "not_required_under_standing_authorization"
+    assets = next(stage for stage in manifest["stages"] if stage["name"] == "assets")
+    review_text = " ".join(assets.get("review_focus", []) + assets.get("success_criteria", []))
+    assert "standing authorization" in review_text
+    assert "other provider budgets remain enforced" in review_text
+    proposal = next(stage for stage in manifest["stages"] if stage["name"] == "proposal")
+    proposal_text = " ".join(proposal.get("review_focus", []) + proposal.get("success_criteria", []))
+    assert "informational" in proposal_text
+    assert "standing AI33/A6" in proposal_text
+
+
 @pytest.mark.parametrize("name", PIPELINE_NAMES)
 def test_shipped_manifest_validates(name: str) -> None:
     """Regression: screen-demo.yaml carried a `production_modes` block the

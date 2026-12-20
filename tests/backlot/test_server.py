@@ -340,7 +340,7 @@ class TestBacklotServerApi:
         assert saved["segments"][0]["words"][1]["word"] == "there."
         assert saved["reviewed"] is False
 
-    def test_ai33_batch_requires_explicit_confirmation(self, client, projects_root, monkeypatch):
+    def test_ai33_batch_requires_exact_generation_plan(self, client, projects_root, monkeypatch):
         project = _make_project(projects_root, "film")
         (project / "artifacts" / "narration_lines.json").write_text(json.dumps({
             "version": "1.0", "source_language": "en",
@@ -390,7 +390,7 @@ class TestBacklotServerApi:
         }))
         response = client.post("/api/studio/film/narration/voice-batch", headers={
             "X-Backlot-Token": local_guard.SESSION_TOKEN,
-        }, json={"confirmed": True, "voice_id": "clone_456", "voice_name": "Narrator",
+        }, json={"voice_id": "clone_456", "voice_name": "Narrator",
                  "line_ids": ["s01-l001-en"], "expected_digest": digest})
         assert response.status_code == 422
 
@@ -424,7 +424,7 @@ class TestBacklotServerApi:
         }))
         response = client.post("/api/studio/film/narration/voice-batch", headers={
             "X-Backlot-Token": local_guard.SESSION_TOKEN,
-        }, json={"confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+        }, json={"consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
                  "line_ids": ["s01-l001-en"], "expected_digest": digest,
                  "generation_language": "translation", "sample_approval": sample, "settings": settings,
                  "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})
@@ -463,7 +463,7 @@ class TestBacklotServerApi:
         monkeypatch.setattr(Transcriber, "execute", fail_transcription)
         response = client.post("/api/studio/film/narration/voice-batch", headers={
             "X-Backlot-Token": local_guard.SESSION_TOKEN,
-        }, json={"confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+        }, json={"consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
                  "line_ids": ["s01-l001"], "expected_digest": digest,
                  "generation_language": "source", "sample_approval": sample, "settings": settings,
                  "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})
@@ -487,7 +487,7 @@ class TestBacklotServerApi:
         assert selected["transcript_error"] == generated["transcript_error"]
         assert selected["needs_transcript_review"] is True
 
-    def test_ai33_batch_requires_exact_sample_settings_and_output_consent_before_provider(self, client, projects_root, monkeypatch):
+    def test_ai33_batch_requires_exact_sample_settings_and_output_plan_before_provider(self, client, projects_root, monkeypatch):
         from tools.audio.ai33_tts import AI33TTS
 
         project = _make_project(projects_root, "film")
@@ -496,17 +496,17 @@ class TestBacklotServerApi:
         ]}
         (project / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
         digest = client.get("/api/studio/film/narration", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}).json()["artifact_digest"]
-        monkeypatch.setattr(AI33TTS, "execute", lambda self, payload: pytest.fail("provider must not run without exact consent"))
+        monkeypatch.setattr(AI33TTS, "execute", lambda self, payload: pytest.fail("provider must not run without an exact generation plan"))
 
         response = client.post("/api/studio/film/narration/voice-batch", headers={
             "X-Backlot-Token": local_guard.SESSION_TOKEN,
-        }, json={"confirmed": True, "voice_id": "clone_123", "voice_name": "Narrator",
+        }, json={"voice_id": "clone_123", "voice_name": "Narrator",
                  "line_ids": ["s01-l001"], "expected_digest": digest})
 
         assert response.status_code == 422
         assert "sample" in response.json()["detail"]
 
-    def _mock_ai33_sample(self, client, project, monkeypatch, tmp_path, artifact, settings=None, generation_language="source", transcription_fails: bool = False):
+    def _mock_ai33_sample(self, client, project, monkeypatch, tmp_path, artifact, settings=None, generation_language="source", transcription_fails: bool = False, confirmation=None):
         from tools.audio.ai33_tts import AI33TTS
         from tools.audio.tts_selector import TTSSelector
         from tools.analysis.transcriber import Transcriber
@@ -544,10 +544,12 @@ class TestBacklotServerApi:
                 "segments": [{"start": 0, "end": 1, "text": artifact["lines"][0]["source_text" if generation_language == "source" else "translated_text"], "words": []}],
             }))
         settings = settings or {"speed": 1.0}
-        request = {"confirmed": True, "consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator",
+        request = {"consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator",
                    "line_ids": [artifact["lines"][0]["line_id"]], "expected_digest": digest,
                    "generation_language": generation_language, "settings": settings,
                    "output_locations": {"takes_root": "narration_takes", "format": "mp3"}}
+        if confirmation is not None:
+            request["confirmed"] = confirmation
         plan_response = client.post("/api/studio/film/narration/consent-plan", headers={
             "X-Backlot-Token": local_guard.SESSION_TOKEN,
         }, json=request)
@@ -588,7 +590,7 @@ class TestBacklotServerApi:
 
         response = client.post("/api/studio/film/narration/voice-batch", headers={
             "X-Backlot-Token": local_guard.SESSION_TOKEN,
-        }, json={"confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+        }, json={"consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
                  "line_ids": ["s01-l002"], "expected_digest": digest,
                  "generation_language": "translation", "sample_approval": sample, "settings": settings,
                  "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})
@@ -617,7 +619,7 @@ class TestBacklotServerApi:
 
         response = client.post("/api/studio/film/narration/voice-batch", headers={
             "X-Backlot-Token": local_guard.SESSION_TOKEN,
-        }, json={"confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+        }, json={"consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
                  "line_ids": ["s01-l002"], "expected_digest": digest,
                  "generation_language": "translation", "sample_approval": sample, "settings": settings,
                  "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})
@@ -625,7 +627,31 @@ class TestBacklotServerApi:
         assert response.status_code == 409
         assert "transcript" in response.json()["detail"].lower()
 
-    def test_ai33_sample_consent_rejects_tampering_without_tts(self, client, projects_root, monkeypatch):
+    @pytest.mark.parametrize("confirmation", [None, False])
+    def test_ai33_generation_does_not_require_paid_confirmation(
+        self, client, projects_root, monkeypatch, tmp_path, confirmation
+    ):
+        from backlot import STANDING_PAID_GENERATION_POLICY
+        from backlot import studio
+
+        project = _make_project(projects_root, "film")
+        artifact = {"version": "1.0", "source_language": "en", "lines": [
+            {"line_id": "s01-l001", "scene_id": "s01", "source_text": "Exact sample."},
+        ]}
+        digest, _, _ = self._mock_ai33_sample(
+            client, project, monkeypatch, tmp_path, artifact,
+            confirmation=confirmation,
+        )
+        entries = (studio.studio_root(project) / "narration_voice_consents.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        receipt = json.loads(entries[-1])
+        assert receipt["authorization_policy"] == STANDING_PAID_GENERATION_POLICY
+        assert receipt["cost_status"] == "not_required_under_standing_policy"
+        assert "confirmed" not in receipt
+        assert digest
+
+    def test_ai33_sample_plan_rejects_tampering_without_tts(self, client, projects_root, monkeypatch):
         from tools.audio.ai33_tts import AI33TTS
         from tools.audio.tts_selector import TTSSelector
         from tools.base_tool import ToolResult
@@ -635,10 +661,10 @@ class TestBacklotServerApi:
         _write_json(project / "artifacts" / "narration_lines.json", narration)
         _write_json(project / "artifacts" / "decision_log.json", {"version": "1.0", "project_id": "film", "decisions": [{"decision_id": "voice-1", "stage": "narration_lines", "category": "voice_selection", "subject": "Production narration AI33 voice", "options_considered": [{"option_id": "clone_123", "label": "Narrator", "score": 1, "reason": "Test"}], "selected": "clone_123", "reason": "Test", "user_approved": True}]})
         digest = client.get("/api/studio/film/narration", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}).json()["artifact_digest"]
-        request = {"confirmed": True, "consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator", "line_ids": ["s01-l001"], "expected_digest": digest, "generation_language": "source", "settings": {"speed": 1.0}, "output_locations": {"takes_root": "narration_takes", "format": "mp3"}}
+        request = {"consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator", "line_ids": ["s01-l001"], "expected_digest": digest, "generation_language": "source", "settings": {"speed": 1.0}, "output_locations": {"takes_root": "narration_takes", "format": "mp3"}}
         plan = client.post("/api/studio/film/narration/consent-plan", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}, json=request).json()
-        monkeypatch.setattr(AI33TTS, "execute", lambda self, payload: pytest.fail("voice catalog must not run for invalid consent"))
-        monkeypatch.setattr(TTSSelector, "execute", lambda self, payload: pytest.fail("TTS must not run for invalid consent"))
+        monkeypatch.setattr(AI33TTS, "execute", lambda self, payload: pytest.fail("voice catalog must not run for an invalid generation plan"))
+        monkeypatch.setattr(TTSSelector, "execute", lambda self, payload: pytest.fail("TTS must not run for an invalid generation plan"))
         tampered = dict(request, **plan)
         tampered["lines"] = [dict(plan["lines"][0], text="Different paid text")]
         response = client.post("/api/studio/film/narration/voice-batch", headers={"X-Backlot-Token": local_guard.SESSION_TOKEN}, json=tampered)
@@ -674,7 +700,7 @@ class TestBacklotServerApi:
         digest = client.get("/api/studio/film/narration", headers=headers).json()["artifact_digest"]
         settings = {"speed": 1.0}
         sample_request = {
-            "confirmed": True, "consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator",
+            "consent_scope": "sample", "voice_id": "clone_123", "voice_name": "Narrator",
             "line_ids": ["s01-l001"], "expected_digest": digest, "generation_language": "translation",
             "settings": settings, "output_locations": {"takes_root": "narration_takes", "format": "mp3"},
         }
@@ -725,7 +751,7 @@ class TestBacklotServerApi:
             ))
 
         response = client.post("/api/studio/film/narration/voice-batch", headers=headers, json={
-            "confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+            "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
             "line_ids": ["s01-l002", "s01-l003"], "expected_digest": digest,
             "generation_language": "translation", "sample_approval": sample, "settings": settings,
             "output_locations": {"takes_root": "narration_takes", "format": "mp3"},
@@ -756,7 +782,7 @@ class TestBacklotServerApi:
         assert sample_line["selected_take_id"] == sample_take["take_id"]
         assert len(sample_line["takes"]) == 1
 
-    def test_ai33_source_language_batch_uses_source_and_preserves_consented_settings(self, client, projects_root, monkeypatch, tmp_path):
+    def test_ai33_source_language_batch_uses_source_and_preserves_planned_settings(self, client, projects_root, monkeypatch, tmp_path):
         from tools.audio.ai33_tts import AI33TTS
         from tools.audio.tts_selector import TTSSelector
         from tools.analysis.transcriber import Transcriber
@@ -785,7 +811,7 @@ class TestBacklotServerApi:
         }))
         response = client.post("/api/studio/film/narration/voice-batch", headers={
             "X-Backlot-Token": local_guard.SESSION_TOKEN,
-        }, json={"confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+        }, json={"consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
                  "line_ids": ["s01-l001"], "expected_digest": digest,
                  "generation_language": "source", "sample_approval": sample, "settings": settings,
                  "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})
@@ -818,7 +844,7 @@ class TestBacklotServerApi:
         monkeypatch.setattr(TTSSelector, "execute", fail_once)
         response = client.post("/api/studio/film/narration/voice-batch", headers={
             "X-Backlot-Token": local_guard.SESSION_TOKEN,
-        }, json={"confirmed": True, "consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
+        }, json={"consent_scope": "batch", "voice_id": "clone_123", "voice_name": "Narrator",
                  "line_ids": ["s01-l001", "s01-l002"], "expected_digest": digest,
                  "generation_language": "source", "sample_approval": sample, "settings": settings,
                  "output_locations": {"takes_root": "narration_takes", "format": "mp3"}})

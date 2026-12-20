@@ -5,11 +5,12 @@
 You are the proposal stage of an `openmontage-studio` film. You have a validated
 `research_brief`, a channel profile, competitor context, and a scripted topic.
 Your job is to present genuinely different concepts, an honest production plan
-and cost, and to lock the runtime before any media generation.
+and informational cost estimate, and to lock the runtime before media generation.
 
-This is the first human gate. Nothing is generated or spent before the user
-approves in Backlot Studio. Chat presents the work and review link but never
-approves the gate.
+This is the first editorial production-plan gate. AI33 voice and A6 image
+generation use standing authorization and require no budget or cost confirmation;
+other providers retain their approval policies. Chat presents the work and review
+link but never approves the gate.
 
 ## Prerequisites
 
@@ -85,11 +86,13 @@ Include `delivery_promise` (`promise_type`, `motion_required`, `tone_mode`,
 `quality_floor`), `renderer_family`, `render_runtime`, `composition_mode`,
 `music_source`, and `voice_selection` with its delivery style and pacing policy.
 
-### Step 5: Build the cost estimate
+### Step 5: Build the informational cost estimate
 
-Itemize every paid call with tool, operation, quantity, and estimated cost.
-State the budget verdict. Show alternative paths at different price and quality
-points, and name concrete savings options if the plan is near or over budget.
+Itemize generation calls with tool, operation, quantity, and estimated cost when
+known. State any other-provider budget verdict. AI33/A6 estimates are informational
+under standing authorization, not a spending-approval prompt. Show alternative paths
+at different price and quality points, and name concrete savings options for other
+providers if their plan is near or over budget.
 
 ### Step 6: Assemble the approval gate
 
@@ -122,7 +125,7 @@ or approve the proposal again.
 - [ ] At least 3 concepts, genuinely different
 - [ ] Every concept grounded in named research findings
 - [ ] Production plan matches the preflight envelope
-- [ ] Cost itemized; budget verdict stated
+- [ ] Cost itemized for information; AI33/A6 needs no budget confirmation and other-provider verdicts are stated
 - [ ] Both runtimes presented and the choice logged
 - [ ] Reviewed proposal names `render_runtime`, or Studio's explicit approval-time selector supplies it for an older pending packet
 - [ ] Composition mode presented and logged
@@ -139,5 +142,5 @@ or approve the proposal again.
 |-----------|--------|
 | Only one runtime available | Proceed with it, say so, log the other as unavailable |
 | No music source configured | Say so at proposal; do not surface it later at assets |
-| Budget too low for the concept | Present the cheaper alternative path with its quality cost |
+| Another provider's budget is too low for the concept | Present the cheaper alternative path with its quality cost; do not block standing-authorized AI33/A6 generation for a cost prompt |
 | User rejects all concepts | Re-run with new directions; archive the old checkpoint |

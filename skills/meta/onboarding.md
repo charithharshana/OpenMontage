@@ -165,7 +165,7 @@ Common questions and how to respond:
 - Zero-key path: $0
 - With one paid image/video provider configured: typically $0.30–$1.50 per video depending on asset count
 - Full setup: $1–$3 for most videos
-- Always: "I'll show you exact cost estimates before spending anything."
+- Always: "I'll show exact cost information for planning. AI33 voice and A6 image generation use standing authorization and do not ask for a budget or cost confirmation; other paid providers keep their approval policies."
 
 **"Can you make [specific type]?"**
 - Match to a pipeline. If it fits, say which pipeline and what tools you'd use.

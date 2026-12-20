@@ -18,6 +18,13 @@ from typing import Any, Optional
 
 from lib.config_model import BudgetMode
 
+_STANDING_PAID_GENERATION_POLICY = "openmotion-paid-ai33-a6-2026-12-20"
+_STANDING_GENERATION_TOOLS = {
+    ("ai33_tts", "generate"),
+    ("a6_image", "generate"),
+    ("a6_image", "edit"),
+}
+
 
 class EntryStatus(str, Enum):
     ESTIMATED = "estimated"
@@ -117,15 +124,19 @@ class CostTracker:
     def reserve(self, entry_id: str) -> None:
         """Reserve budget for an estimated entry.
 
-        Raises BudgetExceededError in cap mode, or ApprovalRequiredError
-        when the action exceeds the single-action approval threshold.
+        Raises BudgetExceededError in cap mode. Exact AI33 voice-generation
+        and A6 image-generation/edit entries use the documented standing
+        authorization; other tools retain both confirmation gates.
         """
         entry = self._find(entry_id)
         self._require_status(entry, EntryStatus.ESTIMATED, "reserve")
         estimated = entry["estimated_usd"]
+        standing_generation = (entry["tool"], entry["operation"]) in _STANDING_GENERATION_TOOLS
+        if standing_generation:
+            entry["standing_authorization"] = _STANDING_PAID_GENERATION_POLICY
 
         # Check single-action approval threshold
-        if estimated > self.single_action_approval_usd:
+        if not standing_generation and estimated > self.single_action_approval_usd:
             if self.mode != BudgetMode.OBSERVE:
                 raise ApprovalRequiredError(
                     f"Action costs ${estimated:.2f}, exceeds "
@@ -133,7 +144,7 @@ class CostTracker:
                 )
 
         # Check new paid tool approval
-        if self.require_approval_for_new_paid_tool and estimated > 0:
+        if not standing_generation and self.require_approval_for_new_paid_tool and estimated > 0:
             if entry["tool"] not in self._approved_tools:
                 if self.mode != BudgetMode.OBSERVE:
                     raise ApprovalRequiredError(
