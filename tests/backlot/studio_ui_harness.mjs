@@ -45,6 +45,7 @@ class Node {
     }
   }
   replaceChildren(...children) { this.childNodes = []; this.append(...children); }
+  get children() { return this.childNodes.filter((child) => child.nodeType === 1); }
   setAttribute(key, value) {
     this.attributes[key] = String(value);
     if (key === "class") this.className = String(value);
@@ -296,6 +297,7 @@ context.globalThis = context;
 vm.createContext(context);
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
+const studioCSS = fs.readFileSync(path.join(root, "backlot/ui/studio.css"), "utf8");
 const libSource = fs.readFileSync(path.join(root, "backlot/ui/lib.js"), "utf8").replace(/export\s+/g, "");
 const studioSource = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
   .replace('import { el, fmtAgo, fmtDuration, fmtMoney, getJSON, projectBreadcrumb, projectViewTabs } from "/ui/lib.js";', "");
@@ -304,6 +306,104 @@ await new Promise((resolve) => setImmediate(resolve));
 
 const api = context.__studioTest;
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
+const cssRule = (selector, scope = studioCSS) => {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = scope.match(new RegExp(`(?:^|})\\s*${escaped}\\s*\\{([^}]+)\\}`, "m"));
+  assert(match, `Missing CSS rule for ${selector}`);
+  return match[1];
+};
+const assertNormalFlowTranslationControls = (phase) => {
+  const controls = elements.modal.querySelector(".narration-studio-controls");
+  const body = elements.modal.querySelector(".narration-controls-body");
+  const chrome = elements.modal.querySelector(".narration-compare-chrome");
+  const editor = elements.modal.querySelector(".narration-editor");
+  const table = elements.modal.querySelector("[data-narration-script]");
+  assert(controls && controls.tagName === "DETAILS" && controls.open, `${phase}: Studio controls disclosure is not open`);
+  assert(controls.parentNode === chrome && body.parentNode === controls, `${phase}: Controls left the editor-chrome normal flow`);
+  assert(controls.querySelector("summary") && body.querySelector(".narration-translation-panel"), `${phase}: Native disclosure or translation panel is missing`);
+  const panel = body.querySelector(".narration-translation-panel");
+  const heading = panel.querySelector(".narration-translation-heading");
+  const toolbar = panel.querySelector(".narration-translation-toolbar");
+  const fields = toolbar.querySelector(".narration-translation-fields");
+  const actions = toolbar.querySelector(".narration-translation-actions");
+  assert(heading.parentNode === panel && toolbar.parentNode === panel && heading !== toolbar, `${phase}: Heading/help and controls are not separate rows`);
+  assert(heading.querySelector("h3") && heading.querySelector(".narration-translation-help"), `${phase}: Translation heading or help is missing`);
+  assert(fields.parentNode === toolbar && actions.parentNode === toolbar && fields !== actions, `${phase}: Selectors and actions are not separate rows`);
+  assert(fields.querySelector('[aria-label="A6 translation model"]').parentNode.parentNode === fields, `${phase}: Model selector left the fields row`);
+  assert(fields.querySelector(".st-language-input").parentNode.parentNode === fields, `${phase}: Target selector left the fields row`);
+  assert(actions.querySelector("[data-narration-translate]").parentNode === actions && actions.querySelector("[data-narration-refresh-models]").parentNode === actions, `${phase}: Translate and Refresh are not grouped in one actions row`);
+  assert(body.querySelector(".st-language-input").getAttribute("aria-label") === "Target language", `${phase}: Target language accessible name is missing`);
+  for (const selector of ['[aria-label="A6 translation model"]', ".st-language-input", "[data-narration-translate]", "[data-narration-refresh-models]"]) {
+    assert(body.querySelector(selector), `${phase}: Accessible translation control ${selector} is missing`);
+  }
+  const chromeIndex = Array.from(chrome.parentNode.children).indexOf(chrome);
+  const editorIndex = Array.from(chrome.parentNode.children).indexOf(editor);
+  assert(editor && table && chrome.parentNode.contains(editor) && editor.contains(table) && editorIndex > chromeIndex, `${phase}: Bounded editor/table must follow the controls chrome`);
+};
+const studioControlsRule = cssRule(".narration-studio-controls");
+assert(/align-self:\s*stretch/.test(studioControlsRule), "Studio controls do not align with the integrated workspace panel");
+assert(/max-width:\s*100%/.test(studioControlsRule) && /min-width:\s*0/.test(studioControlsRule), "Studio controls can overflow their integrated panel");
+const compactTranslationContainerRule = cssRule(".narration-studio-controls");
+assert(/container-type:\s*inline-size/.test(compactTranslationContainerRule), "Compact translation panel cannot respond to its own width");
+const compactTranslationPanelRule = cssRule(".narration-studio-controls .narration-translation-panel");
+const compactTranslationHeadingRule = cssRule(".narration-studio-controls .narration-translation-heading");
+const compactTranslationToolbarRule = cssRule(".narration-studio-controls .narration-translation-toolbar");
+const compactTranslationFieldsRule = cssRule(".narration-studio-controls .narration-translation-fields");
+const compactTranslationActionsRule = cssRule(".narration-studio-controls .narration-translation-actions");
+assert(/grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(compactTranslationPanelRule), "Compact translation panel retains a viewport-oriented heading layout");
+assert(/display:\s*flex/.test(compactTranslationHeadingRule) && /flex-wrap:\s*wrap/.test(compactTranslationHeadingRule), "Compact translation heading and help do not form an intentional row");
+assert(/grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(compactTranslationToolbarRule), "Translation selectors and actions do not occupy separate rows");
+assert(/grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(compactTranslationFieldsRule), "Narrow translation fields do not start stacked");
+assert(/grid-column:\s*1(?!\s*\/)/.test(compactTranslationActionsRule) && /justify-content:\s*flex-start/.test(compactTranslationActionsRule), "Translation actions are not aligned in their own row");
+const wideFieldsCSS = studioCSS.match(/@container \(min-width: 560px\)\s*\{([\s\S]*?)\n\}/);
+assert(wideFieldsCSS, "Compact panel two-column threshold is missing");
+const wideFieldsRule = cssRule(".narration-studio-controls .narration-translation-fields", wideFieldsCSS[1]);
+assert(/grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/.test(wideFieldsRule), "Wide compact panel does not use two readable selector columns");
+const sharedTranslationFieldsRule = cssRule(".narration-translation-fields");
+assert(/grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/.test(sharedTranslationFieldsRule), "Standard translation selectors are not grouped into two columns");
+const desktopTranslationToolbarRule = cssRule(".narration-translation-toolbar", studioCSS.match(/@media \(min-width: 1100px\) and \(min-height: 560px\)\s*\{([\s\S]*?)\n\}/)[1]);
+assert(/grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(desktopTranslationToolbarRule), "Desktop translation controls collapsed back into one raw row");
+const disclosureFooterRule = cssRule(".narration-disclosure-footer");
+assert(/display:\s*flex/.test(disclosureFooterRule) && /flex-flow:\s*row nowrap/.test(disclosureFooterRule), "Disclosure footer must use one non-wrapping horizontal row");
+assert(!/flex-wrap:\s*wrap|flex-direction:\s*column/.test(disclosureFooterRule), "Disclosure footer must not stack or wrap");
+const sharedDisclosuresRule = cssRule(".narration-review, .narration-utility, .narration-record");
+assert(/flex:\s*0 1 auto/.test(sharedDisclosuresRule) && /width:\s*auto/.test(sharedDisclosuresRule) && /max-width:\s*100%/.test(sharedDisclosuresRule), "Takes, Project settings, and AI narration are not compact row items");
+assert(!/(?:^|;)\s*width:\s*100%/.test(sharedDisclosuresRule), "Takes, Project settings, and AI narration became full-width bars");
+const desktopControlsRule = cssRule(".narration-controls-body");
+assert(/position:\s*static/.test(desktopControlsRule), "Desktop translation controls remain positioned as an overlay");
+assert(!/position:\s*(absolute|fixed)/.test(desktopControlsRule), "Desktop translation controls use absolute/fixed positioning");
+assert(/overflow:\s*visible/.test(desktopControlsRule), "Desktop translation controls consume unbounded editor height");
+assert(/max-width:\s*100%/.test(desktopControlsRule), "Desktop translation controls can overflow horizontally");
+const detailsContentRule = cssRule(".modal-page.narration-studio-dialog::details-content");
+assert(/display:\s*flex/.test(detailsContentRule) && /flex:\s*1 1 0%/.test(detailsContentRule) && /min-height:\s*0/.test(detailsContentRule) && /overflow:\s*hidden/.test(detailsContentRule), "Details content wrapper cannot constrain the editor and controls");
+const workspaceRule = cssRule(".narration-workspace");
+const compareRule = cssRule(".narration-compare");
+const editorRule = cssRule(".narration-editor");
+const tableRule = cssRule(".narration-script-list");
+assert(/display:\s*flex/.test(workspaceRule) && /flex-direction:\s*column/.test(workspaceRule) && /min-height:\s*0/.test(workspaceRule) && /overflow:\s*hidden/.test(workspaceRule), "Workspace cannot shrink around normal-flow controls");
+assert(/grid-row:\s*1/.test(workspaceRule), "Workspace is not assigned to the bounded grid row");
+assert(/flex:\s*1 1 auto/.test(compareRule) && /width:\s*100%/.test(compareRule) && /max-width:\s*100%/.test(compareRule) && /min-width:\s*0/.test(compareRule) && /min-height:\s*0/.test(compareRule), "Editor compare region is not full-width and bounded when controls open");
+assert(/flex:\s*1 1 auto/.test(editorRule) && /min-height:\s*0/.test(editorRule), "Editor is not bounded during translation updates");
+assert(/flex:\s*1 1 auto/.test(tableRule) && /min-height:\s*0/.test(tableRule) && /overflow-y:\s*auto/.test(tableRule), "Narration table does not scroll independently");
+const mobileCSS = studioCSS.match(/@media \(max-width: 639px\)\s*\{([\s\S]*?)\n\}/);
+assert(mobileCSS, "Mobile narration layout rule is missing");
+const mobileControlsRule = cssRule(".narration-controls-body", mobileCSS[1]);
+assert(!/position:\s*(absolute|fixed)/.test(mobileControlsRule), "Mobile translation controls remain a fixed/absolute overlay");
+assert(/overflow:\s*visible/.test(mobileControlsRule), "Mobile translation controls consume unbounded editor height");
+assert(!/\b(top|right|bottom|left):/.test(mobileControlsRule), "Mobile translation controls retain viewport offsets");
+const mobileToolbarRule = cssRule(".narration-studio-controls .narration-translation-toolbar", mobileCSS[1]);
+const mobileFieldsRule = cssRule(".narration-studio-controls .narration-translation-fields", mobileCSS[1]);
+const mobileActionsRule = cssRule(".narration-studio-controls .narration-translation-actions", mobileCSS[1]);
+assert(/grid-template-columns:\s*minmax\(0,\s*1fr\)/.test(mobileToolbarRule), "Narrow translation rows cannot stack without overflow");
+assert(/grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/.test(mobileFieldsRule), "Narrow model and target selectors do not remain a compact two-column row");
+assert(/display:\s*flex/.test(mobileActionsRule) && /flex-wrap:\s*nowrap/.test(mobileActionsRule), "Narrow translation actions do not remain grouped on one row");
+const mobileTranslateRule = cssRule(".modal-page.narration-studio-dialog .narration-translation-actions [data-narration-translate]", mobileCSS[1]);
+assert(/min-width:\s*0/.test(mobileTranslateRule) && /overflow:\s*hidden/.test(mobileTranslateRule) && /text-overflow:\s*ellipsis/.test(mobileTranslateRule), "Narrow Translate action cannot shrink without overflowing");
+const mobileDisclosureFooterRule = cssRule(".narration-disclosure-footer", mobileCSS[1]);
+assert(/overflow-x:\s*auto/.test(mobileDisclosureFooterRule), "Narrow disclosure footer must scroll horizontally");
+assert(!/flex-wrap:\s*wrap|flex-direction:\s*column/.test(mobileDisclosureFooterRule), "Narrow disclosure footer must not wrap or stack");
+const mobileDisclosureItemsRule = cssRule(".narration-disclosure-footer > .narration-review, .narration-disclosure-footer > .narration-utility, .narration-disclosure-footer > .narration-record", mobileCSS[1]);
+assert(/flex:\s*0 0 auto/.test(mobileDisclosureItemsRule), "Narrow disclosure items must not shrink or wrap inside the horizontal scroller");
 const proposalApprovalButton = () => elements.view.querySelector(".studio-decision")?.querySelectorAll("button").find((button) => button.textContent === "Approve proposal");
 const approvalButton = () => {
   const button = proposalApprovalButton();
@@ -415,7 +515,12 @@ assert(elements.modal.querySelector(".narration-project-count").getAttribute("da
 assert(elements.modal.querySelector(".narration-utility-meta").textContent.startsWith("film ·"), "Project settings must display the canonical project ID");
 assert(!elements.modal.querySelector("[data-narration-save]").classList.contains("primary"), "Idle Save lines must not use enabled primary styling");
 const dialogChildren = elements.modal.querySelector(".narration-dialog-content").childNodes;
-assert(dialogChildren.findIndex((node) => node.classList?.contains("narration-review")) < dialogChildren.findIndex((node) => node.classList?.contains("narration-utility")), "Takes and transcripts must appear before Project settings");
+const disclosureFooter = elements.modal.querySelector(".narration-disclosure-footer");
+assert(disclosureFooter && disclosureFooter.parentNode === elements.modal.querySelector(".narration-dialog-content"), "Disclosure footer must be a direct dialog-content child");
+assert(disclosureFooter.childNodes.length === 3, "Disclosure footer must contain exactly three disclosures");
+assert(disclosureFooter.childNodes.every((node) => node.parentNode === disclosureFooter && ["narration-review", "narration-utility", "narration-record"].some((name) => node.classList?.contains(name))), "Takes, Project settings, and AI narration must share one footer row");
+assert(dialogChildren.includes(disclosureFooter) && !dialogChildren.some((node) => ["narration-review", "narration-utility", "narration-record"].some((name) => node.classList?.contains(name))), "Disclosures must not remain separate grid children");
+assert(disclosureFooter.childNodes[0].classList.contains("narration-review") && disclosureFooter.childNodes[1].classList.contains("narration-utility") && disclosureFooter.childNodes[2].classList.contains("narration-record"), "Disclosure order must be Takes, Project settings, AI narration");
 assert(elements.modal.querySelector(".narration-record") && !elements.modal.querySelector(".narration-record").open, "AI narration disclosure must be present and collapsed like the reference");
 assert(elements.modal.querySelector(".narration-record-body [data-narration-generate-batch]"), "AI narration disclosure must retain explicit paid generation controls");
 assert(elements.modal.querySelector("[data-narration-compare-status]").classList.contains("narration-sr-only"), "Compose count/duration status must be screen-reader-only like the reference");
@@ -542,10 +647,23 @@ await workbenchTargetCell.dispatch("input");
 assert(!api.getState().narrationDirty, "Dirty-draft fixture did not restore the clean baseline");
 
 await elements.modal.querySelector("[data-narration-translate]").dispatch("click");
+const modalQuerySelectorAll = elements.modal.querySelectorAll;
+elements.modal.querySelectorAll = function (selector) {
+  const matches = modalQuerySelectorAll.call(this, selector);
+  if (selector !== ".narration-line-card[data-line-id]") return matches;
+  return Object.assign(matches, { find: undefined });
+};
+const translationRequestsBeforeConfirm = requests.filter((request) => String(request.url).endsWith("/narration/translate")).length;
 let releaseTranslation;
 mockTranslationGate = new Promise((resolve) => { releaseTranslation = resolve; });
+const studioControls = elements.modal.querySelector(".narration-studio-controls");
+studioControls.open = true;
+studioControls.setAttribute("open", "");
+assertNormalFlowTranslationControls("Open controls before translation");
 const translationConfirmation = elements.modal.querySelector("[data-narration-confirm-translation]").dispatch("click");
 await new Promise((resolve) => setImmediate(resolve));
+assertNormalFlowTranslationControls("Busy translation");
+assert(requests.filter((request) => String(request.url).endsWith("/narration/translate")).length === translationRequestsBeforeConfirm + 1, "Confirm did not start exactly one translation request with a browser NodeList");
 assert(api.getState().narrationTranslationBusy, "Confirm did not enter the translation busy state");
 assert(elements.modal.querySelector("[data-narration-translation-progress]").textContent === "Translating 2 lines with A6 Test Model…", "Visible translating status is missing or inaccurate");
 assert(api.getState().narrationStudioOpen && elements.modal.querySelector(".narration-studio-dialog") === workbenchPanel, "Busy translation closed or replaced the Narration workbench");
@@ -560,7 +678,10 @@ assert(translationBody.model === "test-model" && translationBody.paid_translatio
 releaseTranslation();
 await translationConfirmation;
 mockTranslationGate = null;
+elements.modal.querySelectorAll = modalQuerySelectorAll;
 await new Promise((resolve) => setImmediate(resolve));
+assertNormalFlowTranslationControls("Completed translation");
+assert(!api.getState().narrationTranslationError, `Confirm raised a translation error with a browser NodeList: ${api.getState().narrationTranslationError}`);
 assert(!api.getState().narrationTranslationBusy, "Successful translation did not clear busy state");
 assert(elements.modal.querySelector("[data-narration-translation-success]").textContent === "Translation complete — review every line, then Save lines", "Visible translation completion/review status is missing");
 assert(api.getState().narrationStudioOpen && elements.modal.querySelector(".narration-studio-dialog") === workbenchPanel, "Success closed or replaced the Narration workbench");
@@ -655,7 +776,7 @@ assert(rows[0].textContent.includes("2.00 s"), "Take duration is not visible");
 assert(rows[0].querySelector(".narration-line-duration").textContent === "2.00 s " && rows[0].querySelector(".narration-line-status").textContent === "Needs transcript review", "Unreviewed generated row metadata does not request transcript review");
 assert(rows[1].querySelector(".narration-line-duration").textContent === "— " && rows[1].querySelector(".narration-line-status").textContent === "Not generated", "Empty row metadata differs from the reference");
 assert(["Play", "Previous line", "Next line", "Restart", "Stop"].every((label) => elements.modal.querySelectorAll("button").some((button) => button.textContent === label)), "Global transport controls are incomplete");
-assert(elements.modal.querySelector(".narration-playback").parentNode.classList.contains("narration-compare"), "Playback toolbar is hidden inside unrelated Studio controls");
+assert(elements.modal.querySelector(".narration-playback").parentNode.classList.contains("narration-compare-primary"), "Playback toolbar is hidden inside unrelated Studio controls");
 assert(elements.modal.querySelector(".narration-editor-head").textContent.includes("Generated Audio"), "Generated Audio column heading is missing");
 assert(rows[0].querySelector(".narration-line-play").getAttribute("aria-label") === "Play line 01", "Row Play label differs from the reference");
 assert(rows[0].querySelector(".narration-rerecord").getAttribute("aria-label") === "Regenerate AI narration for line 01", "Row Regenerate label differs from the reference");
@@ -1323,4 +1444,4 @@ assert(audioInstances.at(-1).paused && legacyRow.querySelector(".narration-line-
 api.applyAggregate(structuredClone(snapshot));
 api.switchTab("overview", { push: false });
 api.render();
-console.log(JSON.stringify({ ok: true, requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, workflowStateUnchanged: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, exactAsrHighlight: true, rowPlayPauseAndConsentIsolation: true, toolbarToggleAndLineBoundaries: true, activeLineHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, generatedTakeWithoutTranscriptPlayable: true, unselectedExistingTakeFallback: true, consentIsolation: true, explicitProposalRuntime: true, proposalReviewSummary: true, changesSkipRuntime: true, incompatibleRecoveryCommand: true, recoveryCopyFallback: true, unsafeProjectIdRejected: true, prefilledRuntimePreserved: true, conciseDecisionErrors: true, repeatSubmissionGuard: true, runtimeRefreshSignature: true, nonStudioDecisionsPreserved: true, sourceOnlyOrphanGuard: true }));
+console.log(JSON.stringify({ ok: true, requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, workflowStateUnchanged: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, browserNodeListTranslationConsent: true, normalFlowTranslationBusyComplete: true, intentionalTranslationRows: true, responsiveTranslationFields: true, singleRowDisclosureFooter: true, narrowDisclosureHorizontalScroll: true, exactAsrHighlight: true, rowPlayPauseAndConsentIsolation: true, toolbarToggleAndLineBoundaries: true, activeLineHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, generatedTakeWithoutTranscriptPlayable: true, unselectedExistingTakeFallback: true, consentIsolation: true, explicitProposalRuntime: true, proposalReviewSummary: true, changesSkipRuntime: true, incompatibleRecoveryCommand: true, recoveryCopyFallback: true, unsafeProjectIdRejected: true, prefilledRuntimePreserved: true, conciseDecisionErrors: true, repeatSubmissionGuard: true, runtimeRefreshSignature: true, nonStudioDecisionsPreserved: true, sourceOnlyOrphanGuard: true }));

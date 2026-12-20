@@ -3108,7 +3108,7 @@ async function confirmNarrationTranslation() {
     const generatedTextHashes = {};
     for (const line of result.lines || []) {
       narrationDraft.texts[line.line_id] = line.translated_text;
-      const row = modalHost.querySelectorAll(".narration-line-card[data-line-id]").find((item) => item.dataset.lineId === line.line_id);
+      const row = Array.from(modalHost.querySelectorAll(".narration-line-card[data-line-id]")).find((item) => item.dataset.lineId === line.line_id);
       const cell = row && row.querySelector('[data-line-field="target"]');
       if (cell) {
         cell.replaceChildren(narrationWordNodes(line.translated_text, "target"));
@@ -3373,10 +3373,14 @@ async function openNarrationStudio() {
       el("h3", { id: "narration-translation-title" }, `Translate ${sourceName} source → ${targetName}`),
       el("details", { class: "narration-translation-help" },
         el("summary", { class: "studio-muted" }, "Translation and consent notes"),
-        el("p", { class: "studio-muted" }, `A6 fills the editable ${targetName} cells. Review them, then use `, el("strong", {}, "Save lines"), ` to store ${sourceName} and ${targetName} together. Paid translation requires explicit model-specific consent. Only ${sourceName} is voiced.`))),
+        el("p", { class: "studio-muted" }, `A6 fills the editable ${targetName} cells. Review them, then use `, el("strong", {}, "Save lines"), ` to store ${sourceName} and ${targetName} together. Paid translation requires explicit model-specific consent. Only ${sourceName} is voiced.`)),
+      el("details", { class: "narration-editor-help narration-help" },
+        el("summary", { class: "studio-muted" }, "Editing, saving, and paid-generation notes"),
+        el("p", { class: "studio-muted" }, `Edit ${sourceName} and ${targetName} in place; ${sourceName} source and line IDs are read-only. Save lines stores both languages together for this project and is digest-bound, not stage approval; only the ${sourceName} cells are voiced. Each row's Play uses that generated take; Generate or Regenerate starts one paid AI33 request after confirmation. No microphone upload or recording in this workflow.`))),
     el("div", { class: "narration-translation-toolbar", role: "group", "aria-label": `${sourceName} to ${targetName} translation controls` },
-      el("label", { class: "studio-field" }, el("span", {}, "A6 translation model"), translationModel),
-      el("label", { class: "studio-field st-language-field" }, el("span", {}, "Target language"), target),
+      el("div", { class: "narration-translation-fields" },
+        el("label", { class: "studio-field" }, el("span", {}, "A6 translation model"), translationModel),
+        el("label", { class: "studio-field st-language-field" }, el("span", {}, "Target language"), target)),
       el("div", { class: "narration-translation-actions" },
         el("button", { type: "button", class: "studio-btn primary", "data-narration-translate": "1", disabled: narrationInteractionBlocked() || setupBlocked || !narrationDraft.targetLanguage.trim() || !selectedNarrationTranslationModel || narrationTranslationModelsLoading ? "disabled" : null, onclick: translateProductionNarration }, narrationTranslationBusy ? "Translating…" : narrationTranslationError ? "Retry translation" : `Translate ${sourceName} to ${targetName}`),
         el("button", { type: "button", class: "studio-btn", "data-narration-refresh-models": "1", disabled: narrationTranslationModelsLoading || narrationInteractionBlocked() ? "disabled" : null, onclick: () => loadNarrationTranslationModels(true) }, narrationTranslationModelsLoading ? "Refreshing…" : "Refresh models"))),
@@ -3393,11 +3397,16 @@ async function openNarrationStudio() {
     el("span", { class: "studio-muted narration-track-position narration-sr-only", "data-narration-position": "1" }, `${narrationTrackLineIds.length} playable takes`));
   const sourceLanguage = sourceName;
   const targetLanguage = targetName;
+  const compareStatus = `${lineCount} ${lineCount === 1 ? "line" : "lines"} · ~${estimatedDuration}${narrationDirty ? " · unsaved" : ""}`;
+  const translationProvenance = narrationDraft.translationProvenance ? `Unsaved A6 draft · ${narrationDraft.translationProvenance.model} · review and Save lines`
+    : narration.translation_provenance && narration.translation_provenance.model ? `Saved A6 translation · ${narration.translation_provenance.model} · reviewed in Backlot` : "No translation draft";
   const compareHead = el("div", { class: "narration-compare-head" },
     el("h3", { id: "narration-compare-title" }, `${sourceLanguage} / ${targetLanguage} lines`),
-    el("p", { class: "studio-muted narration-sr-only", role: "status", "data-narration-compare-status": "1" }, `${lineCount} ${lineCount === 1 ? "line" : "lines"} · ~${estimatedDuration}${narrationDirty ? " · unsaved" : ""}`),
-    narrationDraft.translationProvenance ? el("p", { class: "studio-muted narration-sr-only", role: "status", "data-narration-translation-provenance": "1" }, `Unsaved A6 draft · ${narrationDraft.translationProvenance.model} · review and Save lines`)
-      : narration.translation_provenance && narration.translation_provenance.model ? el("p", { class: "studio-muted narration-sr-only", role: "status", "data-narration-translation-provenance": "1" }, `Saved A6 translation · ${narration.translation_provenance.model} · reviewed in Backlot`) : null);
+    el("p", { class: "studio-muted narration-sr-only", role: "status", "data-narration-compare-status": "1" }, compareStatus),
+    narrationDraft.translationProvenance || narration.translation_provenance && narration.translation_provenance.model ? el("p", { class: "studio-muted narration-sr-only", role: "status", "data-narration-translation-provenance": "1" }, translationProvenance) : null);
+  const workspaceBrief = el("div", { class: "narration-workspace-brief", "data-narration-workspace-brief": "1" },
+    el("div", { class: "narration-workspace-stat" }, el("span", { class: "studio-muted" }, "Workspace"), el("strong", {}, compareStatus)),
+    el("div", { class: "narration-workspace-stat" }, el("span", { class: "studio-muted" }, "Translation"), el("strong", {}, translationProvenance)));
   const head = el("div", { class: "narration-editor-head", role: "row" },
     el("span", { role: "columnheader" }, "#"), el("span", { role: "columnheader" }, sourceLanguage), el("span", { role: "columnheader" }, targetLanguage),
     el("span", { role: "columnheader" }, "Generated Audio"));
@@ -3524,14 +3533,16 @@ async function openNarrationStudio() {
               },
             }, "Open canonical narration revision") : el("p", {}, "Open Documents and create or select the narration_lines projection to apply an explicit canonical revision and re-review it.")) : null,
           narrationReviewNotice ? el("p", { class: "studio-muted", role: "status", "data-narration-review-notice": "1" }, narrationReviewNotice) : null),
-        el("div", { class: "narration-compare" }, compareHead, playback, el("div", { class: "narration-editor" }, list))),
-      el("details", { class: "narration-studio-controls" },
-        el("summary", { "aria-label": "Studio controls: translation and editing notes" }, el("span", { class: "narration-controls-label", "data-compact-label": "Controls" }, "Studio controls"), el("span", { class: "studio-muted narration-controls-summary" }, `${sourceName} / ${targetName} · translation and editing notes`)),
-        el("div", { class: "narration-controls-body" }, translationPanel,
-          el("details", { class: "narration-editor-help narration-help" },
-            el("summary", { class: "studio-muted" }, "Editing, saving, and paid-generation notes"),
-            el("p", { class: "studio-muted" }, `Edit ${sourceName} and ${targetName} in place; ${sourceName} source and line IDs are read-only. Save lines stores both languages together for this project and is digest-bound, not stage approval; only the ${sourceName} cells are voiced. Each row's Play uses that generated take; Generate or Regenerate starts one paid AI33 request after confirmation. No microphone upload or recording in this workflow.`)))),
-      review, toolbar, generation));
+        el("div", { class: "narration-compare" },
+          el("div", { class: "narration-compare-chrome" },
+            el("div", { class: "narration-compare-main" },
+              el("div", { class: "narration-compare-primary" }, compareHead, playback),
+              workspaceBrief),
+            el("details", { class: "narration-studio-controls" },
+              el("summary", { "aria-label": "Studio controls: translation and editing notes" }, el("span", { class: "narration-controls-label", "data-compact-label": "Controls" }, "Studio controls"), el("span", { class: "studio-muted narration-controls-summary" }, `${sourceName} / ${targetName} · translation and editing notes`)),
+              el("div", { class: "narration-controls-body" }, translationPanel))),
+          el("div", { class: "narration-editor" }, list))),
+      el("div", { class: "narration-disclosure-footer", role: "group", "aria-label": "Narration disclosures" }, review, toolbar, generation)));
   modalHost.replaceChildren(panel);
   modalHost.classList.add("open");
   modalHost.classList.add("narration-open");
