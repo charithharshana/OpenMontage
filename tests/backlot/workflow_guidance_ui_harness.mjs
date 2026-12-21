@@ -618,7 +618,7 @@ async function boardHarness() {
   assert.match(prompt.textContent, /\/openmontage-video Resume/);
   assert.match(prompt.textContent, /one-storm-one-street/);
   assert.match(prompt.textContent, /at the proposal stage/);
-  assert.doesNotMatch(prompt.textContent, /proposal stage only|\/openmontage-video-setup/);
+  assert.doesNotMatch(prompt.textContent, /proposal stage only|\/openmontage-video-(?:setup|production)/);
   assert.match(prompt.textContent, /existing research brief and research/i);
   assert.match(prompt.textContent, /Remotion and HyperFrames/);
   assert.match(prompt.textContent, /recommendation/);
@@ -957,7 +957,7 @@ async function boardHarness() {
     api.setState(later, null);
     api.render();
     assert.equal(elements.app.querySelector(".research-landing"), null, `stale research handoff leaked into ${proposalStatus} proposal`);
-    assert.doesNotMatch(elements.app.textContent, /Copy proposal prompt|\/openmontage-video-setup/, `stale proposal prompt leaked into ${proposalStatus} proposal`);
+    assert.doesNotMatch(elements.app.textContent, /Copy proposal prompt|\/openmontage-video-(?:setup|production)/, `stale proposal prompt leaked into ${proposalStatus} proposal`);
     if (["in_progress", "failed"].includes(proposalStatus)) {
       assert.match(elements.app.textContent, proposalStatus === "failed" ? /Proposal needs attention/i : /Proposal in progress/i, `${proposalStatus} proposal has no useful empty-state status`);
     }
@@ -973,7 +973,7 @@ async function boardHarness() {
   api.setState(activeScript, null);
   api.render();
   assert.match(elements.app.textContent, /Script in progress/);
-  assert.doesNotMatch(elements.app.textContent, /Copy proposal prompt|\/openmontage-video-setup/, "active script retained the stale proposal handoff");
+  assert.doesNotMatch(elements.app.textContent, /Copy proposal prompt|\/openmontage-video-(?:setup|production)/, "active script retained the stale proposal handoff");
 
   const readyScript = structuredClone(activeScript);
   readyScript.stages[2].status = "awaiting_human";
@@ -981,14 +981,14 @@ async function boardHarness() {
   api.render();
   assert.equal(elements.app.querySelector(".proposal-state"), null, "later review gate was duplicated by a status panel");
   assert.match(elements.app.querySelector(".approval-review").textContent, /script is ready for your review/i);
-  assert.doesNotMatch(elements.app.textContent, /Copy proposal prompt|\/openmontage-video-setup/, "gated script retained the stale proposal handoff");
+  assert.doesNotMatch(elements.app.textContent, /Copy proposal prompt|\/openmontage-video-(?:setup|production)/, "gated script retained the stale proposal handoff");
 
   const completedScript = structuredClone(activeScript);
   completedScript.stages[2].status = "completed";
   completedScript.stages[2].human_approved = true;
   api.setState(completedScript, null);
   api.render();
-  assert.doesNotMatch(elements.app.textContent, /Proposal complete|Copy proposal prompt|\/openmontage-video-setup/, "advanced script retained an earlier proposal panel");
+  assert.doesNotMatch(elements.app.textContent, /Proposal complete|Copy proposal prompt|\/openmontage-video-(?:setup|production)/, "advanced script retained an earlier proposal panel");
 
   const receiptlessProposal = structuredClone(researchOnly);
   receiptlessProposal.stages[1].status = "completed";

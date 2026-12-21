@@ -53,8 +53,7 @@ def test_openmontage_studio_instructions_exclude_translation_workflows() -> None
         "docs/adr/0003-prepare-narration-in-backlot.md",
         "docs/adr/0004-studio-approval-and-canonical-projections.md",
         "GLOSSARY.md",
-        ".kilo/skills/openmontage-video-setup/SKILL.md",
-        ".kilo/skills/openmontage-video-production/SKILL.md",
+        ".kilo/skills/openmontage-video/SKILL.md",
         ".kilo/skills/openmontage-provider-routes/SKILL.md",
     ]
     missing_parent_files = [path for path in relative_files if not (parent_root / path).is_file()]
@@ -116,8 +115,6 @@ def test_openmontage_workflow_instructions_exclude_text_generation_routes() -> N
         parent_root / ".kilo" / "skills" / skill / "SKILL.md"
         for skill in (
             "openmontage-video",
-            "openmontage-video-setup",
-            "openmontage-video-production",
             "openmontage-provider-routes",
         )
     ]
