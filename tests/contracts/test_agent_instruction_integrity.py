@@ -40,9 +40,11 @@ def test_openmontage_unified_workflow_defers_language_to_explicit_production_nee
     text = skill_path.read_text(encoding="utf-8")
     assert "monolingual source script" in text
     assert "Ask only for missing information" in text
-    assert "Should the video use your generated voice, or should I plan it without narration?" in text
+    assert "Narration is optional" in text
+    assert "ASR/transcription is optional in simple mode" in text
     assert "Target or translation language" not in text
-    assert "Narration has quality checks, not a workflow approval gate" in text
+    assert "every stage has `human_approval_default: false`" in text
+    assert "Advanced Studio mode (explicit opt-in)" in text
 
 
 def test_openmontage_studio_instructions_exclude_translation_workflows() -> None:

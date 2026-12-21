@@ -264,7 +264,7 @@ def _validate_artifacts_for_stage(
     # approval is pending, then requires it for approved packets. A proposal
     # checkpoint can only complete after the human approval gate, so keep the
     # checkpoint state and the embedded approval decision in sync as well.
-    if stage == "proposal" and status == "completed" and pipeline_type != "openmontage-studio":
+    if stage == "proposal" and status == "completed" and pipeline_type not in {"openmontage-studio", "openmontage-simple"}:
         proposal = artifacts.get("proposal_packet")
         approval = proposal.get("approval") if isinstance(proposal, dict) else None
         approval_status = approval.get("status") if isinstance(approval, dict) else None

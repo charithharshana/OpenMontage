@@ -113,7 +113,7 @@ class ExportBundle(BaseTool):
             },
             "studio_project_dir": {
                 "type": "string",
-                "description": "Studio project directory; when supplied, export requires the current Compose finished-video receipt.",
+                "description": "Project directory; Studio export requires its Compose receipt and simple export requires its passing final review.",
             },
             "compose_approval_receipt_id": {
                 "type": "string",
@@ -173,37 +173,68 @@ class ExportBundle(BaseTool):
         receipt_id = inputs.get("compose_approval_receipt_id")
         try:
             from backlot.studio import StudioError, verify_compose_export_authorization
-            from lib.checkpoint import read_checkpoint
             from lib.paths import PROJECTS_DIR
             explicit_project = inputs.get("studio_project_dir")
             project_dir = Path(explicit_project).expanduser().resolve() if explicit_project else None
+            video_resolved = video_path.resolve()
+            discovered_project = None
+            projects_root = PROJECTS_DIR.resolve()
+            try:
+                video_resolved.relative_to(projects_root)
+            except ValueError:
+                video_in_projects_root = False
+            else:
+                video_in_projects_root = True
+            for parent in (video_resolved.parent, *video_resolved.parents):
+                try:
+                    relative = parent.relative_to(projects_root)
+                except ValueError:
+                    continue
+                if not relative.parts:
+                    continue
+                candidate = projects_root / relative.parts[0]
+                marker_path = candidate / "project.json"
+                if not marker_path.exists():
+                    continue
+                try:
+                    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError):
+                    if video_in_projects_root:
+                        return ToolResult(success=False, error="the source project marker could not be validated")
+                    continue
+                if not isinstance(marker, dict):
+                    if video_in_projects_root:
+                        return ToolResult(success=False, error="the source project marker identity is invalid")
+                    continue
+                if marker.get("pipeline_type") in {"openmontage-studio", "openmontage-simple"}:
+                    if marker.get("project_id") != candidate.name:
+                        return ToolResult(success=False, error="the source project marker identity is invalid")
+                    discovered_project = candidate
+                    break
             if project_dir is None:
-                video_resolved = video_path.resolve()
-                for parent in (video_resolved.parent, *video_resolved.parents):
-                    try:
-                        relative = parent.relative_to(PROJECTS_DIR.resolve())
-                    except ValueError:
-                        continue
-                    if not relative.parts:
-                        continue
-                    candidate = PROJECTS_DIR / relative.parts[0]
-                    try:
-                        checkpoint = read_checkpoint(PROJECTS_DIR, candidate.name, "compose")
-                    except (OSError, ValueError, TypeError):
-                        continue
-                    if isinstance(checkpoint, dict) and checkpoint.get("pipeline_type") == "openmontage-studio":
-                        project_dir = candidate
-                        break
+                project_dir = discovered_project
+            else:
+                try:
+                    video_resolved.relative_to(project_dir)
+                except ValueError:
+                    return ToolResult(success=False, error="the selected project must contain the source video")
+                if discovered_project is not None and project_dir != discovered_project.resolve():
+                    return ToolResult(success=False, error="the selected project does not contain the source video")
             if project_dir is None and (explicit_project or receipt_id):
-                return ToolResult(success=False, error="a valid Studio project and current Compose approval receipt are required")
+                return ToolResult(success=False, error="a valid project and its required Compose export authorization are required")
             if project_dir is not None:
                 authorization = verify_compose_export_authorization(project_dir, str(video_path), receipt_id)
+                if authorization.get("pipeline_type") == "openmontage-simple":
+                    try:
+                        project_dir.relative_to(PROJECTS_DIR.resolve())
+                    except ValueError:
+                        return ToolResult(success=False, error="a simple project must be under the configured project root")
                 if not authorization.get("required"):
-                    return ToolResult(success=False, error="the selected project is not an OpenMontage Studio project")
+                    return ToolResult(success=False, error="the selected project does not support verified local export")
         except StudioError as exc:
             return ToolResult(success=False, error=exc.detail)
         except (OSError, TypeError, ValueError):
-            return ToolResult(success=False, error="the Studio project and Compose approval receipt could not be validated")
+            return ToolResult(success=False, error="the project and Compose export authorization could not be validated")
 
         title = inputs["title"]
         project_name = inputs.get("project_name") or self._infer_project_name(video_path)
@@ -213,7 +244,7 @@ class ExportBundle(BaseTool):
             import hashlib
             source_sha256 = hashlib.sha256(video_path.read_bytes()).hexdigest()
             if source_sha256 != authorization["source"]["sha256"]:
-                return ToolResult(success=False, error="source video changed after Compose approval")
+                return ToolResult(success=False, error="source video changed after Compose review")
 
         # Explicitly-provided optional assets must exist — silently dropping them
         # would ship a publish package missing part of an approved deliverable.
@@ -227,13 +258,26 @@ class ExportBundle(BaseTool):
             if inputs.get("export_dir")
             else self._default_export_dir(video_path, project_name)
         )
+        if authorization and authorization.get("pipeline_type") == "openmontage-simple":
+            try:
+                export_root.resolve().relative_to(project_dir.resolve())
+            except (OSError, ValueError):
+                return ToolResult(success=False, error="simple project export must stay inside the project directory")
+            if export_root.is_symlink():
+                return ToolResult(success=False, error="simple project export root must not be a symbolic link")
 
         video_dir = export_root / "video"
         meta_dir = export_root / "metadata"
         thumb_dir = export_root / "thumbnails"
-        export_root_preexisting = export_root.exists()
-        for d in (video_dir, meta_dir, thumb_dir):
+        created_dirs: list[Path] = []
+        for d in (export_root, video_dir, meta_dir, thumb_dir):
+            if not d.exists():
+                created_dirs.append(d)
             d.mkdir(parents=True, exist_ok=True)
+        if authorization and authorization.get("pipeline_type") == "openmontage-simple":
+            for directory in (export_root, video_dir, meta_dir, thumb_dir):
+                if directory.is_symlink():
+                    return ToolResult(success=False, error="simple project export directories must not be symbolic links")
 
         files_written: list[str] = []
         previous_files: dict[str, Optional[bytes]] = {}
@@ -262,8 +306,11 @@ class ExportBundle(BaseTool):
                         path.write_bytes(previous)
                 except OSError:
                     pass
-            if not export_root_preexisting:
-                shutil.rmtree(export_root, ignore_errors=True)
+            for directory in sorted(set(created_dirs), key=lambda path: len(path.parts), reverse=True):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
             return ToolResult(success=False, error=message)
 
         # Video
@@ -358,10 +405,13 @@ class ExportBundle(BaseTool):
         publish_log = {"version": "1.0", "entries": [entry]}
         if authorization and authorization.get("required"):
             publish_log["metadata"] = {
-                "compose_approval_receipt_id": authorization["receipt_id"],
                 "finished_video": authorization["finished_video"],
                 "source_verified_at": authorization["source"]["verified_at"],
             }
+            if authorization.get("receipt_id"):
+                publish_log["metadata"]["compose_approval_receipt_id"] = authorization["receipt_id"]
+            else:
+                publish_log["metadata"]["authorization"] = "simple_final_review"
 
         # Validate against the canonical schema so a bad entry fails here, not at checkpoint.
         try:

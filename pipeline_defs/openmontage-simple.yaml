@@ -1,0 +1,240 @@
+name: openmontage-simple
+version: "1.0"
+description: >
+  Local end-to-end video production with automatic project creation and resume,
+  optional narration, no Studio approval receipts, and verified local export.
+category: custom
+stability: beta
+
+default_checkpoint_policy: guided
+
+reference_input:
+  supported: false
+
+extensions:
+  custom_scripts: true
+  custom_playbooks: true
+  custom_skills: true
+  custom_tools: false
+
+required_skills:
+  - pipelines/openmontage-simple/research-director
+  - pipelines/openmontage-simple/proposal-director
+  - pipelines/openmontage-simple/script-director
+  - pipelines/openmontage-simple/scene-director
+  - pipelines/openmontage-simple/asset-director
+  - pipelines/openmontage-simple/edit-director
+  - pipelines/openmontage-simple/compose-director
+  - pipelines/openmontage-simple/publish-director
+  - pipelines/openmontage-simple/executive-producer
+  - meta/reviewer
+  - meta/checkpoint-protocol
+
+orchestration:
+  mode: executive-producer
+  skill: pipelines/openmontage-simple/executive-producer
+  budget_default_usd: 2.00
+  max_revisions_per_stage: 3
+  max_send_backs: 3
+  max_wall_time_minutes: 45
+
+compatible_playbooks:
+  recommended:
+    - clean-professional
+    - premium-minimalist
+  also_works:
+    - flat-motion-graphics
+    - minimalist-diagram
+  custom_allowed: true
+
+metadata:
+  workflow: local-simple
+  delivery: local_export_only
+  document_store: canonical_json
+  narration: optional_asset
+  asr: optional
+  approval_receipts: not_required
+  continuation: not_required
+  standing_generation_authorization: openmotion-paid-ai33-a6-2026-12-20
+
+stages:
+  - name: research
+    skill: pipelines/openmontage-simple/research-director
+    produces:
+      - research_brief
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Reuse supplied research and inspect supplied media before creating replacements
+      - Facts and sources are recorded honestly
+    success_criteria:
+      - Schema-valid research_brief
+      - Completed automatically after self-review
+
+  - name: proposal
+    skill: pipelines/openmontage-simple/proposal-director
+    required_artifacts_in:
+      - research_brief
+    produces:
+      - proposal_packet
+      - decision_log
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Select an available render runtime without silently substituting another
+      - Record narration as optional and music as selected or none
+      - Proposal approval.status remains pending; it is not an approval gate
+    success_criteria:
+      - Schema-valid proposal_packet and decision_log
+      - Completed automatically after self-review
+
+  - name: script
+    skill: pipelines/openmontage-simple/script-director
+    required_artifacts_in:
+      - proposal_packet
+    optional_artifacts_in:
+      - research_brief
+    produces:
+      - script
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Reuse a valid supplied script
+      - Source text, sections, and timings are coherent
+    success_criteria:
+      - Schema-valid script
+      - Completed automatically without a Studio receipt
+
+  - name: scene_plan
+    skill: pipelines/openmontage-simple/scene-director
+    required_artifacts_in:
+      - script
+    optional_artifacts_in:
+      - proposal_packet
+      - narration_lines
+    produces:
+      - scene_plan
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Cover the source duration without gaps
+      - Declare only feasible required assets
+    success_criteria:
+      - Schema-valid scene_plan
+      - Completed automatically after self-review
+
+  - name: assets
+    skill: pipelines/openmontage-simple/asset-director
+    required_artifacts_in:
+      - scene_plan
+    optional_artifacts_in:
+      - proposal_packet
+      - script
+      - narration_lines
+    optional_tools:
+      - image_selector
+      - video_selector
+      - music_gen
+      - frame_sampler
+      - tts_selector
+      - transcriber
+    tools_available:
+      - image_selector
+      - video_selector
+      - music_gen
+      - frame_sampler
+      - tts_selector
+      - transcriber
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Reuse supplied media and record provenance, rights, paths, and digests
+      - Narration is optional; unavailable narration or ASR is reported and skipped
+      - Never retry an ambiguous paid outcome automatically
+    success_criteria:
+      - Schema-valid asset_manifest with every required non-optional asset present
+      - Optional narration never blocks source-only export
+
+  - name: edit
+    skill: pipelines/openmontage-simple/edit-director
+    required_artifacts_in:
+      - scene_plan
+      - asset_manifest
+    optional_artifacts_in:
+      - script
+      - narration_lines
+    produces:
+      - edit_decisions
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Every cut references a validated asset
+      - Carry the selected render runtime unchanged
+      - Build a gap-free timeline using available audio
+    success_criteria:
+      - Schema-valid edit_decisions
+      - Completed automatically after self-review
+
+  - name: compose
+    skill: pipelines/openmontage-simple/compose-director
+    required_artifacts_in:
+      - edit_decisions
+      - asset_manifest
+    optional_artifacts_in:
+      - scene_plan
+      - narration_lines
+    produces:
+      - render_report
+      - final_review
+    required_tools:
+      - video_compose
+    optional_tools:
+      - audio_mixer
+      - video_stitch
+      - subtitle_gen
+    tools_available:
+      - video_compose
+      - audio_mixer
+      - video_stitch
+      - subtitle_gen
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Probe and inspect the actual rendered file
+      - final_review passes only with truthful technical and visual evidence
+      - No human playback, Studio receipt, or continuation is required
+    success_criteria:
+      - Schema-valid render_report and passing final_review
+      - Exact output path and sha256 identify the render
+      - Compose checkpoint completes automatically
+
+  - name: publish
+    skill: pipelines/openmontage-simple/publish-director
+    required_artifacts_in:
+      - render_report
+      - final_review
+    optional_artifacts_in:
+      - proposal_packet
+      - edit_decisions
+    produces:
+      - publish_log
+    tools_available:
+      - export_bundle
+      - subtitle_gen
+    optional_tools:
+      - subtitle_gen
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Export the exact finally reviewed render, not a re-render
+      - Verify source/export digests and probe the exported media
+      - Delivery stays local
+    success_criteria:
+      - Schema-valid publish_log with status exported
+      - Export file exists and passes media validation
+      - Simple export verifies the completed Compose checkpoint and final_review instead of a Studio receipt

@@ -3127,7 +3127,7 @@ def _finished_video_record(project_dir: Path) -> dict:
     if not isinstance(render, dict) or not isinstance(final, dict):
         raise StudioError(409, "compose must include its render report and final review")
     if final.get("status") != "pass":
-        raise StudioError(409, "the final review must pass before human finished-video review")
+        raise StudioError(409, "the final review must pass before finished-video export")
     video = _project_relative_file(project_dir, final.get("output_path"))
     actual = _file_sha256(video)
     declared = final.get("output_sha256")
@@ -3189,7 +3189,47 @@ def verify_compose_export_authorization(project_dir: Path, video_path: str, rece
     project_dir = Path(project_dir)
     checkpoint = _load_checkpoint_file(project_dir, "compose")
     if not isinstance(checkpoint, dict):
-        raise StudioError(409, "an OpenMontage Studio Compose checkpoint is required before local export")
+        raise StudioError(409, "a Compose checkpoint is required before local export")
+    if checkpoint.get("pipeline_type") == "openmontage-simple":
+        from lib.checkpoint import CheckpointValidationError, validate_checkpoint
+
+        try:
+            validate_checkpoint(checkpoint)
+        except CheckpointValidationError as exc:
+            raise StudioError(409, f"the simple Compose checkpoint is invalid: {exc}") from exc
+        if receipt_id is not None:
+            raise StudioError(409, "simple local export uses its final review, not a Compose approval receipt")
+        if (
+            checkpoint.get("status") != "completed"
+            or checkpoint.get("human_approval_required") is not False
+            or checkpoint.get("human_approved") is not False
+        ):
+            raise StudioError(409, "the simple Compose stage must complete without approval before local export")
+        metadata = checkpoint.get("metadata") if isinstance(checkpoint.get("metadata"), dict) else {}
+        if metadata.get("stale") is True:
+            raise StudioError(409, "the simple Compose review is stale; render and review the video again")
+        artifacts = checkpoint.get("artifacts") if isinstance(checkpoint.get("artifacts"), dict) else {}
+        for name in ("render_report", "final_review"):
+            inline = artifacts.get(name)
+            if not isinstance(inline, dict):
+                raise StudioError(409, f"the simple Compose checkpoint must include {name}")
+            standalone = _load_json_limited(project_dir / "artifacts" / f"{name}.json", MAX_ARTIFACT_PREVIEW_BYTES)
+            if not isinstance(standalone, dict):
+                raise StudioError(409, f"the standalone {name} is missing or invalid")
+            if _canonical_json_digest(standalone) != _canonical_json_digest(inline):
+                raise StudioError(409, f"the standalone {name} differs from the completed Compose checkpoint")
+        expected = _finished_video_record(project_dir)
+        video = _project_relative_file(project_dir, video_path)
+        if video.relative_to(project_dir.resolve()).as_posix() != expected["path"]:
+            raise StudioError(409, "local export must use the exact finally reviewed video")
+        verification = verify_reviewed_export_digest(project_dir, str(video), expected["sha256"])
+        return {
+            "required": True,
+            "pipeline_type": "openmontage-simple",
+            "stage": "compose",
+            "finished_video": expected,
+            "source": verification,
+        }
     if checkpoint.get("pipeline_type") != "openmontage-studio":
         return {"required": False}
     receipt = _latest_approval_receipt(project_dir, "compose")
@@ -3204,6 +3244,7 @@ def verify_compose_export_authorization(project_dir: Path, video_path: str, rece
     verification = verify_reviewed_export_digest(project_dir, str(video), expected["sha256"])
     return {
         "required": True,
+        "pipeline_type": "openmontage-studio",
         "receipt_id": (receipt or {}).get("receipt_id"),
         "stage": "compose",
         "finished_video": expected,

@@ -1,6 +1,7 @@
 """Backlot CLI.
 
     python -m backlot open [project-id]   # start server if needed, open browser
+    python -m backlot simple <project-id> [title] # create/resume without Studio or a server
     python -m backlot studio <project-id> # open the updated Studio for a project
     python -m backlot doctor [--port N]   # inspect listeners and builds; change nothing
     python -m backlot serve [--port N]    # run the server in the foreground
@@ -870,6 +871,72 @@ def _launch_details() -> tuple[str, tuple[int, ...], str] | None:
     return scope, ports, build_id
 
 
+def _simple_project(project_id: str, title: str | None = None) -> tuple[Path, dict | None, str | None]:
+    from lib.checkpoint import CheckpointValidationError, get_next_stage, init_project
+
+    if not _valid_studio_project_id(project_id):
+        raise CheckpointValidationError("invalid project id; use only URL-safe letters, numbers, '.', '_', '~', and '-'")
+    root = PROJECTS_DIR
+    if root.is_symlink():
+        raise CheckpointValidationError("project root must not be a symbolic link")
+    root = root.resolve()
+    project_dir = root / project_id
+    if project_dir.is_symlink():
+        raise CheckpointValidationError("project directory must not be a symbolic link")
+    marker_path = project_dir / "project.json"
+    if marker_path.is_symlink():
+        raise CheckpointValidationError("project marker must not be a symbolic link")
+    marker = None
+    if marker_path.exists():
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise CheckpointValidationError("existing project marker could not be read") from exc
+        if not isinstance(marker, dict):
+            raise CheckpointValidationError("existing project marker must be a JSON object")
+        if marker.get("project_id") not in (None, project_id):
+            raise CheckpointValidationError("existing project marker identifies a different project")
+        if marker.get("pipeline_type") not in (None, "openmontage-simple"):
+            raise CheckpointValidationError("project belongs to a different pipeline; simple mode will not change it")
+    for relative in (
+        "artifacts", "assets", "assets/images", "assets/video", "assets/audio",
+        "assets/music", "renders", "exports",
+    ):
+        if (project_dir / relative).is_symlink():
+            raise CheckpointValidationError(f"project path must not be a symbolic link: {relative}")
+    project = init_project(
+        project_id,
+        title=(marker or {}).get("title") or title or project_id,
+        pipeline_type="openmontage-simple",
+        pipeline_dir=root,
+    )
+    (project / "exports").mkdir(exist_ok=True)
+    try:
+        project.resolve().relative_to(root)
+    except (OSError, ValueError) as exc:
+        raise CheckpointValidationError("project directory escapes the project root") from exc
+    try:
+        next_stage = get_next_stage(root, project_id, "openmontage-simple")
+    except (OSError, ValueError, TypeError) as exc:
+        raise CheckpointValidationError(f"existing project checkpoints could not be validated: {exc}") from exc
+    return project, marker, next_stage
+
+
+def cmd_simple(project_id: str, title: str | None = None) -> int:
+    from lib.checkpoint import CheckpointValidationError
+
+    try:
+        project, marker, next_stage = _simple_project(project_id, title)
+    except (CheckpointValidationError, OSError, ValueError) as exc:
+        print(f"backlot: simple project initialization failed: {exc}")
+        return 2 if not _valid_studio_project_id(project_id) else 1
+    state = "resumed" if marker is not None else "created"
+    print(f"{state}: {project}")
+    print("pipeline: openmontage-simple")
+    print(f"next_stage: {next_stage or 'complete'}")
+    return 0
+
+
 def cmd_open(project_id: str | None) -> int:
     if project_id is not None:
         if not _valid_studio_project_id(project_id):
@@ -1159,6 +1226,12 @@ def main(argv: list[str] | None = None) -> int:
     p_open = sub.add_parser("open", help="open the board in the browser (starts server if needed)")
     p_open.add_argument("project_id", nargs="?", default=None)
 
+    p_simple = sub.add_parser(
+        "simple", help="create or resume a local simple project without Studio or a server"
+    )
+    p_simple.add_argument("project_id")
+    p_simple.add_argument("title", nargs="?", default=None)
+
     p_studio = sub.add_parser(
         "studio", help="open the updated Studio for a project (starts a compatible server if needed)"
     )
@@ -1175,6 +1248,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "open":
         return cmd_open(args.project_id)
+    if args.command == "simple":
+        return cmd_simple(args.project_id, args.title)
     if args.command == "studio":
         return cmd_studio(args.project_id)
     if args.command == "doctor":
