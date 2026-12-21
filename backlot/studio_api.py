@@ -894,9 +894,24 @@ async def narration_branch(project_id: str, request: Request) -> dict:
         return await _run(
             studio.select_narration_branch, _project_dir(project_id), branch,
             actor=actor if isinstance(actor, str) else "",
+            expected_script_digest=payload.get("expected_script_digest"),
+            expected_narration_digest=payload.get("expected_narration_digest"),
         )
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
+
+
+@router.post("/{project_id}/narration/complete")
+async def narration_complete(project_id: str, request: Request) -> dict:
+    _guard(request)
+    payload = await _json_body(request, 4096)
+    try:
+        result = await _run(studio.complete_simple_narration, _project_dir(project_id), payload)
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+    from backlot.server import hub
+    hub.publish(project_id)
+    return result
 
 
 @router.post("/{project_id}/narration/prepare")
@@ -1095,11 +1110,11 @@ async def narration_voices(project_id: str, request: Request) -> dict:
     }
 
 
-async def _record_transcript_error(project_dir: Path, line_id: str, take_id: str, exc: Exception) -> dict:
+async def _record_transcript_error(project_dir: Path, line_id: str, take_id: str, exc: Exception, *, expected_digest=None) -> dict:
     detail = str(exc.detail) if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
     detail = (detail.strip() or type(exc).__name__)[:studio.MAX_TRANSCRIPT_ERROR_CHARS]
     try:
-        failed = await _run(studio.save_take_transcript_error, project_dir, line_id, take_id, detail)
+        failed = await _run(studio.save_take_transcript_error, project_dir, line_id, take_id, detail, expected_digest=expected_digest)
     except studio.StudioError as save_exc:
         raise _studio_error(save_exc) from save_exc
     return next(item for item in failed["takes"] if item["take_id"] == take_id)
@@ -1136,12 +1151,16 @@ def _local_take_transcript(inputs: dict) -> dict:
     return outcome.data or {}
 
 
-async def _transcribe_take(project_dir: Path, line_id: str, take_id: str, language: str | None) -> dict:
+async def _transcribe_take(project_dir: Path, line_id: str, take_id: str, language: str | None, *, expected_digest=None) -> dict:
     """Transcribe one existing take locally; failure never discards its audio."""
     if studio._source_only_narration_selected(project_dir):
         raise HTTPException(status_code=409, detail="production narration is not selected for this source-only film")
     line_id = studio._require_line_id(line_id)
     take_id = studio._require_id(take_id, "take id")
+    try:
+        await _run(studio._validate_simple_take_access, project_dir, line_id, take_id, expected_digest)
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
     with studio._LOCK:
         index = studio._load_line_index(project_dir, line_id)
         take = next((item for item in index["takes"] if item.get("take_id") == take_id), None)
@@ -1173,7 +1192,7 @@ async def _transcribe_take(project_dir: Path, line_id: str, take_id: str, langua
     if await _run(studio._file_sha256, take_path) != digest:
         raise HTTPException(status_code=409, detail="take changed during transcription")
     try:
-        await _run(studio.save_take_transcript, project_dir, line_id, take_id, transcript)
+        await _run(studio.save_take_transcript, project_dir, line_id, take_id, transcript, expected_digest=expected_digest)
         aggregate = await _run(studio.get_narration, project_dir)
         aggregate["transcript_take"] = {"line_id": line_id, "take_id": take_id, "transcript": transcript}
         return aggregate
@@ -1195,7 +1214,45 @@ async def narration_takes(project_id: str, line_id: str, request: Request) -> di
 async def narration_take_upload(project_id: str, line_id: str, request: Request) -> dict:
     _guard(request)
     project_dir = _project_dir(project_id)
-    raise HTTPException(status_code=405, detail="Narration takes are generated through the approved AI33 voice batch")
+    if not studio._simple_project(project_dir):
+        raise HTTPException(status_code=405, detail="Narration takes are generated through the approved AI33 voice batch")
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > studio.MAX_AUDIO_BYTES:
+                raise HTTPException(status_code=413, detail="audio is too large")
+            if int(declared) <= 0:
+                raise HTTPException(status_code=422, detail="audio body is empty")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="invalid content-length") from None
+    chunks = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > studio.MAX_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="audio is too large")
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data:
+        raise HTTPException(status_code=422, detail="audio body is empty")
+    try:
+        result = await _run(
+            studio.save_recorded_take,
+            project_dir,
+            line_id,
+            data,
+            request.headers.get("content-type") or "",
+            expected_digest=request.headers.get("x-narration-digest"),
+            duration_seconds=request.headers.get("x-take-duration-seconds"),
+            label=request.headers.get("x-take-label") or "Browser recording",
+            language=request.headers.get("x-take-language") or "",
+            expected_sha256=request.headers.get("x-take-sha256"),
+        )
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+    from backlot.server import hub
+    hub.publish(project_id)
+    return result
 
 
 @router.post("/{project_id}/narration/{line_id}/takes/{take_id}/select")
@@ -1205,8 +1262,28 @@ async def narration_take_select(project_id: str, line_id: str, take_id: str, req
     try:
         index = await _run(studio.list_line_takes, project_dir, line_id)
         take = next((item for item in index.get("takes", []) if item.get("take_id") == take_id), None)
-        if not take or take.get("kind") != "synthetic" or take.get("provenance", {}).get("provider") != "ai33":
-            raise HTTPException(status_code=409, detail="Only AI33 clone-voice takes can be selected for this narration workflow")
+        if not take:
+            raise HTTPException(status_code=404, detail="unknown take")
+        simple = studio._simple_project(project_dir)
+        synthetic = take.get("kind") == "synthetic" and take.get("provenance", {}).get("provider") == "ai33"
+        recorded = simple and take.get("kind") == "recorded" and take.get("provenance", {}).get("provider") == "local_recording"
+        if not synthetic and not recorded:
+            raise HTTPException(status_code=409, detail="Only validated AI33 or simple-project recorded takes can be selected")
+        if recorded:
+            payload = await _json_body(request, 4096)
+            expected = payload.get("expected_digest")
+            current = await _run(studio.get_narration, project_dir)
+            if not isinstance(expected, str) or expected != current.get("artifact_digest"):
+                raise HTTPException(status_code=409, detail="narration revision changed; reload before selecting this take")
+            if take.get("provenance", {}).get("narration_digest") != expected:
+                raise HTTPException(status_code=409, detail="recorded take belongs to a different narration revision")
+            take_path = (project_dir / str(take.get("media_path") or "")).resolve()
+            try:
+                take_path.relative_to(project_dir.resolve())
+            except ValueError:
+                raise HTTPException(status_code=409, detail="take path is invalid") from None
+            if not take_path.is_file() or await _run(studio._file_sha256, take_path) != take.get("sha256"):
+                raise HTTPException(status_code=409, detail="recorded take is missing or changed")
         return await _run(studio.select_take, project_dir, line_id, take_id)
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
@@ -1220,13 +1297,15 @@ async def narration_take_transcribe(project_id: str, line_id: str, take_id: str,
     project_dir = _project_dir(project_id)
     line_id = studio._require_line_id(line_id)
     take_id = studio._require_id(take_id, "take id")
+    expected_digest = payload.get("expected_digest")
     try:
         return await _transcribe_take(project_dir, line_id, take_id,
-                                      payload.get("language") if isinstance(payload, dict) else None)
+                                      payload.get("language") if isinstance(payload, dict) else None,
+                                      expected_digest=expected_digest)
     except HTTPException as exc:
         if exc.status_code in {404, 409}:
             raise
-        await _record_transcript_error(project_dir, line_id, take_id, exc)
+        await _record_transcript_error(project_dir, line_id, take_id, exc, expected_digest=expected_digest)
         raise
 
 
@@ -1248,6 +1327,7 @@ async def narration_take_review(project_id: str, line_id: str, take_id: str, req
         return await _run(
             studio.review_take_transcript, project_dir, line_id, take_id,
             reviewed=reviewed, actor=actor if isinstance(actor, str) else "",
+            expected_digest=payload.get("expected_digest"),
         )
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
@@ -1257,8 +1337,9 @@ async def narration_take_review(project_id: str, line_id: str, take_id: str, req
 async def narration_take_delete(project_id: str, line_id: str, take_id: str, request: Request) -> dict:
     _guard(request)
     project_dir = _project_dir(project_id)
+    payload = await _json_body(request, 4096) if int(request.headers.get("content-length") or 0) > 0 else {}
     try:
-        return await _run(studio.delete_take, project_dir, line_id, take_id)
+        return await _run(studio.delete_take, project_dir, line_id, take_id, expected_digest=payload.get("expected_digest"))
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
 

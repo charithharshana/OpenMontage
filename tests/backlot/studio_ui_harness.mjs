@@ -175,9 +175,10 @@ class Node {
   }
 }
 
-const ids = ["view", "tabs", "crumbs", "projectTabs", "studioTitle", "projectIdLabel", "studioHeaderChips", "studioHeaderStatus", "savedBadge", "savedText", "modal"];
+const ids = ["studio", "view", "tabs", "crumbs", "projectTabs", "studioTitle", "projectIdLabel", "studioHeaderChips", "studioHeaderStatus", "savedBadge", "savedText", "modal"];
 const elements = Object.fromEntries(ids.map((id) => [id, new Node("div")]));
 for (const [id, node] of Object.entries(elements)) { node.id = id; node.setAttribute("id", id); }
+elements.studio.className = "wrap studio-wrap";
 const token = new Node("meta");
 token.setAttribute("content", "test-token");
 const document = {
@@ -355,8 +356,8 @@ const studioCSS = fs.readFileSync(path.join(root, "backlot/ui/studio.css"), "utf
 const libSource = fs.readFileSync(path.join(root, "backlot/ui/lib.js"), "utf8").replace(/export\s+/g, "");
 const studioSource = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
   .replace(/import \{[^}]+\} from "\/ui\/lib\.js";/, "");
-vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, closeNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, confirmNarrationVoiceConsent, cancelNarrationVoiceConsent, saveNarration, translateProductionNarration, confirmNarrationTranslation, cancelNarrationTranslation, loadNarrationTranslationModels, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, refreshAggregate, setDocDirty: (value) => { docDirty = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, legacyStatusView, legacyStatusHash, setupSection, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, selectedNarrationTranslationModel, narrationTranslationModels, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationTranslationConsent, narrationTranslationStatus, narrationTranslationError, narrationVoiceSaving, narrationVoiceConsent, narrationVoicePlanBusy, narrationVoiceError, narrationStudioOpen, narrationBodyOverflow, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
-await new Promise((resolve) => setImmediate(resolve));
+vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, closeNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, confirmNarrationVoiceConsent, cancelNarrationVoiceConsent, saveNarration, translateProductionNarration, confirmNarrationTranslation, cancelNarrationTranslation, loadNarrationTranslationModels, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, refreshAggregate, setDocDirty: (value) => { docDirty = value; }, preferredInitialDocuments, getState: () => ({ snapshot, boardState, activeDoc, activeDocId, docDraft, docDirty, tab, legacyStatusView, legacyStatusHash, setupSection, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, selectedNarrationTranslationModel, narrationTranslationModels, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationTranslationConsent, narrationTranslationStatus, narrationTranslationError, narrationVoiceSaving, narrationVoiceConsent, narrationVoicePlanBusy, narrationVoiceError, narrationStudioOpen, narrationBodyOverflow, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
+for (let index = 0; index < 8; index += 1) await new Promise((resolve) => setImmediate(resolve));
 
 const api = context.__studioTest;
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -380,6 +381,37 @@ const cssRule = (selector, scope = studioCSS) => {
   assert(match, `Missing CSS rule for ${selector}`);
   return match[1];
 };
+assert(api.getState().tab === "documents", "Initial Studio load did not select Documents");
+assert(api.getState().activeDocId === "script", "Initial Documents load did not open the current Script stage");
+assert(elements.view.querySelector('.studio-doc-editor[data-document-id="script"] .studio-doc-source'), "Initial Documents load left a blank editor");
+assert(requests.some((request) => String(request.url).endsWith("/documents/script?version=1")), "Initial current-stage document was not fetched at its available version");
+assert(elements.studio.classList.contains("documents-active"), "Documents root state is missing");
+const desktopDocumentsCSS = studioCSS.match(/@media \(min-width: 901px\)\s*\{([\s\S]*?)\n\}/);
+assert(desktopDocumentsCSS, "Desktop Documents layout is missing");
+const desktopWrapRule = cssRule(".studio-wrap.documents-active.wrap", desktopDocumentsCSS[1]);
+assert(/width:\s*95vw/.test(desktopWrapRule) && /max-width:\s*95vw/.test(desktopWrapRule), "Documents does not use 95% desktop viewport width");
+assert(/height:\s*100dvh/.test(desktopWrapRule) && /display:\s*flex/.test(desktopWrapRule), "Documents does not maximize desktop viewport height");
+const desktopGridRule = cssRule(".studio-wrap.documents-active .studio-docgrid", desktopDocumentsCSS[1]);
+assert(/minmax\(200px,\s*240px\) minmax\(0,\s*1fr\)/.test(desktopGridRule) && /align-items:\s*stretch/.test(desktopGridRule), "Documents side and editor panes do not share desktop height");
+assert(cssRule(".studio-wrap.documents-active .studio-docside", desktopDocumentsCSS[1]).includes("overflow-y: auto"), "Documents document list cannot scroll independently");
+assert(!/@media \(min-width: 901px\)[\s\S]*\.studio-wrap(?![.\w-])/.test(studioCSS), "Desktop Documents sizing leaks into other Studio tabs");
+{
+  const currentSnapshot = api.getState().snapshot;
+  const originalProgress = currentSnapshot.progress;
+  const originalDocuments = currentSnapshot.documents;
+  currentSnapshot.progress = { ...originalProgress, active_stage: "proposal", awaiting_human_stage: "script" };
+  currentSnapshot.documents = [
+    { doc_id: "script", title: "Source Script", kind: "script", latest_version: 1 },
+    { doc_id: "proposal", title: "Proposal", kind: "proposal", canonical_stage: "proposal", latest_version: 2 },
+  ];
+  assert(api.preferredInitialDocuments()[0].doc_id === "proposal", "active_stage did not take preference over awaiting_human_stage");
+  currentSnapshot.progress = { ...originalProgress, active_stage: null, awaiting_human_stage: "proposal" };
+  assert(api.preferredInitialDocuments()[0].doc_id === "proposal", "awaiting_human_stage fallback did not open its available document");
+  currentSnapshot.progress = { ...originalProgress, active_stage: "narration_lines", awaiting_human_stage: null };
+  assert(api.preferredInitialDocuments()[0].doc_id === "script", "document-less narration_lines did not fall back to Source Script");
+  currentSnapshot.progress = originalProgress;
+  currentSnapshot.documents = originalDocuments;
+}
 const narrationPopupClass = { controls: "narration-studio-controls", review: "narration-review", settings: "narration-utility" };
 const narrationPopup = (name) => elements.modal.querySelector(`#narration-popup-${name}`);
 const narrationPanelButton = (name) => elements.modal.querySelector(`[data-narration-panel="${name}"]`);
@@ -585,6 +617,10 @@ await api.openNarrationStudio();
 await new Promise((resolve) => setImmediate(resolve));
 const workbenchState = api.getState();
 assert(workbenchState.narrationAudioLanguage === "source", "Production workbench did not default to source audio after reading preview");
+assert(!elements.modal.querySelector("[data-simple-recording-panel]"), "advanced workbench exposed simple recording/import");
+assert(!elements.modal.querySelector("[data-simple-narration-workflow]"), "advanced workbench exposed simple Done/Skip controls");
+assert(!elements.modal.querySelector("[data-open-script-narration]"), "advanced Script exposed simple launcher");
+assert(elements.modal.textContent.includes("No microphone recording or upload"), "advanced AI33 recording boundary copy changed");
 const audioLanguage = elements.modal.querySelectorAll("select").find((node) => node.getAttribute("aria-label") === "Production narration audio language");
 assert(audioLanguage && audioLanguage.value === "source", "Production audio-language selector is not explicitly source");
 const productionLanguage = elements.modal.querySelectorAll("select").find((node) => node.getAttribute("aria-label") === "Target language");
@@ -1233,4 +1269,4 @@ assert(approvalUpdated, "approval receipt and export media changes did not inval
 assert(api.getState().snapshot.stages.find((stage) => stage.name === "compose")?.approval_receipt?.receipt_id === "d".repeat(64), "safe refresh did not apply the new Compose receipt");
 assert(api.getState().snapshot.stages.find((stage) => stage.name === "publish")?.artifacts?.[0]?.export_media?.[0]?.path === "exports/film/video/output.mp4", "safe refresh did not apply new export media");
 
-console.log(JSON.stringify({ ok: true, focusedDirtyEditorProtected: true, safeProgressRefresh: true, approvalAndExportRefresh: Boolean(composeRefresh && exportRefresh), requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, progressWithoutWorkflowTab: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, browserNodeListTranslationConsent: true, nativePopupChrome: true, popupOpenClose: true, sharedTranslationStateMovement: true, popupTranslationBusyComplete: true, directLineConsentOpensSettings: true, cancellationStaysInPopup: true, exactAsrHighlight: true, rowPlayPauseAndConsentIsolation: true, toolbarToggleAndLineBoundaries: true, activeLineHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, generatedTakeWithoutTranscriptPlayable: true, unselectedExistingTakeFallback: true, consentIsolation: true, conciseDecisionErrors: true, repeatSubmissionGuard: true, nonStudioDecisionsPreserved: true, sourceOnlyOrphanGuard: true }));
+console.log(JSON.stringify({ ok: true, currentStageInitialDocument: true, desktopDocuments95Width: true, focusedDirtyEditorProtected: true, safeProgressRefresh: true, approvalAndExportRefresh: Boolean(composeRefresh && exportRefresh), requests: requests.length, stages: 10, documentEditor: true, conflictSafeSave: true, ephemeralReadingPreview: true, progressWithoutWorkflowTab: true, productionAudioDefaultsToSource: true, bilingualLineTable: true, browserNodeListTranslationConsent: true, nativePopupChrome: true, popupOpenClose: true, sharedTranslationStateMovement: true, popupTranslationBusyComplete: true, directLineConsentOpensSettings: true, cancellationStaysInPopup: true, exactAsrHighlight: true, rowPlayPauseAndConsentIsolation: true, toolbarToggleAndLineBoundaries: true, activeLineHighlight: true, transportAndSeek: true, attentionSummary: true, takeResponseMerge: true, transcriptReviewPreservesDraft: true, generatedTakeWithoutTranscriptPlayable: true, unselectedExistingTakeFallback: true, consentIsolation: true, conciseDecisionErrors: true, repeatSubmissionGuard: true, nonStudioDecisionsPreserved: true, sourceOnlyOrphanGuard: true }));

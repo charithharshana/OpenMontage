@@ -1,8 +1,9 @@
 name: openmontage-simple
-version: "1.0"
+version: "1.1"
 description: >
   Local end-to-end video production with automatic project creation and resume,
-  optional narration, no Studio approval receipts, and verified local export.
+  an explicit post-Script narration checkpoint, no Studio approval receipts,
+  and verified local export.
 category: custom
 stability: beta
 
@@ -21,6 +22,7 @@ required_skills:
   - pipelines/openmontage-simple/research-director
   - pipelines/openmontage-simple/proposal-director
   - pipelines/openmontage-simple/script-director
+  - pipelines/openmontage-simple/narration-director
   - pipelines/openmontage-simple/scene-director
   - pipelines/openmontage-simple/asset-director
   - pipelines/openmontage-simple/edit-director
@@ -50,11 +52,12 @@ compatible_playbooks:
 metadata:
   workflow: local-simple
   delivery: local_export_only
-  document_store: canonical_json
-  narration: optional_asset
-  asr: optional
+  document_store: derived_read_only_canonical_documents
+  narration: explicit_post_script_checkpoint
+  narration_pause: workflow_only_not_approval
+  asr: required_for_narration_done_optional_when_skipped
   approval_receipts: not_required
-  continuation: not_required
+  continuation: manual_project_id_resume
   standing_generation_authorization: openmotion-paid-ai33-a6-2026-12-20
 
 stages:
@@ -71,6 +74,7 @@ stages:
     success_criteria:
       - Schema-valid research_brief
       - Completed automatically after self-review
+      - Derived read-only research_brief document is visible in Documents
 
   - name: proposal
     skill: pipelines/openmontage-simple/proposal-director
@@ -84,11 +88,12 @@ stages:
     human_approval_default: false
     review_focus:
       - Select an available render runtime without silently substituting another
-      - Record narration as optional and music as selected or none
+      - Defer narration selection to the post-Script checkpoint and record music as selected or none
       - Proposal approval.status remains pending; it is not an approval gate
     success_criteria:
       - Schema-valid proposal_packet and decision_log
       - Completed automatically after self-review
+      - Derived read-only proposal_packet and decision_log documents are visible in Documents
 
   - name: script
     skill: pipelines/openmontage-simple/script-director
@@ -107,6 +112,38 @@ stages:
     success_criteria:
       - Schema-valid script
       - Completed automatically without a Studio receipt
+      - Derived read-only script document is shown in Documents before narration
+
+  - name: narration_lines
+    skill: pipelines/openmontage-simple/narration-director
+    optional: true
+    required_artifacts_in:
+      - script
+    optional_artifacts_in:
+      - proposal_packet
+    produces:
+      - narration_lines
+    tools_available:
+      - tts_selector
+      - transcriber
+    optional_tools:
+      - tts_selector
+      - transcriber
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - Pause after Script for an explicit Done or Skip narration choice; this is a workflow pause, not approval
+      - Keep the source Script monolingual; compare Sinhala production translation separately when explicitly selected
+      - Use browser recording/audio import or an existing validated AI33 clone with digest-bound takes
+      - Review selected audio and require local word-timed transcription plus explicit transcript review for Done
+      - Preview audio in Narration Studio; finished-video playback follows Compose and is not a gate
+      - Done and Skip complete without human approval or a receipt; resume later at scene_plan
+    success_criteria:
+      - Explicit Done validates narration_lines, selected takes, and reviewed word-timed transcripts and completes ungated
+      - Explicit Skip records authorized not_selected; any prepared draft is preserved only as inactive audit data
+      - No Studio approval receipt or automatic continuation is created
+      - Selected narration_lines has a derived read-only Documents projection; Skip omits narration from Documents
+      - Workflow remains paused until the user resumes with /openmontage-video <project-id>
 
   - name: scene_plan
     skill: pipelines/openmontage-simple/scene-director
@@ -126,6 +163,7 @@ stages:
     success_criteria:
       - Schema-valid scene_plan
       - Completed automatically after self-review
+      - Derived read-only scene_plan document is visible in Documents
 
   - name: assets
     skill: pipelines/openmontage-simple/asset-director
@@ -135,29 +173,29 @@ stages:
       - proposal_packet
       - script
       - narration_lines
+    produces:
+      - asset_manifest
     optional_tools:
       - image_selector
       - video_selector
       - music_gen
       - frame_sampler
-      - tts_selector
-      - transcriber
     tools_available:
       - image_selector
       - video_selector
       - music_gen
       - frame_sampler
-      - tts_selector
-      - transcriber
     checkpoint_required: true
     human_approval_default: false
     review_focus:
       - Reuse supplied media and record provenance, rights, paths, and digests
-      - Narration is optional; unavailable narration or ASR is reported and skipped
+      - Materialize only narration resolved at the post-Script checkpoint; never open a replacement narration branch
+      - Explicit Skip preserves the fast source-only path without TTS, recording, or ASR
       - Never retry an ambiguous paid outcome automatically
     success_criteria:
       - Schema-valid asset_manifest with every required non-optional asset present
       - Optional narration never blocks source-only export
+      - Derived read-only asset_manifest document is visible in Documents
 
   - name: edit
     skill: pipelines/openmontage-simple/edit-director
@@ -179,6 +217,7 @@ stages:
     success_criteria:
       - Schema-valid edit_decisions
       - Completed automatically after self-review
+      - Derived read-only edit_decisions document is visible in Documents
 
   - name: compose
     skill: pipelines/openmontage-simple/compose-director
@@ -212,6 +251,7 @@ stages:
       - Schema-valid render_report and passing final_review
       - Exact output path and sha256 identify the render
       - Compose checkpoint completes automatically
+      - Derived read-only render_report and final_review documents are visible in Documents
 
   - name: publish
     skill: pipelines/openmontage-simple/publish-director
@@ -238,3 +278,4 @@ stages:
       - Schema-valid publish_log with status exported
       - Export file exists and passes media validation
       - Simple export verifies the completed Compose checkpoint and final_review instead of a Studio receipt
+      - Derived read-only publish_log document is visible in Documents

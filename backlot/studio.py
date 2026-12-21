@@ -37,6 +37,8 @@ import html
 import json
 import os
 import re
+import subprocess
+import tempfile
 import threading
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -624,7 +626,143 @@ def _active_projection_invalidation(project_dir: Path, stage: str, checkpoint: d
     return latest
 
 
+def _simple_project(project_dir: Path) -> bool:
+    return _project_pipeline_type(Path(project_dir), _load_stage_checkpoints(Path(project_dir))) == "openmontage-simple"
+
+
+def _canonical_artifact_value(project_dir: Path, stage: str, name: str, checkpoint: Optional[dict]) -> tuple[Optional[dict], Optional[Path]]:
+    path = Path(project_dir) / "artifacts" / f"{name}.json"
+    standalone = _load_json_limited(path, MAX_ARTIFACT_PREVIEW_BYTES)
+    if isinstance(standalone, dict):
+        return standalone, path
+    value = ((checkpoint or {}).get("artifacts") or {}).get(name)
+    if isinstance(value, dict):
+        return value, None
+    if isinstance(value, str) and value:
+        candidate = Path(value)
+        if not candidate.is_absolute():
+            candidate = Path(project_dir) / candidate
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(Path(project_dir).resolve())
+        except (ValueError, OSError):
+            return None, None
+        artifact = _load_json_limited(resolved, MAX_ARTIFACT_PREVIEW_BYTES)
+        return (artifact, resolved) if isinstance(artifact, dict) else (None, None)
+    if name == "decision_log":
+        root_log = _load_json_limited(Path(project_dir) / "decision_log.json", MAX_ARTIFACT_PREVIEW_BYTES)
+        if isinstance(root_log, dict):
+            return root_log, Path(project_dir) / "decision_log.json"
+    return None, None
+
+
+def _canonical_document_descriptors(project_dir: Path) -> list[dict]:
+    project_dir = Path(project_dir)
+    from lib.pipeline_loader import load_pipeline_readonly
+    try:
+        manifest = load_pipeline_readonly("openmontage-simple")
+    except Exception as exc:
+        raise StudioError(409, "simple pipeline manifest is unavailable") from exc
+    checkpoints = _load_stage_checkpoints(project_dir)
+    descriptors = []
+    for stage in manifest.get("stages") or []:
+        if not isinstance(stage, dict) or not isinstance(stage.get("name"), str):
+            continue
+        stage_name = stage["name"]
+        checkpoint = checkpoints.get(stage_name)
+        metadata = (checkpoint or {}).get("metadata")
+        if (
+            stage_name == NARRATION_STAGE
+            and isinstance(metadata, dict)
+            and metadata.get("optional_branch") == "not_selected"
+        ):
+            continue
+        for name in stage.get("produces") or []:
+            if not isinstance(name, str) or not _ARTIFACT_NAME_RE.match(name):
+                continue
+            artifact, path = _canonical_artifact_value(project_dir, stage_name, name, checkpoint)
+            if not isinstance(artifact, dict):
+                continue
+            digest = _canonical_json_digest(artifact)
+            checkpoint_value = ((checkpoint or {}).get("artifacts") or {}).get(name)
+            checkpoint_digest = _canonical_json_digest(checkpoint_value) if isinstance(checkpoint_value, dict) else None
+            descriptors.append({
+                "doc_id": name,
+                "kind": name,
+                "stage": stage_name,
+                "artifact": artifact,
+                "artifact_digest": digest,
+                "checkpoint_digest": checkpoint_digest,
+                "path": path,
+                "checkpoint": checkpoint,
+                "stale": bool(checkpoint_digest and checkpoint_digest != digest),
+            })
+    return descriptors
+
+
+def _canonical_document_source(name: str, artifact: dict) -> str:
+    projection = _artifact_markdown(name, artifact)
+    if projection.strip():
+        return projection
+    return json.dumps(artifact, indent=2, ensure_ascii=False)
+
+
+def _canonical_document_view(descriptor: dict, *, include_content: bool) -> dict:
+    artifact = descriptor["artifact"]
+    source = _canonical_document_source(descriptor["doc_id"], artifact)
+    raw = source.encode("utf-8")
+    timestamp = (descriptor.get("checkpoint") or {}).get("timestamp")
+    if descriptor.get("path") is not None:
+        try:
+            timestamp = datetime.fromtimestamp(descriptor["path"].stat().st_mtime, timezone.utc).isoformat()
+        except OSError:
+            pass
+    title = _first_text(artifact.get("title"), artifact.get("name")) or _artifact_label(descriptor["doc_id"])
+    view = {
+        "doc_id": descriptor["doc_id"],
+        "title": title,
+        "kind": descriptor["kind"],
+        "created_at": timestamp,
+        "updated_at": timestamp,
+        "latest_version": 1,
+        "latest_sha256": _sha256(raw),
+        "projection_status": "canonical",
+        "artifact_digest": descriptor["artifact_digest"],
+        "canonical_stage": descriptor["stage"],
+        "read_only": True,
+        "document_source": "canonical",
+        "stale": descriptor["stale"],
+        "versions": [{
+            "version": 1,
+            "created_at": timestamp,
+            "sha256": _sha256(raw),
+            "bytes": len(raw),
+            "note": "Derived read-only canonical artifact",
+            "projection_status": "canonical",
+            "artifact_digest": descriptor["artifact_digest"],
+            "candidate_artifact_digest": None,
+        }],
+    }
+    if include_content:
+        view.update({
+            "version": 1,
+            "source": source,
+            "preview_html": render_markdown(source),
+            "sha256": _sha256(raw),
+            "note": "Derived read-only canonical artifact",
+            "canonical_artifact": {
+                "name": descriptor["doc_id"],
+                "artifact": artifact,
+                "sha256": descriptor["artifact_digest"],
+                "file_sha256": _file_sha256(descriptor["path"]) if descriptor.get("path") and descriptor["path"].is_file() else None,
+            },
+        })
+    return view
+
+
 def list_documents(project_dir: Path) -> list[dict]:
+    if _simple_project(project_dir):
+        return [_canonical_document_view(item, include_content=False) for item in _canonical_document_descriptors(project_dir)]
     root = _documents_root(project_dir)
     if not root.is_dir():
         return []
@@ -640,6 +778,14 @@ def list_documents(project_dir: Path) -> list[dict]:
 
 
 def get_document(project_dir: Path, doc_id: str, version: Optional[int] = None) -> dict:
+    if _simple_project(project_dir):
+        _require_doc_id(doc_id)
+        if version not in (None, 1):
+            raise StudioError(404, f"unknown version: {version}")
+        descriptor = next((item for item in _canonical_document_descriptors(project_dir) if item["doc_id"] == doc_id), None)
+        if descriptor is None:
+            raise StudioError(404, f"unknown document: {doc_id}")
+        return _canonical_document_view(descriptor, include_content=True)
     manifest = _read_doc_manifest(project_dir, doc_id)
     if manifest is None:
         raise StudioError(404, f"unknown document: {doc_id}")
@@ -786,6 +932,8 @@ def apply_document_artifact(project_dir: Path, doc_id: str, payload: dict) -> di
     if not isinstance(artifact, dict):
         raise StudioError(422, "artifact must be the explicit structured JSON object to apply")
     project_dir = Path(project_dir)
+    if _simple_project(project_dir):
+        raise StudioError(409, "simple project documents are read-only canonical artifacts")
     with _LOCK:
         manifest = _read_doc_manifest(project_dir, doc_id)
         if manifest is None:
@@ -796,7 +944,7 @@ def apply_document_artifact(project_dir: Path, doc_id: str, payload: dict) -> di
         checkpoint = _load_checkpoint_file(project_dir, stage)
         pipeline_type = (checkpoint or {}).get("pipeline_type") or _project_pipeline_type(project_dir, _load_stage_checkpoints(project_dir))
         if pipeline_type != "openmontage-studio":
-            raise StudioError(409, "canonical apply is available only for OpenMontage Studio documents")
+            raise StudioError(409, "canonical apply is available only for editable OpenMontage Studio documents; simple documents are read-only")
         versions = [v for v in (manifest.get("versions") or []) if isinstance(v, dict)]
         latest_version = max([int(v.get("version") or 0) for v in versions] or [0])
         latest = next((v for v in versions if v.get("version") == latest_version), None)
@@ -908,6 +1056,8 @@ def apply_document_artifact(project_dir: Path, doc_id: str, payload: dict) -> di
 
 
 def save_document(project_dir: Path, doc_id: str, payload: dict, *, _system_rederivation: bool = False) -> dict:
+    if _simple_project(project_dir):
+        raise StudioError(409, "simple project documents are read-only canonical artifacts")
     if not isinstance(payload, dict):
         raise StudioError(422, "body must be a JSON object")
     content = payload.get("content")
@@ -1760,15 +1910,17 @@ def select_take(project_dir: Path, line_id: str, take_id: str) -> dict:
         index["selected_take_id"] = take_id
         index["updated_at"] = _now_iso()
         _atomic_write_json(_line_index_path(project_dir, line_id), index)
+        _reopen_simple_narration_for_take_change(project_dir, "selected narration take changed")
     return list_line_takes(project_dir, line_id)
 
 
-def delete_take(project_dir: Path, line_id: str, take_id: str) -> dict:
+def delete_take(project_dir: Path, line_id: str, take_id: str, *, expected_digest: Any = None) -> dict:
     _reject_source_only_narration(project_dir)
     line_id = _require_line_id(line_id)
     take_id = _require_id(take_id, "take id")
     with _LOCK:
         _reject_source_only_narration(project_dir)
+        _validate_simple_take_access(project_dir, line_id, take_id, expected_digest)
         index = _load_line_index(project_dir, line_id)
         target = next((t for t in index["takes"] if t.get("take_id") == take_id), None)
         if target is None:
@@ -1783,15 +1935,47 @@ def delete_take(project_dir: Path, line_id: str, take_id: str) -> dict:
             index["selected_take_id"] = (index["takes"][0] or {}).get("take_id") if index["takes"] else None
         index["updated_at"] = _now_iso()
         _atomic_write_json(_line_index_path(project_dir, line_id), index)
+        _reopen_simple_narration_for_take_change(project_dir, "narration take deleted")
     return list_line_takes(project_dir, line_id)
 
 
-def save_take_transcript_error(project_dir: Path, line_id: str, take_id: str, error: str) -> dict:
+def _validate_simple_take_access(project_dir: Path, line_id: str, take_id: str, expected_digest: Any = None) -> dict:
+    project_dir = Path(project_dir)
+    if _project_pipeline_type(project_dir, _load_stage_checkpoints(project_dir)) != "openmontage-simple":
+        return {}
+    index = _load_line_index(project_dir, line_id)
+    take = next((item for item in index.get("takes") or [] if item.get("take_id") == take_id), None)
+    if not isinstance(take, dict):
+        raise StudioError(404, f"unknown take: {take_id}")
+    if take.get("kind") != "recorded" or (take.get("provenance") or {}).get("provider") != "local_recording":
+        return take
+    if expected_digest is None:
+        state = _narration_artifact_state(project_dir)
+        if not state["editable"]:
+            raise StudioError(409, "narration revision is unavailable; reload before changing takes")
+        expected_digest = state["digest"]
+    current = _require_narration_revision(project_dir, expected_digest)
+    if (take.get("provenance") or {}).get("narration_digest") != current["digest"]:
+        raise StudioError(409, "recorded take belongs to a different narration revision")
+    _validate_recorded_take_location(project_dir, line_id)
+    folder = _takes_root(project_dir) / line_storage_id(line_id)
+    target = (folder / str(take.get("file") or "")).resolve()
+    try:
+        target.relative_to(folder.resolve())
+    except ValueError:
+        raise StudioError(409, "take path is invalid") from None
+    if target.is_symlink() or not target.is_file() or _file_sha256(target) != take.get("sha256"):
+        raise StudioError(409, "recorded take is missing or changed")
+    return take
+
+
+def save_take_transcript_error(project_dir: Path, line_id: str, take_id: str, error: str, *, expected_digest: Any = None) -> dict:
     line_id = _require_line_id(line_id)
     take_id = _require_id(take_id, "take id")
     detail = _clean_text(error, "transcript error", MAX_TRANSCRIPT_ERROR_CHARS, required=True)
     with _LOCK:
         _reject_source_only_narration(project_dir)
+        _validate_simple_take_access(project_dir, line_id, take_id, expected_digest)
         index = _load_line_index(project_dir, line_id)
         take = next((item for item in index["takes"] if item.get("take_id") == take_id), None)
         if take is None:
@@ -1799,10 +1983,11 @@ def save_take_transcript_error(project_dir: Path, line_id: str, take_id: str, er
         take["transcript_error"] = detail
         index["updated_at"] = _now_iso()
         _atomic_write_json(_line_index_path(project_dir, line_id), index)
+        _reopen_simple_narration_for_take_change(project_dir, "narration transcription failed")
     return list_line_takes(project_dir, line_id)
 
 
-def save_take_transcript(project_dir: Path, line_id: str, take_id: str, transcript: dict) -> dict:
+def save_take_transcript(project_dir: Path, line_id: str, take_id: str, transcript: dict, *, expected_digest: Any = None) -> dict:
     """Attach reviewed ASR evidence to a take without changing narration text."""
     line_id = _require_line_id(line_id)
     take_id = _require_id(take_id, "take id")
@@ -1845,6 +2030,7 @@ def save_take_transcript(project_dir: Path, line_id: str, take_id: str, transcri
         raise StudioError(413, "transcript exceeds 1 MiB")
     with _LOCK:
         _reject_source_only_narration(project_dir)
+        _validate_simple_take_access(project_dir, line_id, take_id, expected_digest)
         index = _load_line_index(project_dir, line_id)
         take = next((item for item in index["takes"] if item.get("take_id") == take_id), None)
         if take is None:
@@ -1853,6 +2039,7 @@ def save_take_transcript(project_dir: Path, line_id: str, take_id: str, transcri
         take.pop("transcript_error", None)
         index["updated_at"] = _now_iso()
         _atomic_write_json(_line_index_path(project_dir, line_id), index)
+        _reopen_simple_narration_for_take_change(project_dir, "narration transcript changed")
     return list_line_takes(project_dir, line_id)
 
 
@@ -2255,6 +2442,212 @@ def _narration_line_key(raw: dict, position: int) -> str:
     return line_id or f"line-{position + 1:03d}"
 
 
+def _require_simple_project(project_dir: Path) -> None:
+    if not _simple_project(project_dir):
+        raise StudioError(409, "this workflow capability is available only for openmontage-simple projects")
+
+
+def _require_narration_revision(project_dir: Path, expected: Any) -> dict:
+    digest = _clean_text(expected, "expected_digest", 64)
+    if not _DIGEST_RE.match(digest):
+        raise StudioError(422, "expected_digest must be the canonical narration file sha256")
+    state = _narration_artifact_state(project_dir)
+    if not state["editable"] or not isinstance(state["artifact"], dict) or state["digest"] != digest:
+        raise StudioError(409, "narration revision changed; reload before continuing")
+    return state
+
+
+def _narration_line_exists(project_dir: Path, line_id: str, expected_digest: str) -> None:
+    state = _require_narration_revision(project_dir, expected_digest)
+    artifact = state["artifact"]
+    known = {
+        _narration_line_key(raw, position)
+        for position, raw in enumerate(_extract_line_list(artifact))
+        if isinstance(raw, dict)
+    }
+    if line_id not in known:
+        raise StudioError(404, "unknown narration line")
+
+
+def _audio_signature_matches(mime: str, data: bytes) -> bool:
+    if mime in {"audio/wav", "audio/x-wav", "audio/wave"}:
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+    if mime in {"audio/ogg"}:
+        return data.startswith(b"OggS")
+    if mime in {"audio/flac"}:
+        return data.startswith(b"fLaC")
+    if mime in {"audio/mpeg"}:
+        return data.startswith(b"ID3") or (len(data) >= 2 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0)
+    if mime in {"audio/mp4", "audio/x-m4a"}:
+        return len(data) >= 12 and data[4:8] == b"ftyp"
+    if mime in {"audio/aac"}:
+        return len(data) >= 2 and data[0] == 0xFF and data[1] & 0xF0 == 0xF0
+    if mime in {"audio/webm"}:
+        return data.startswith(b"\x1a\x45\xdf\xa3")
+    return False
+
+
+def _probe_recorded_audio(path: Path, mime: str) -> float:
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type:format=duration",
+                "-of", "json", str(path),
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            timeout=20,
+            check=False,
+        )
+        payload = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise StudioError(422, "recorded audio could not be validated") from exc
+    streams = payload.get("streams") if isinstance(payload, dict) else None
+    if (
+        not isinstance(streams, list)
+        or not streams
+        or not all(isinstance(item, dict) and item.get("codec_type") == "audio" for item in streams)
+    ):
+        raise StudioError(422, "recorded file does not contain a valid audio stream")
+    duration = _as_number((payload.get("format") or {}).get("duration"))
+    if duration is None or not 0 < duration <= 3600:
+        raise StudioError(422, "recorded audio duration is invalid")
+    return duration
+
+
+def _reopen_simple_narration_for_take_change(project_dir: Path, reason: str) -> None:
+    project_dir = Path(project_dir)
+    if _project_pipeline_type(project_dir, _load_stage_checkpoints(project_dir)) != "openmontage-simple":
+        return
+    checkpoint = _load_checkpoint_file(project_dir, NARRATION_STAGE)
+    if not isinstance(checkpoint, dict) or checkpoint.get("status") != "completed":
+        return
+    metadata = checkpoint.get("metadata") if isinstance(checkpoint.get("metadata"), dict) else {}
+    if metadata.get("optional_branch") == "not_selected":
+        raise StudioError(409, "source-only narration was explicitly skipped; prepare narration before changing takes")
+    if metadata.get("narration_checkpoint_via") != "backlot-studio":
+        return
+    from lib.checkpoint import CheckpointValidationError, write_checkpoint
+    reopened = dict(metadata)
+    reopened["stale"] = True
+    reopened["stale_reason"] = reason
+    reopened.pop("narration_checkpoint_via", None)
+    reopened.pop("narration_artifact_digest", None)
+    reopened.pop("selected_take_evidence", None)
+    try:
+        write_checkpoint(
+            project_dir.parent, project_dir.name, NARRATION_STAGE, "in_progress",
+            checkpoint.get("artifacts") or {}, pipeline_type="openmontage-simple",
+            human_approval_required=False, human_approved=False,
+            review=checkpoint.get("review"), cost_snapshot=checkpoint.get("cost_snapshot"),
+            metadata=reopened,
+        )
+    except (CheckpointValidationError, OSError, ValueError) as exc:
+        raise StudioError(409, f"take changed but narration could not be reopened: {exc}") from exc
+    from lib.checkpoint import invalidate_checkpoint
+    from lib.pipeline_loader import load_pipeline_readonly
+    stages = [stage.get("name") for stage in load_pipeline_readonly("openmontage-simple").get("stages") or []]
+    for downstream in stages[stages.index(NARRATION_STAGE) + 1:]:
+        path = project_dir / f"checkpoint_{downstream}.json"
+        if not path.exists():
+            continue
+        try:
+            invalidate_checkpoint(
+                project_dir.parent, project_dir.name, downstream,
+                reason=reason,
+                cause={"stage": NARRATION_STAGE, "reason": "narration take evidence changed"},
+            )
+        except (CheckpointValidationError, OSError, ValueError):
+            continue
+
+
+def _validate_recorded_take_location(project_dir: Path, line_id: str) -> None:
+    project_dir = Path(project_dir)
+    if project_dir.is_symlink():
+        raise StudioError(409, "project directory must not be a symbolic link")
+    try:
+        project_root = project_dir.resolve(strict=True)
+    except OSError as exc:
+        raise StudioError(409, "project directory is unavailable") from exc
+    takes_root = _takes_root(project_dir)
+    folder = takes_root / line_storage_id(line_id)
+    for candidate, relative in ((takes_root, Path(TAKES_DIRNAME)), (folder, Path(TAKES_DIRNAME) / line_storage_id(line_id))):
+        if not candidate.exists() and not candidate.is_symlink():
+            continue
+        if candidate.is_symlink():
+            raise StudioError(409, "narration take storage must not contain symbolic links")
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as exc:
+            raise StudioError(409, "narration take storage is unavailable") from exc
+        expected = project_root / relative
+        if os.path.normcase(str(resolved)) != os.path.normcase(str(expected)):
+            raise StudioError(409, "narration take storage escapes the project")
+
+
+def save_recorded_take(
+    project_dir: Path,
+    line_id: str,
+    data: bytes,
+    content_type: str,
+    *,
+    expected_digest: str,
+    duration_seconds: Any = None,
+    label: Any = "Browser recording",
+    language: Any = "",
+    expected_sha256: Any = None,
+) -> dict:
+    project_dir = Path(project_dir)
+    _require_simple_project(project_dir)
+    line_id = _require_line_id(line_id)
+    if not isinstance(data, bytes) or not data:
+        raise StudioError(422, "recorded audio body is empty")
+    if len(data) > MAX_AUDIO_BYTES:
+        raise StudioError(413, "recorded audio exceeds 32 MiB")
+    _validate_recorded_take_location(project_dir, line_id)
+    with _LOCK:
+        _reject_source_only_narration(project_dir)
+        _narration_line_exists(project_dir, line_id, expected_digest)
+        if expected_sha256 is not None:
+            supplied_digest = _clean_text(expected_sha256, "expected_sha256", 64)
+            if not _DIGEST_RE.match(supplied_digest) or supplied_digest != _sha256(data):
+                raise StudioError(409, "recorded audio digest does not match the uploaded bytes")
+        mime = (content_type or "").split(";")[0].strip().lower()
+        if mime not in AUDIO_TYPES or not _audio_signature_matches(mime, data):
+            raise StudioError(415, "recorded audio format does not match its declared content type")
+        with tempfile.TemporaryDirectory(prefix="backlot-recording-") as temp_dir:
+            suffix = AUDIO_TYPES[mime]
+            candidate = Path(temp_dir) / f"recording{suffix}"
+            candidate.write_bytes(data)
+            try:
+                resolved = candidate.resolve(strict=True)
+                resolved.relative_to(Path(temp_dir).resolve())
+                if resolved.is_symlink() or not resolved.is_file():
+                    raise StudioError(409, "recorded audio path is invalid")
+                detected_duration = _probe_recorded_audio(resolved, mime)
+            finally:
+                candidate.unlink(missing_ok=True)
+        supplied_duration = _as_number(duration_seconds)
+        if supplied_duration is not None and abs(supplied_duration - detected_duration) > 1.0:
+            raise StudioError(422, "declared duration does not match the recorded audio")
+        provenance = {
+            "source_tool": "browser_recorder",
+            "provider": "local_recording",
+            "narration_digest": expected_digest,
+        }
+        _narration_line_exists(project_dir, line_id, expected_digest)
+        _validate_recorded_take_location(project_dir, line_id)
+        result = save_take(
+            project_dir, line_id, data, mime, detected_duration,
+            _clean_text(label, "label", 120) or "Browser recording",
+            _clean_text(language, "language", MAX_LANGUAGE_CHARS),
+            "recorded", provenance,
+        )
+        _reopen_simple_narration_for_take_change(project_dir, "recorded narration take added")
+        return result
+
+
 def _source_only_narration_selected(project_dir: Path) -> bool:
     """True only when the narration checkpoint explicitly marks the branch not_selected."""
     checkpoint = _load_checkpoint_file(Path(project_dir), NARRATION_STAGE)
@@ -2300,6 +2693,55 @@ def _narration_voice_selection(artifact: dict, project_dir: Path) -> Optional[di
         "decision_id": latest.get("decision_id") if isinstance(latest, dict) else "",
         "catalog_verified": False, "paid_call_authorized": False,
     }
+
+
+def _synchronize_narration_checkpoint(project_dir: Path, artifact: dict, encoded: bytes, reason: str) -> None:
+    project_dir = Path(project_dir)
+    checkpoint = _load_json_limited(project_dir / f"checkpoint_{NARRATION_STAGE}.json", MAX_CHECKPOINT_BYTES)
+    if not isinstance(checkpoint, dict):
+        return
+    pipeline_type = checkpoint.get("pipeline_type") or _project_pipeline_type(project_dir, _load_stage_checkpoints(project_dir))
+    if pipeline_type not in {"openmontage-studio", "openmontage-simple"}:
+        return
+    from lib.checkpoint import CheckpointValidationError, write_checkpoint
+    checkpoint_artifacts = dict(checkpoint.get("artifacts") or {})
+    checkpoint_artifacts[NARRATION_STAGE] = artifact
+    metadata = dict(checkpoint.get("metadata") or {})
+    metadata["stale"] = False
+    metadata["stale_reason"] = f"{reason}; dependent work invalidated"
+    metadata.pop("narration_checkpoint_via", None)
+    metadata.pop("narration_artifact_digest", None)
+    if pipeline_type == "openmontage-simple":
+        metadata["optional_branch"] = "selected"
+        try:
+            write_checkpoint(
+                project_dir.parent, project_dir.name, NARRATION_STAGE, "in_progress",
+                checkpoint_artifacts, pipeline_type=pipeline_type,
+                style_playbook=checkpoint.get("style_playbook"),
+                checkpoint_policy=checkpoint.get("checkpoint_policy") or "guided",
+                human_approval_required=False, human_approved=False,
+                review=checkpoint.get("review"), cost_snapshot=checkpoint.get("cost_snapshot"),
+                metadata=metadata,
+            )
+        except (CheckpointValidationError, OSError, ValueError) as exc:
+            raise StudioError(409, f"narration changed but its checkpoint could not be reopened: {exc}") from exc
+    else:
+        from lib.checkpoint import revise_completed_ungated_checkpoint
+        try:
+            revise_completed_ungated_checkpoint(
+                project_dir.parent, project_dir.name, NARRATION_STAGE,
+                checkpoint_artifacts, pipeline_type=pipeline_type, metadata=metadata,
+            )
+        except (CheckpointValidationError, OSError, ValueError) as exc:
+            raise StudioError(409, f"narration changed but its checkpoint could not be synchronized: {exc}") from exc
+    _invalidate_downstream_checkpoints(project_dir, NARRATION_STAGE, pipeline_type, {
+        "stage": NARRATION_STAGE,
+        "reason": reason,
+        "artifact_digest": _canonical_json_digest(artifact),
+        "file_digest": _sha256(encoded),
+        "recorded_at": _now_iso(),
+    })
+    _refresh_narration_projection(project_dir, artifact)
 
 
 def save_narration_voice(project_dir: Path, payload: dict) -> dict:
@@ -2373,12 +2815,13 @@ def save_narration_voice(project_dir: Path, payload: dict) -> dict:
         encoded = json.dumps(artifact, indent=2, ensure_ascii=False).encode("utf-8")
         if len(encoded) > MAX_NARRATION_ARTIFACT_BYTES:
             raise StudioError(413, "updated narration artifact is too large")
-        checkpoint_path = project_dir / f"checkpoint_{NARRATION_STAGE}.json"
-        checkpoint = _load_json_limited(checkpoint_path, MAX_CHECKPOINT_BYTES)
         _atomic_write_bytes(_narration_artifact_path(project_dir), encoded)
         for log_path, current_log in updated_logs:
             _atomic_write_json(log_path, current_log)
-        if isinstance(checkpoint, dict) and checkpoint.get("pipeline_type") == "openmontage-studio":
+        checkpoint = _load_json_limited(project_dir / f"checkpoint_{NARRATION_STAGE}.json", MAX_CHECKPOINT_BYTES)
+        if isinstance(checkpoint, dict) and checkpoint.get("pipeline_type") == "openmontage-simple":
+            _synchronize_narration_checkpoint(project_dir, artifact, encoded, "AI33 voice selection saved")
+        elif isinstance(checkpoint, dict) and checkpoint.get("pipeline_type") == "openmontage-studio":
             from lib.checkpoint import CheckpointValidationError, revise_completed_ungated_checkpoint
             checkpoint_artifacts = dict(checkpoint.get("artifacts") or {})
             checkpoint_artifacts[NARRATION_STAGE] = artifact
@@ -2404,6 +2847,10 @@ def save_narration_voice(project_dir: Path, payload: dict) -> dict:
 
 
 def _narration_revision_document(project_dir: Path) -> Optional[dict]:
+    if _simple_project(project_dir):
+        if not _narration_artifact_state(project_dir)["present"]:
+            return None
+        return {"doc_id": NARRATION_STAGE, "latest_version": 1}
     checkpoint = _load_checkpoint_file(Path(project_dir), NARRATION_STAGE)
     references = _documents_for_stage(
         NARRATION_STAGE, checkpoint, _document_index(Path(project_dir))
@@ -2520,6 +2967,11 @@ def prepare_narration_from_script(project_dir: Path) -> dict:
     """Create editable narration lines from the written script before acceptance."""
     project_dir = Path(project_dir)
     with _LOCK:
+        pipeline_type = _project_pipeline_type(project_dir, _load_stage_checkpoints(project_dir))
+        if pipeline_type in {"openmontage-studio", "openmontage-simple"}:
+            _require_optional_narration_stage(project_dir, pipeline_type)
+        if pipeline_type == "openmontage-simple":
+            _script_revision(project_dir)
         _reject_source_only_narration(project_dir)
         existing = _narration_artifact_state(project_dir)
         if existing["present"]:
@@ -2609,44 +3061,194 @@ def prepare_narration_from_script(project_dir: Path) -> dict:
         path = _narration_artifact_path(project_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write_bytes(path, encoded)
+        if pipeline_type == "openmontage-simple":
+            from lib.checkpoint import CheckpointValidationError, write_checkpoint
+            try:
+                write_checkpoint(
+                    project_dir.parent, project_dir.name, NARRATION_STAGE, "in_progress",
+                    {NARRATION_STAGE: artifact}, pipeline_type=pipeline_type,
+                    human_approval_required=False, human_approved=False,
+                    metadata={"optional_branch": "selected", "prepared_in_backlot": True},
+                )
+            except (CheckpointValidationError, OSError, ValueError) as exc:
+                path.unlink(missing_ok=True)
+                raise StudioError(409, f"narration prepared but its checkpoint could not be opened: {exc}") from exc
     return get_narration(project_dir)
 
 
-def select_narration_branch(project_dir: Path, branch: str, *, actor: str = "") -> dict:
+def _require_optional_narration_stage(project_dir: Path, pipeline_type: str) -> None:
+    from lib.pipeline_loader import load_pipeline_readonly
+    try:
+        manifest = load_pipeline_readonly(pipeline_type)
+    except Exception as exc:
+        raise StudioError(409, "pipeline manifest is unavailable") from exc
+    if not any(
+        stage.get("name") == NARRATION_STAGE and stage.get("optional") is True
+        for stage in manifest.get("stages", [])
+        if isinstance(stage, dict)
+    ):
+        raise StudioError(409, "this pipeline does not expose the optional narration branch")
+
+
+def _script_revision(project_dir: Path) -> tuple[dict, str]:
+    checkpoint = _load_checkpoint_file(project_dir, "script")
+    if not isinstance(checkpoint, dict) or checkpoint.get("status") != "completed":
+        raise StudioError(409, "the source Script checkpoint must be complete before narration is decided")
+    script, path = _canonical_artifact_value(project_dir, "script", "script", checkpoint)
+    if not isinstance(script, dict):
+        raise StudioError(409, "the canonical source Script is unavailable")
+    return script, _canonical_json_digest(script)
+
+
+def _simple_resume_stage(project_dir: Path) -> Optional[str]:
+    from lib.checkpoint import get_next_stage
+    return get_next_stage(Path(project_dir).parent, Path(project_dir).name, "openmontage-simple")
+
+
+def _reject_simple_narration_decision_after_production_started(project_dir: Path) -> None:
+    from lib.pipeline_loader import load_pipeline_readonly
+    project_dir = Path(project_dir)
+    checkpoints = _load_stage_checkpoints(project_dir)
+    stages = load_pipeline_readonly("openmontage-simple").get("stages") or []
+    narration_index = next(
+        (index for index, stage in enumerate(stages) if stage.get("name") == NARRATION_STAGE),
+        None,
+    )
+    if narration_index is None:
+        raise StudioError(409, "this pipeline does not expose the optional narration branch")
+    for stage in stages[narration_index + 1:]:
+        name = stage.get("name")
+        checkpoint = checkpoints.get(name)
+        if isinstance(checkpoint, dict) and checkpoint.get("status") == "completed":
+            raise StudioError(409, f"narration was already resolved before {name}; later completed work cannot be overwritten")
+
+
+def select_narration_branch(
+    project_dir: Path,
+    branch: str,
+    *,
+    actor: str = "",
+    expected_script_digest: Any = None,
+    expected_narration_digest: Any = None,
+) -> dict:
     if branch != "not_selected":
         raise StudioError(422, "branch must be not_selected; use narration preparation to select narration")
     project_dir = Path(project_dir)
+    pipeline_type = _project_pipeline_type(project_dir, _load_stage_checkpoints(project_dir))
+    if pipeline_type not in {"openmontage-simple", "openmontage-studio"}:
+        raise StudioError(409, "optional narration branches are available only for OpenMontage pipelines")
+    simple = pipeline_type == "openmontage-simple"
+    actor = _clean_text(actor, "actor", 120)
     with _LOCK:
-        if _narration_artifact_state(project_dir)["present"]:
+        _require_optional_narration_stage(project_dir, pipeline_type)
+        if simple:
+            _reject_simple_narration_decision_after_production_started(project_dir)
+        narration_state = _narration_artifact_state(project_dir)
+        if not simple and narration_state["present"]:
             raise StudioError(409, "narration_lines already exists; source-only selection cannot replace it")
-        script_checkpoint = _load_checkpoint_file(project_dir, "script")
-        if not approval_is_current(project_dir, "script", script_checkpoint):
-            raise StudioError(409, "the source Script must have a current Studio approval before selecting source-only")
-        from lib.pipeline_loader import load_pipeline_readonly
-        manifest = load_pipeline_readonly("openmontage-studio")
-        if not any(stage.get("name") == NARRATION_STAGE and stage.get("optional") is True for stage in manifest.get("stages", [])):
-            raise StudioError(409, "this pipeline does not expose the optional narration branch")
+        if simple and narration_state["present"] and expected_narration_digest is not None:
+            _require_narration_revision(project_dir, expected_narration_digest)
+        if simple:
+            _, script_digest = _script_revision(project_dir)
+            if expected_script_digest is not None:
+                supplied = _clean_text(expected_script_digest, "expected_script_digest", 64)
+                if not _DIGEST_RE.match(supplied):
+                    raise StudioError(422, "expected_script_digest must be the canonical Script sha256")
+                if supplied != script_digest:
+                    raise StudioError(409, "source Script changed; reload before skipping narration")
+        else:
+            script_checkpoint = _load_checkpoint_file(project_dir, "script")
+            if not approval_is_current(project_dir, "script", script_checkpoint):
+                raise StudioError(409, "the source Script must have a current Studio approval before selecting source-only")
         from lib.checkpoint import CheckpointValidationError, write_checkpoint
+        metadata = {
+            "optional_branch": "not_selected",
+            "optional_branch_selection_via": "backlot-studio",
+            "selection_actor": actor,
+            "selected_at": _now_iso(),
+            "selection_reason": "source-only film; narration, translation, AI33, and ASR explicitly not selected",
+        }
+        checkpoint_artifacts = {}
+        if simple:
+            metadata["script_artifact_digest"] = script_digest
+            if narration_state["present"]:
+                narration_artifact = copy.deepcopy(narration_state["artifact"])
+                checkpoint_artifacts[NARRATION_STAGE] = narration_artifact
+                metadata["narration_artifact_digest"] = _canonical_json_digest(narration_artifact)
+                metadata["narration_file_digest"] = narration_state["digest"]
+                metadata["preserved_unselected_draft"] = True
         try:
             write_checkpoint(
-                project_dir.parent, project_dir.name, NARRATION_STAGE, "completed", {},
-                pipeline_type="openmontage-studio", human_approval_required=False,
-                human_approved=False,
-                metadata={
-                    "optional_branch": "not_selected",
-                    "optional_branch_selection_via": "backlot-studio",
-                    "selection_actor": actor,
-                    "selected_at": _now_iso(),
-                    "selection_reason": "source-only film; narration, translation, AI33, and ASR explicitly not selected",
-                },
+                project_dir.parent, project_dir.name, NARRATION_STAGE, "completed", checkpoint_artifacts,
+                pipeline_type=pipeline_type, human_approval_required=False,
+                human_approved=False, metadata=metadata,
+            )
+        except (CheckpointValidationError, OSError, ValueError) as exc:
+            raise StudioError(409, str(exc)) from exc
+        checkpoint = _load_checkpoint_file(project_dir, NARRATION_STAGE)
+        result = {
+            "optional_branch": "not_selected",
+            "checkpoint": checkpoint,
+            "message": "Source-only branch selected. Narration and translation remain optional and were not generated.",
+        }
+        if simple:
+            result.update({"decision": "skipped", "next_stage": _simple_resume_stage(project_dir)})
+        return result
+
+
+def complete_simple_narration(project_dir: Path, payload: dict) -> dict:
+    project_dir = Path(project_dir)
+    _require_simple_project(project_dir)
+    if not isinstance(payload, dict):
+        raise StudioError(422, "body must be a JSON object")
+    action = payload.get("action", "done")
+    if action == "skip":
+        return select_narration_branch(
+            project_dir, "not_selected",
+            actor=payload.get("actor") if isinstance(payload.get("actor"), str) else "",
+            expected_script_digest=payload.get("expected_script_digest"),
+            expected_narration_digest=payload.get("expected_narration_digest"),
+        )
+    if action != "done":
+        raise StudioError(422, "action must be 'done' or 'skip'")
+    actor = _clean_text(payload.get("actor"), "actor", 120) or "local-user"
+    with _LOCK:
+        _require_optional_narration_stage(project_dir, "openmontage-simple")
+        _reject_simple_narration_decision_after_production_started(project_dir)
+        _reject_source_only_narration(project_dir)
+        _, script_digest = _script_revision(project_dir)
+        state = _require_narration_revision(project_dir, payload.get("expected_digest"))
+        artifact = copy.deepcopy(state["artifact"])
+        candidate = {"artifacts": {NARRATION_STAGE: artifact}}
+        _validate_narration_readiness(project_dir, candidate)
+        from lib.checkpoint import CheckpointValidationError, get_next_stage, write_checkpoint
+        metadata = {
+            "optional_branch": "selected",
+            "narration_checkpoint_via": "backlot-studio",
+            "narration_artifact_digest": _canonical_json_digest(artifact),
+            "narration_file_digest": state["digest"],
+            "selected_take_evidence": _selected_narration_evidence(project_dir, artifact),
+            "script_artifact_digest": script_digest,
+            "decision_actor": actor,
+            "decided_at": _now_iso(),
+            "decision": "done",
+            "stale": False,
+        }
+        try:
+            write_checkpoint(
+                project_dir.parent, project_dir.name, NARRATION_STAGE, "completed",
+                {NARRATION_STAGE: artifact}, pipeline_type="openmontage-simple",
+                human_approval_required=False, human_approved=False, metadata=metadata,
             )
         except (CheckpointValidationError, OSError, ValueError) as exc:
             raise StudioError(409, str(exc)) from exc
         checkpoint = _load_checkpoint_file(project_dir, NARRATION_STAGE)
         return {
-            "optional_branch": "not_selected",
+            "decision": "completed",
+            "optional_branch": "selected",
             "checkpoint": checkpoint,
-            "message": "Source-only branch selected. Narration and translation remain optional and were not generated.",
+            "next_stage": get_next_stage(project_dir.parent, project_dir.name, "openmontage-simple"),
+            "narration": get_narration(project_dir),
         }
 
 
@@ -2811,7 +3413,9 @@ def save_narration_translations(project_dir: Path, payload: dict) -> dict:
         checkpoint_path = Path(project_dir) / "checkpoint_narration_lines.json"
         checkpoint = _load_json_limited(checkpoint_path, MAX_CHECKPOINT_BYTES)
         _atomic_write_bytes(path, encoded)
-        if isinstance(checkpoint, dict) and checkpoint.get("pipeline_type") == "openmontage-studio":
+        if isinstance(checkpoint, dict) and checkpoint.get("pipeline_type") == "openmontage-simple":
+            _synchronize_narration_checkpoint(Path(project_dir), artifact, encoded, "reviewed translation saved")
+        elif isinstance(checkpoint, dict) and checkpoint.get("pipeline_type") == "openmontage-studio":
             from lib.checkpoint import CheckpointValidationError, revise_completed_ungated_checkpoint
             checkpoint_artifacts = dict(checkpoint.get("artifacts") or {})
             checkpoint_artifacts[NARRATION_STAGE] = artifact
@@ -2927,17 +3531,46 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _selected_narration_evidence(project_dir: Path, artifact: dict) -> dict:
+    project_dir = Path(project_dir)
+    evidence = {}
+    for position, raw in enumerate(artifact.get("lines") or []):
+        if not isinstance(raw, dict):
+            continue
+        line_id = _narration_line_key(raw, position)
+        index = _load_line_index(project_dir, line_id)
+        selected_id = index.get("selected_take_id")
+        selected = next((take for take in index.get("takes") or [] if take.get("take_id") == selected_id), None)
+        if not isinstance(selected, dict):
+            continue
+        evidence[line_id] = {
+            "take_id": selected.get("take_id"),
+            "kind": selected.get("kind"),
+            "sha256": selected.get("sha256"),
+            "file": selected.get("file"),
+            "provider": (selected.get("provenance") or {}).get("provider"),
+            "narration_digest": (selected.get("provenance") or {}).get("narration_digest"),
+            "transcript": selected.get("transcript"),
+        }
+    return evidence
+
+
 def _validate_narration_readiness(project_dir: Path, checkpoint: dict) -> None:
+    project_dir = Path(project_dir)
+    simple = _simple_project(project_dir)
     artifact = (checkpoint.get("artifacts") or {}).get(NARRATION_STAGE)
     if not isinstance(artifact, dict):
         raise StudioError(409, "narration_lines checkpoint has no canonical artifact")
-    digest = _narration_artifact_state(project_dir).get("digest") or ""
+    state = _narration_artifact_state(project_dir)
+    digest = state.get("digest") or ""
+    if simple and artifact != state.get("artifact"):
+        raise StudioError(409, "narration artifact changed; reload before completing")
     missing: list[str] = []
     for raw in artifact.get("lines", []):
         if not isinstance(raw, dict):
             continue
         line_id = str(raw.get("line_id") or "")
-        index = _load_line_index(Path(project_dir), line_id)
+        index = _load_line_index(project_dir, line_id)
         take_id = index.get("selected_take_id")
         selected = next((take for take in index.get("takes", []) if take.get("take_id") == take_id), None)
         transcript = selected.get("transcript") if isinstance(selected, dict) else None
@@ -2945,8 +3578,10 @@ def _validate_narration_readiness(project_dir: Path, checkpoint: dict) -> None:
             isinstance(segment, dict) and isinstance(segment.get("words"), list) and segment["words"]
             for segment in transcript.get("segments", [])
         )
-        if not selected or selected.get("kind") != "synthetic":
-            missing.append(f"{line_id}: selected AI33 take")
+        recorded = simple and isinstance(selected, dict) and selected.get("kind") == "recorded"
+        synthetic = isinstance(selected, dict) and selected.get("kind") == "synthetic"
+        if not selected or not (recorded or synthetic):
+            missing.append(f"{line_id}: selected {'recorded or AI33' if simple else 'AI33'} take")
             continue
         provenance = selected.get("provenance") if isinstance(selected.get("provenance"), dict) else {}
         generation_language = provenance.get("generation_language") or (
@@ -2966,15 +3601,29 @@ def _validate_narration_readiness(project_dir: Path, checkpoint: dict) -> None:
             missing.append(f"{line_id}: word-timed transcript")
         elif not isinstance(transcript, dict) or transcript.get("reviewed") is not True:
             missing.append(f"{line_id}: reviewed transcript evidence")
+        elif recorded:
+            if provenance.get("provider") != "local_recording":
+                missing.append(f"{line_id}: local recording provenance")
+            elif provenance.get("narration_digest") != digest:
+                missing.append(f"{line_id}: take matches the current narration revision")
         elif selected.get("provenance", {}).get("provider") != "ai33":
             missing.append(f"{line_id}: AI33 provenance")
         elif selected.get("provenance", {}).get("narration_digest") != digest:
             missing.append(f"{line_id}: take matches the current narration revision")
+        if simple and isinstance(selected, dict):
+            take_path = (_takes_root(project_dir) / line_storage_id(line_id) / str(selected.get("file") or "")).resolve()
+            try:
+                take_path.relative_to(_takes_root(project_dir).resolve())
+                valid_file = take_path.is_file() and _file_sha256(take_path) == selected.get("sha256")
+            except (ValueError, OSError):
+                valid_file = False
+            if not valid_file:
+                missing.append(f"{line_id}: selected take file matches its digest")
     if missing:
         raise StudioError(409, "narration is not ready: " + "; ".join(missing[:8]))
 
 
-def review_take_transcript(project_dir: Path, line_id: str, take_id: str, *, reviewed: bool = True, actor: str = "") -> dict:
+def review_take_transcript(project_dir: Path, line_id: str, take_id: str, *, reviewed: bool = True, actor: str = "", expected_digest: Any = None) -> dict:
     """Explicitly mark a take's transcript evidence as reviewed.
 
     Automatic ASR transcription attaches word timings but leaves
@@ -2985,6 +3634,7 @@ def review_take_transcript(project_dir: Path, line_id: str, take_id: str, *, rev
     take_id = _require_id(take_id, "take id")
     with _LOCK:
         _reject_source_only_narration(project_dir)
+        _validate_simple_take_access(Path(project_dir), line_id, take_id, expected_digest)
         index = _load_line_index(Path(project_dir), line_id)
         take = next((item for item in index["takes"] if item.get("take_id") == take_id), None)
         if take is None:
@@ -3003,6 +3653,7 @@ def review_take_transcript(project_dir: Path, line_id: str, take_id: str, *, rev
         transcript["reviewed_by"] = _clean_text(actor, "actor", 120) or "local-user"
         index["updated_at"] = _now_iso()
         _atomic_write_json(_line_index_path(project_dir, line_id), index)
+        _reopen_simple_narration_for_take_change(Path(project_dir), "narration transcript review changed")
     return list_line_takes(Path(project_dir), line_id)
 
 
@@ -3982,6 +4633,7 @@ def record_gate_decision(
 def _pipeline_label(pipeline_type: str) -> str:
     labels = {
         "openmontage-studio": "OpenMontage Studio",
+        "openmontage-simple": "OpenMontage Simple",
     }
     return labels.get(pipeline_type) or pipeline_type or "unknown"
 
@@ -4557,6 +5209,7 @@ def _manifest_stages(pipeline_type: str) -> list[dict]:
                 {
                     "name": stage["name"],
                     "gated": bool(stage.get("gated")),
+                    "optional": bool(stage.get("optional")),
                     "produces": [
                         str(name) for name in (stage.get("produces") or [])
                         if isinstance(name, str) and name
@@ -4577,7 +5230,7 @@ def _manifest_stages(pipeline_type: str) -> list[dict]:
     except Exception:
         names = list(STAGE_ARTIFACTS)
     return [
-        {"name": name, "gated": False, "produces": []}
+        {"name": name, "gated": False, "optional": False, "produces": []}
         for name in names
     ]
 
@@ -4634,6 +5287,7 @@ def _first_applicable_incomplete_stage(stages: list[dict]) -> Optional[dict]:
             stage["name"] == NARRATION_STAGE
             and stage["status"] == "pending"
             and stage.get("optional")
+            and stage.get("pipeline_type") != "openmontage-simple"
             and any(later["status"] != "pending" for later in stages[index + 1:])
         )
     ), None)
@@ -4781,6 +5435,8 @@ def get_progress(project_dir: Path) -> dict:
     pipeline_type = _project_pipeline_type(project_dir, checkpoints)
     stage_defs = _manifest_stages(pipeline_type)[:MAX_PROGRESS_STAGES]
     standalone = _load_standalone_artifacts(project_dir)
+    simple = pipeline_type == "openmontage-simple"
+    canonical_documents = _canonical_document_descriptors(project_dir) if simple else []
     document_index = _document_index(project_dir)
 
     awaiting_stage: Optional[str] = None
@@ -4820,6 +5476,11 @@ def get_progress(project_dir: Path) -> dict:
         completed = status == "completed" and not (
             pipeline_type == "openmontage-studio" and status == "awaiting_human" and not stage_gated and not legacy_ungated
         )
+        if simple and name == NARRATION_STAGE and completed:
+            from lib.checkpoint import _simple_narration_completion_is_current
+            if not _simple_narration_completion_is_current(project_dir, checkpoint or {}):
+                completed = False
+                status = "in_progress"
         receipt = _latest_approval_receipt(project_dir, name) if pipeline_type == "openmontage-studio" else None
         receipt_current = _receipt_is_current(project_dir, name, checkpoint, receipt, standalone)
         checkpoint_metadata = checkpoint.get("metadata") if isinstance(checkpoint, dict) and isinstance(checkpoint.get("metadata"), dict) else {}
@@ -4839,7 +5500,7 @@ def get_progress(project_dir: Path) -> dict:
             approval_is_current(project_dir, name, checkpoint)
             if pipeline_type == "openmontage-studio" and stage_gated
             else not stage_gated if pipeline_type == "openmontage-studio"
-            else bool(isinstance(checkpoint, dict) and checkpoint.get("human_approved"))
+            else not stage_gated
         )
         optional_not_selected = checkpoint_metadata.get("optional_branch") == "not_selected"
         if optional_not_selected:
@@ -4866,6 +5527,11 @@ def get_progress(project_dir: Path) -> dict:
             if len(artifact_previews) >= MAX_STAGE_ARTIFACTS:
                 break
             resolved = None
+            if optional_not_selected and name == NARRATION_STAGE and simple:
+                preview = _artifact_preview(artifact_name, None, project_dir)
+                preview["available"] = False
+                artifact_previews.append(preview)
+                continue
             if optional_not_selected and name == NARRATION_STAGE:
                 pass
             elif artifact_name in standalone:
@@ -4896,9 +5562,32 @@ def get_progress(project_dir: Path) -> dict:
                 finished_video = _finished_video_record(project_dir)
             except StudioError as exc:
                 finished_video = {"error": exc.detail}
+        stage_documents = ([] if optional_not_selected and name == NARRATION_STAGE
+                           else _documents_for_stage(name, checkpoint, document_index))
+        if simple:
+            stage_documents = []
+            for item in canonical_documents:
+                if item["stage"] != name or (name == NARRATION_STAGE and optional_not_selected):
+                    continue
+                view = _canonical_document_view(item, include_content=False)
+                stage_documents.append({
+                    "doc_id": view["doc_id"],
+                    "title": view["title"],
+                    "kind": view["kind"],
+                    "canonical_stage": name,
+                    "latest_version": 1,
+                    "latest_sha256": view["latest_sha256"],
+                    "projection_status": "canonical",
+                    "artifact_digest": view["artifact_digest"],
+                    "updated_at": view["updated_at"],
+                    "available": True,
+                    "read_only": True,
+                    "document_source": "canonical",
+                })
         stage_view: dict[str, Any] = {
             "name": name,
             "label": _stage_label(name),
+            "pipeline_type": pipeline_type,
             "review_fingerprint": checkpoint_fingerprint(checkpoint, project_dir) if awaiting_review and isinstance(checkpoint, dict) else None,
             # ``gate`` is the manifest's human_approval_default; ``gated`` is
             # kept as the field name the board's stage rail already uses.
@@ -4915,8 +5604,7 @@ def get_progress(project_dir: Path) -> dict:
             "awaiting_human": status == "awaiting_human" and stage_gated and not optional_not_selected,
             "produces": produces,
             "artifacts": artifact_previews,
-            "documents": ([] if optional_not_selected and name == NARRATION_STAGE
-                          else _documents_for_stage(name, checkpoint, document_index)),
+            "documents": stage_documents,
             "finished_video": finished_video,
             "timestamp": checkpoint.get("timestamp") if isinstance(checkpoint, dict) else None,
         }

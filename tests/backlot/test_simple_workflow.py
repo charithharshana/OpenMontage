@@ -35,8 +35,12 @@ def _complete_through_edit(project: Path) -> None:
     proposal = sample_artifact("proposal_packet")
     proposal["approval"]["status"] = "pending"
     write_checkpoint(root, project.name, "proposal", "completed", {"proposal_packet": proposal}, pipeline_type=pipeline)
-    write_checkpoint(root, project.name, "script", "completed", {"script": _script()}, pipeline_type=pipeline)
-    assert get_next_stage(root, project.name, pipeline) == "scene_plan"
+    script = _script()
+    write_checkpoint(root, project.name, "script", "completed", {"script": script}, pipeline_type=pipeline)
+    _write_json(project / "artifacts" / "script.json", script)
+    assert get_next_stage(root, project.name, pipeline) == "narration_lines"
+    skipped = studio.select_narration_branch(project, "not_selected", actor="test")
+    assert skipped["next_stage"] == "scene_plan"
     write_checkpoint(root, project.name, "scene_plan", "completed", {"scene_plan": sample_artifact("scene_plan")}, pipeline_type=pipeline)
     write_checkpoint(root, project.name, "assets", "completed", {"asset_manifest": sample_artifact("asset_manifest")}, pipeline_type=pipeline)
     edit = sample_artifact("edit_decisions")
@@ -162,13 +166,17 @@ def test_simple_manifest_uses_dedicated_ungated_directors():
         assert "awaiting_human" not in text or stage["name"] in {"script", "compose"}
 
 
-def test_simple_pipeline_has_no_narration_prerequisite_or_approval_gates(tmp_path):
+def test_simple_pipeline_requires_explicit_narration_decision_without_approval_gates(tmp_path):
     project = init_project("film", title="Film", pipeline_type="openmontage-simple", pipeline_dir=tmp_path)
     _complete_through_edit(project)
 
     assert get_next_stage(tmp_path, "film", "openmontage-simple") == "compose"
-    assert not (tmp_path / "film" / "checkpoint_narration_lines.json").exists()
-    for stage in ("research", "proposal", "script", "scene_plan", "assets", "edit"):
+    narration = json.loads((project / "checkpoint_narration_lines.json").read_text(encoding="utf-8"))
+    assert narration["status"] == "completed"
+    assert narration["metadata"]["optional_branch"] == "not_selected"
+    assert narration["artifacts"] == {}
+    assert not (project / "artifacts" / "narration_lines.json").exists()
+    for stage in ("research", "proposal", "script", "narration_lines", "scene_plan", "assets", "edit"):
         checkpoint = json.loads((project / f"checkpoint_{stage}.json").read_text(encoding="utf-8"))
         assert checkpoint["status"] == "completed"
         assert checkpoint["human_approval_required"] is False

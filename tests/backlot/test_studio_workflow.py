@@ -135,6 +135,16 @@ def test_workflow_guidance_mocked_ui_removes_setup_panel_and_preserves_documents
     assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
 
 
+def test_simple_narration_ui_preserves_explicit_workflow_contract() -> None:
+    result = subprocess.run(
+        ["node", str(REPO_ROOT / "tests" / "backlot" / "simple_narration_ui_harness.mjs")],
+        capture_output=True,
+        cwd=REPO_ROOT,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+
+
 def test_approved_fingerprint_is_reproducible_from_approved_state(tmp_path):
     project = tmp_path / "film"
     script = _openmontage_script_gate(project)

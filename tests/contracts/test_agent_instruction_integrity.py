@@ -32,17 +32,29 @@ def test_explainer_directors_do_not_reference_fictitious_submit_functions() -> N
         assert "handle_explainer_" not in text
 
 
-def test_openmontage_unified_workflow_defers_language_to_explicit_production_needs() -> None:
-    skill_path = REPO_ROOT.parent.parent / ".kilo" / "skills" / "openmontage-video" / "SKILL.md"
+def test_openmontage_simple_workflow_supports_sinhala_and_optional_ungated_narration() -> None:
+    parent_root = REPO_ROOT.parent.parent
+    skill_path = parent_root / ".kilo" / "skills" / "openmontage-video" / "SKILL.md"
+    director_path = REPO_ROOT / "skills/pipelines/openmontage-simple/narration-director.md"
     if not skill_path.is_file():
         import pytest
         pytest.skip("OpenMontage parent integration skills are not present in a standalone module checkout")
     text = skill_path.read_text(encoding="utf-8")
+    director = director_path.read_text(encoding="utf-8")
+    manifest = _read("pipeline_defs/openmontage-simple.yaml")
+    narration_stage = manifest.split("  - name: narration_lines", 1)[1].split("  - name: scene_plan", 1)[0]
+    assert "optional: true" in narration_stage
+    assert "human_approval_default: false" in narration_stage
     assert "monolingual source script" in text
     assert "Ask only for missing information" in text
-    assert "Narration is optional" in text
-    assert "ASR/transcription is optional in simple mode" in text
-    assert "Target or translation language" not in text
+    assert "Sinhala (`si`) production translation" in text
+    assert "Sinhala (`si`) production translation" in director
+    assert "Production translation requires its own explicit route and consent" in text
+    assert "Production translation is a separate paid language operation with its own explicit consent" in director
+    assert "The user must explicitly choose **Done** or **Skip narration**" in text
+    assert "this is not an approval wait, an approval request, or an approval receipt" in text
+    assert "ASR is not required after Skip" in director
+    assert "Narration and ASR may be absent after the explicit Skip" in text
     assert "every stage has `human_approval_default: false`" in text
     assert "Advanced Studio mode (explicit opt-in)" in text
 
@@ -54,9 +66,8 @@ def test_openmontage_studio_instructions_exclude_translation_workflows() -> None
         "docs/adr/0002-openmontage-studio-workflow.md",
         "docs/adr/0003-prepare-narration-in-backlot.md",
         "docs/adr/0004-studio-approval-and-canonical-projections.md",
-        "GLOSSARY.md",
-        ".kilo/skills/openmontage-video/SKILL.md",
         ".kilo/skills/openmontage-provider-routes/SKILL.md",
+        ".kilo/skills/openmontage-video/references/studio-contract.md",
     ]
     missing_parent_files = [path for path in relative_files if not (parent_root / path).is_file()]
     if missing_parent_files:
@@ -71,6 +82,14 @@ def test_openmontage_studio_instructions_exclude_translation_workflows() -> None
         REPO_ROOT / "pipeline_defs/openmontage-studio.yaml",
         REPO_ROOT / "README.md",
     ])
+    unified_skill_path = parent_root / ".kilo/skills/openmontage-video/SKILL.md"
+    if not unified_skill_path.is_file():
+        import pytest
+        pytest.skip("OpenMontage parent integration skills are not present in a standalone module checkout")
+    unified_skill = unified_skill_path.read_text(encoding="utf-8")
+    advanced_heading = "## Advanced Studio mode (explicit opt-in)"
+    assert advanced_heading in unified_skill
+    advanced_skill_text = unified_skill.split(advanced_heading, 1)[1]
     forbidden = re.compile(
         r"translat|target[_ -]?language|targetLanguage|reading[ -]preview|"
         r"production[ _-]?audio[ _-]?language|production[ _-]?language|"
@@ -109,6 +128,7 @@ def test_openmontage_studio_instructions_exclude_translation_workflows() -> None
                 retained_lines.append(line)
             text = "\n".join(retained_lines)
         assert not forbidden.search(text), path
+    assert not forbidden.search(advanced_skill_text), unified_skill_path
 
 
 def test_openmontage_workflow_instructions_exclude_text_generation_routes() -> None:

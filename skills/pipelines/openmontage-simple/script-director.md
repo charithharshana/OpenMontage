@@ -2,6 +2,6 @@
 
 Reuse a valid supplied script when possible. Otherwise author a coherent monolingual source script directly; do not use an external text-generation provider. Follow the selected concept, duration, audience, delivery cues, and research evidence. Every factual claim needs a real source reference; soften or remove unsupported claims.
 
-Write and validate `artifacts/script.json`. For source-only production, use section timings for later scenes. Optional narration does not require a separate narration-lines stage in simple mode.
+Write and validate `artifacts/script.json`. Keep the source Script monolingual; Sinhala translation and comparison belong to the following narration checkpoint and never rewrite this source artifact. For a later source-only branch, use section timings for scenes.
 
-Self-review and complete the script checkpoint automatically with `human_approval_required: false` and `human_approved: false`. Do not write `awaiting_human`, call a Backlot document route, create a projection, request a script receipt, or end the turn for approval.
+Self-review and complete the script checkpoint automatically with `human_approval_required: false` and `human_approved: false`. Verify the derived read-only `script` canonical projection is visible in Documents at `/studio/<project-id>#documents`. Do not request a script receipt or end the turn for Script approval. Then enter the narration workflow pause: offer Open Narration Studio at `/studio/<project-id>#narration` and end the turn with `/openmontage-video <project-id>` as the resume command. The pause is not an approval gate.
