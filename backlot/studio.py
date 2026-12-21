@@ -2517,7 +2517,7 @@ def get_narration(project_dir: Path) -> dict:
 
 
 def prepare_narration_from_script(project_dir: Path) -> dict:
-    """Create the canonical editable line artifact from an approved script."""
+    """Create editable narration lines from the written script before acceptance."""
     project_dir = Path(project_dir)
     with _LOCK:
         _reject_source_only_narration(project_dir)
@@ -2525,17 +2525,13 @@ def prepare_narration_from_script(project_dir: Path) -> dict:
         if existing["present"]:
             raise StudioError(409, "narration_lines already exists; reload it instead")
         checkpoint = _load_json(project_dir / "checkpoint_script.json")
-        if not isinstance(checkpoint, dict) or checkpoint.get("status") != "completed" or checkpoint.get("human_approved") is not True:
-            raise StudioError(409, "the script must pass its approval gate before narration preparation")
-        if checkpoint.get("pipeline_type") == "openmontage-studio":
-            if not approval_is_current(project_dir, "script", checkpoint):
-                raise StudioError(409, "the source Script must have a current Studio approval receipt before narration preparation")
-        artifacts = checkpoint.get("artifacts") or {}
+        artifacts = checkpoint.get("artifacts") if isinstance(checkpoint, dict) else None
         script = artifacts.get("script") if isinstance(artifacts, dict) else None
         if not isinstance(script, dict):
             script = _load_json(project_dir / "artifacts" / "script.json")
         if not isinstance(script, dict):
-            raise StudioError(404, "approved script artifact is unavailable")
+            raise StudioError(404, "written script artifact is unavailable")
+        prepared_before_acceptance = not approval_is_current(project_dir, "script", checkpoint)
         scene_checkpoint = _load_json(project_dir / "checkpoint_scene_plan.json")
         scene_plan = None
         if isinstance(scene_checkpoint, dict) and scene_checkpoint.get("status") == "completed":
@@ -2550,7 +2546,7 @@ def prepare_narration_from_script(project_dir: Path) -> dict:
             scenes_by_section.setdefault(str(scene["script_section_id"]), []).append(str(scene["id"]))
         sections = script.get("sections")
         if not isinstance(sections, list) or not sections:
-            raise StudioError(422, "approved script has no sections to prepare")
+            raise StudioError(422, "written script has no sections to prepare")
         source_language = _first_text(script.get("source_language"), script.get("language"), "en")
         lines = []
         for index, section in enumerate(sections, 1):
@@ -2587,7 +2583,7 @@ def prepare_narration_from_script(project_dir: Path) -> dict:
                     row["direction"] = direction
                 lines.append(row)
         if not lines:
-            raise StudioError(422, "approved script has no spoken text")
+            raise StudioError(422, "written script has no spoken text")
         ids = [line["line_id"] for line in lines]
         if len(ids) != len(set(ids)):
             raise StudioError(422, "script sections do not produce unique narration line ids")
@@ -2599,6 +2595,7 @@ def prepare_narration_from_script(project_dir: Path) -> dict:
             "lines": lines,
             "metadata": {
                 "prepared_in_backlot": True,
+                "prepared_before_script_acceptance": prepared_before_acceptance,
                 "scene_mapping_pending": not bool(scene_plan),
                 **({"scene_plan_revision": _sha256(json.dumps(scene_plan, sort_keys=True, ensure_ascii=False).encode("utf-8"))} if scene_plan else {}),
             },

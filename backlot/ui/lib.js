@@ -128,8 +128,8 @@ export function projectViewTabs(projectId, active, { series = null, suffix = "" 
     el("span", { class: "pt-label" }, label),
     el("span", { class: "pt-sub" }, sub));
   return el("nav", { class: "project-tabs", "aria-label": "Project views" },
-    tab("overview", "Overview", "Storyboard, stages, and review gates", `/p/${id}${suffix}`),
-    tab("studio", "Studio", "Workflow, documents, channel & competitors, narration", `/studio/${id}`),
+    tab("overview", "Overview", "Project summary and current production state", `/p/${id}${suffix}`),
+    tab("studio", "Studio", "Edit, review, narration, build & export", `/studio/${id}`),
     el("a", { class: "project-library-link", href: libraryHref }, "← Back to project library"));
 }
 

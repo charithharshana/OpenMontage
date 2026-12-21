@@ -222,7 +222,8 @@ const snapshot = {
       artifacts: [{ name: "proposal_packet", label: "Proposal packet", available: true, title: "Flood map", summary: "A community-led explanation of local flood risk.", estimated_usd: 12.5,
         markdown: "# Proposal\n\n## Recommended concept\n\n**Hook:** Readable proposal evidence\n\nA plain explanation that\nwraps across two source lines.\n\n**Core message:** Prepare before the water rises.\n\n**Visual approach:** Design-led maps.\n\n**Approval:** pending" }], documents: [{ doc_id: "proposal", title: "Proposal", kind: "proposal", latest_version: 2, projection_status: "synchronized", available: true }] },
     { name: "script", label: "Script", status: "awaiting_human", gate: true, awaiting_human: true, awaiting_review: true,
-      artifacts: [{ name: "script", label: "Script", available: true, title: "Source script", markdown: "# Script\n\nA readable source line." }], documents: [] },
+      review_fingerprint: "script-review-fixture",
+      artifacts: [{ name: "script", label: "Script", available: true, title: "Source script", sha256: "b".repeat(64), markdown: "# Script\n\nA readable source line." }], documents: [{ doc_id: "script", title: "Source Script", kind: "script", latest_version: 1 }] },
     { name: "narration_lines", label: "Narration lines", status: "pending", optional: true, artifacts: [], documents: [] },
     { name: "scene_plan", label: "Scene plan", status: "pending", artifacts: [], documents: [] },
     { name: "assets", label: "Assets", status: "pending", artifacts: [], documents: [] },
@@ -231,7 +232,7 @@ const snapshot = {
     { name: "publish", label: "Publish", status: "pending", artifacts: [], documents: [] },
   ],
   progress: { pipeline_type: "openmontage-studio", pipeline_label: "OpenMontage Studio", active_stage: "script", next_action: "Review script", setup_documents: [] },
-  documents: [], channel_profile: {}, competitors: [], gate_log: [],
+  documents: [{ doc_id: "script", title: "Source Script", kind: "script", latest_version: 1 }], channel_profile: {}, competitors: [], gate_log: [],
   pending_review: null,
   narration: { found: true, editable: true, title: "Production narration", source_language: "en", target_language: "", artifact_digest: "c".repeat(64), line_count: 1,
     lines: [{ line_id: "s01-l001", scene_id: "s01", source_text: "A readable source line.", translated_text: "", source_language: "en", target_language: "", takes: [], selected_take_id: null }] },
@@ -266,6 +267,7 @@ let mockDecisionResponse = null;
 let mockDecisionError = null;
 let mockStudioResponse = null;
 let decisionGate = null;
+const windowListeners = {};
 const context = {
   console,
   document,
@@ -277,7 +279,7 @@ const context = {
   localStorage: { getItem() { return null; }, setItem() {} },
   sessionStorage: { getItem() { return null; }, setItem() {} },
   window: {
-    addEventListener() {},
+    addEventListener(name, callback) { (windowListeners[name] ||= []).push(callback); },
     confirm(message) { context.confirmations.push(String(message)); return context.confirmResponse !== false; },
     alert(message) { context.alerts.push(String(message)); },
   },
@@ -296,6 +298,7 @@ const context = {
     let payload = mockStudioResponse || snapshot;
     if (String(url).includes("/api/project/")) payload = board;
     if (String(url).match(/^\/api\/studio\/[^/]+$/) && (!options.method || options.method === "GET")) payload = mockStudioResponse || (context.__studioTest ? context.__studioTest.getState().snapshot : snapshot);
+    if (String(url).match(/^\/api\/studio\/[^/]+\/narration$/) && (!options.method || options.method === "GET")) payload = context.__studioTest ? context.__studioTest.getState().narration : snapshot.narration;
     if (String(url).includes("/documents/proposal") && (!options.method || options.method === "GET")) payload = {
       doc_id: "proposal", title: "Proposal", kind: "proposal", version: 2, source: "# Proposal\n\nReadable proposal evidence",
       preview_html: "<h1>Proposal</h1>", sha256: "a".repeat(64), projection_status: "synchronized", versions: [{ version: 2, created_at: new Date().toISOString() }],
@@ -352,7 +355,7 @@ const studioCSS = fs.readFileSync(path.join(root, "backlot/ui/studio.css"), "utf
 const libSource = fs.readFileSync(path.join(root, "backlot/ui/lib.js"), "utf8").replace(/export\s+/g, "");
 const studioSource = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
   .replace(/import \{[^}]+\} from "\/ui\/lib\.js";/, "");
-vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, closeNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, confirmNarrationVoiceConsent, cancelNarrationVoiceConsent, saveNarration, translateProductionNarration, confirmNarrationTranslation, cancelNarrationTranslation, loadNarrationTranslationModels, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, refreshAggregate, setDocDirty: (value) => { docDirty = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, selectedNarrationTranslationModel, narrationTranslationModels, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationTranslationConsent, narrationTranslationStatus, narrationTranslationError, narrationVoiceSaving, narrationVoiceConsent, narrationVoicePlanBusy, narrationVoiceError, narrationStudioOpen, narrationBodyOverflow, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
+vm.runInContext(`${libSource}\n${studioSource}\n;globalThis.__studioTest = { render, switchTab, openStudioDoc, loadDoc, openNarrationStudio, closeNarrationStudio, translateSourceScript, applyAggregate, applyNarration, buildNarrationTrack, syncNarrationPlayback, refreshNarrationLine, reviewTakeTranscript, generateVoiceBatch, saveSelectedNarrationVoice, confirmNarrationVoiceConsent, cancelNarrationVoiceConsent, saveNarration, translateProductionNarration, confirmNarrationTranslation, cancelNarrationTranslation, loadNarrationTranslationModels, setSelectedNarrationVoice: (value) => { selectedNarrationVoiceId = value; }, setNarrationAudioLanguage: (value) => { narrationAudioLanguage = value; }, setPlayerTime: (value) => { if (playerAudio) playerAudio.currentTime = value; }, refreshAggregate, setDocDirty: (value) => { docDirty = value; }, getState: () => ({ snapshot, boardState, activeDoc, docDraft, docDirty, tab, legacyStatusView, legacyStatusHash, setupSection, narration, narrationDraft, narrationDirty, narrationAudioLanguage, narrationTrackLineIds, narrationTrackDurations, narrationTrackIndex, narrationTrackActive, activeNarrationLine, activeNarrationTakeId, activeNarrationField, voiceBatchSelection, selectedNarrationVoiceId, selectedNarrationTranslationModel, narrationTranslationModels, narrationRevisionWarning, selectedVoice, voiceBatchBusy, narrationTranslationBusy, narrationTranslationConsent, narrationTranslationStatus, narrationTranslationError, narrationVoiceSaving, narrationVoiceConsent, narrationVoicePlanBusy, narrationVoiceError, narrationStudioOpen, narrationBodyOverflow, scriptTranslation, scriptTranslationBusy, scriptTranslationError, lastAggregateSignature }) };`, context, { filename: "studio.js" });
 await new Promise((resolve) => setImmediate(resolve));
 
 const api = context.__studioTest;
@@ -479,19 +482,49 @@ const approvalButton = () => {
   return button;
 };
 const changesButton = () => elements.view.querySelector(".studio-decision").querySelectorAll("button").find((button) => button.textContent === "Request changes");
-api.switchTab("progress", { push: false });
+assert(["Setup", "Documents", "Narration", "Build", "Export"].every((label) => elements.tabs.querySelectorAll("button").some((node) => node.textContent === label)), "Approved Studio navigation is missing");
+assert(!elements.tabs.textContent.includes("Progress") && !elements.tabs.textContent.includes("Workflow"), "Standalone Progress or Workflow remains a primary destination");
+await api.switchTab("build", { push: false });
 api.render();
 const text = elements.view.textContent;
-for (const label of ["Proposal", "Script", "Narration", "Scene Plan", "Assets", "Edit", "Finished video", "Local export"]) {
-  assert(text.includes(label), `Missing visible workspace stage: ${label}`);
-}
-assert(!elements.tabs.textContent.includes("Workflow"), "Removed Workflow tab is still visible");
-assert(text.includes("Open document"), "Stage buttons do not open documents directly");
+for (const label of ["Scene Plan", "Assets", "Edit", "Finished video"]) assert(text.includes(label), `Build workspace is missing ${label}`);
+assert(elements.view.querySelector("[data-workflow-context]"), "Compact workflow next-action context is missing");
+await api.switchTab("setup", { push: false });
+api.render();
+assert(elements.view.querySelector(".studio-setup-nav")?.textContent.includes("Channel") && elements.view.querySelector(".studio-setup-nav")?.textContent.includes("Competitors"), "Channel and Competitors are not grouped in Setup");
+await api.switchTab("documents", { push: false });
 assert(!text.includes("STUDIO UNAVAILABLE"), "Studio did not boot");
+await api.switchTab("channel", { push: false });
+assert(api.getState().tab === "setup" && api.getState().setupSection === "channel" && context.location.hash === "#setup", "Legacy Channel destination did not route into Setup");
+await api.switchTab("competitors", { push: false });
+assert(api.getState().tab === "setup" && api.getState().setupSection === "competitors", "Legacy Competitors destination did not select its Setup section");
+await api.switchTab("progress", { push: false });
+assert(api.getState().tab === "build" && api.getState().legacyStatusView && context.location.hash === "#progress", "Legacy Progress hash was not preserved");
+assert(elements.view.querySelector("[data-compact-status]") && !elements.view.querySelector(".studio-progress"), "Legacy Progress did not route into compact status");
+context.location.hash = "#overview";
+for (const listener of windowListeners.hashchange || []) await listener({ target: context.window });
+await flush();
+assert(api.getState().legacyStatusView && context.location.hash === "#overview", "Direct legacy Overview hashchange lost its alias");
+context.location.hash = "#build";
+for (const listener of windowListeners.hashchange || []) await listener({ target: context.window });
+await flush();
+assert(api.getState().tab === "build" && !api.getState().legacyStatusView && context.location.hash === "#build", "Canonical Build hashchange retained compact status");
+context.location.hash = "#progress";
+for (const listener of windowListeners.hashchange || []) await listener({ target: context.window });
+await flush();
+await api.openStudioDoc("script");
+assert(api.getState().tab === "documents" && !api.getState().legacyStatusView && context.location.hash === "", "Document navigation retained stale compact-status routing");
 
 await api.openStudioDoc("script");
 const state = api.getState();
 assert(state.activeDoc, "Document editor did not open");
+const inlineApproval = elements.view.querySelector("[data-script-review-footer]");
+assert(inlineApproval && inlineApproval.closest(".studio-doc-editor"), "Script approval is not inside the Script document editor");
+assert(inlineApproval.textContent.includes("Source Script approval") && inlineApproval.textContent.includes("Waiting for your review"), "Inline Script approval status is missing");
+assert(inlineApproval.querySelector('[data-inline-script-approval]'), "Inline Script decision controls are missing");
+assert(inlineApproval.querySelector(".studio-notes"), "Request-changes note is missing from inline Script approval");
+assert(inlineApproval.querySelectorAll("button").some((button) => button.textContent === "Approve script"), "Inline Approve script action is missing");
+assert(inlineApproval.querySelectorAll("button").some((button) => button.textContent === "Request changes"), "Inline Request changes action is missing");
 assert(elements.view.querySelectorAll("textarea").length >= 1, "Document source editor missing");
 const editor = elements.view.querySelectorAll("textarea")[0];
 editor.value = "# Live draft";
@@ -1153,7 +1186,7 @@ await flush();
 assert(audioInstances.at(-1).paused && legacyRow.querySelector(".narration-line-play").getAttribute("aria-label") === "Play line 01", "Fallback Pause did not restore Play");
 
 api.applyAggregate(structuredClone(snapshot));
-api.switchTab("progress", { push: false });
+api.switchTab("build", { push: false });
 api.render();
 
 const protectedSnapshot = structuredClone(snapshot);
@@ -1176,7 +1209,7 @@ assert(document.getElementById("studioActivity")?.textContent.includes("newer ve
 assert(api.getState().docDirty, "SSE refresh cleared the dirty editor state");
 api.setDocDirty(false);
 document.activeElement = document.body;
-api.switchTab("progress", { push: false });
+api.switchTab("build", { push: false });
 api.render();
 const safeUpdated = await api.refreshAggregate();
 assert(safeUpdated, "unprotected Progress did not accept the newer aggregate");

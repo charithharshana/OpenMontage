@@ -174,7 +174,7 @@ async function studioHarness() {
   };
   const context = {
     console, document,
-    location: { pathname: "/studio/film", search: "", hash: "#progress", assign() {} },
+    location: { pathname: "/studio/film", search: "", hash: "#export", assign() {} },
     history: { pushState() {}, replaceState() {} },
     localStorage: { getItem() { return null; }, setItem() {} },
     sessionStorage: { getItem() { return null; }, setItem() {} },
@@ -194,8 +194,9 @@ async function studioHarness() {
   vm.createContext(context);
   const source = fs.readFileSync(path.join(root, "backlot/ui/studio.js"), "utf8")
     .replace(/import\s*\{[\s\S]*?\}\s*from\s*"\/ui\/lib\.js";/, "");
-  vm.runInContext(`${libSource}\n${source}\n;globalThis.__exportTest = { render, applyAggregate, getState: () => ({ snapshot, boardState }) };`, context, { filename: "studio.js" });
+  vm.runInContext(`${libSource}\n${source}\n;globalThis.__exportTest = { render, switchTab, applyAggregate, getState: () => ({ snapshot, boardState }) };`, context, { filename: "studio.js" });
   await flush();
+  await context.__exportTest.switchTab("export", { push: false });
   context.__exportTest.render();
 
   const open = elements.view.querySelector("a[data-export-action='open']");

@@ -111,15 +111,38 @@ def test_approved_script_can_be_prepared_before_narration_stage(tmp_path):
     assert narration["lines"][0]["scene_id"] == "section-1"
 
 
-def test_unapproved_script_cannot_be_prepared(tmp_path):
+def test_written_script_can_be_prepared_before_acceptance(tmp_path):
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
-    (artifacts / "script.json").write_text("{}", encoding="utf-8")
+    script = {
+        "version": "1.0", "title": "Solar panels", "total_duration_seconds": 8,
+        "sections": [{"id": "section-1", "text": "Sunlight reaches the panel."}],
+    }
+    (artifacts / "script.json").write_text(json.dumps(script), encoding="utf-8")
+    checkpoint_path = tmp_path / "checkpoint_script.json"
+    checkpoint_path.write_text(json.dumps({
+        "stage": "script", "status": "awaiting_human", "human_approved": False,
+        "pipeline_type": "openmontage-studio", "artifacts": {"script": script},
+    }), encoding="utf-8")
+    checkpoint_before = checkpoint_path.read_bytes()
+
+    narration = studio.prepare_narration_from_script(tmp_path)
+
+    assert narration["found"] is True
+    assert narration["editable"] is True
+    assert narration["lines"][0]["source_text"] == "Sunlight reaches the panel."
+    artifact = json.loads((artifacts / "narration_lines.json").read_text(encoding="utf-8"))
+    assert artifact["metadata"]["prepared_before_script_acceptance"] is True
+    assert checkpoint_path.read_bytes() == checkpoint_before
+    assert studio.approval_is_current(tmp_path, "script") is False
+
+
+def test_missing_written_script_cannot_be_prepared(tmp_path):
     (tmp_path / "checkpoint_script.json").write_text(json.dumps({
         "stage": "script", "status": "awaiting_human", "human_approved": False,
         "artifacts": {},
     }), encoding="utf-8")
-    with pytest.raises(studio.StudioError, match="must pass its approval gate"):
+    with pytest.raises(studio.StudioError, match="written script artifact is unavailable"):
         studio.prepare_narration_from_script(tmp_path)
 
 

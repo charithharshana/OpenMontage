@@ -41,6 +41,47 @@
 }
 .studio-tab:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 
+.studio-link-button {
+  padding: 0; border: 0; background: transparent; color: var(--blue);
+  font: inherit; text-decoration: underline; cursor: pointer;
+}
+.studio-workflow-context {
+  display: grid; gap: 12px; min-width: 0; padding: 14px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2);
+}
+.studio-workflow-groups { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.studio-workflow-group {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 36px;
+  padding: 6px 10px; border: 1px solid var(--border); border-radius: 5px;
+  background: var(--surface); color: var(--text-2); cursor: pointer;
+  font-family: var(--mono); font-size: calc(10px * var(--fs-scale)); text-transform: uppercase;
+}
+.studio-workflow-group.complete { color: var(--green); border-color: rgba(79, 194, 131, .35); }
+.studio-workflow-group.attention { color: var(--amber); border-color: rgba(240, 168, 60, .45); }
+.studio-workflow-next { display: grid; gap: 6px; min-width: 0; }
+.studio-workflow-next p { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+.studio-workflow-next .studio-btn { justify-self: start; }
+.studio-workflow-count { color: var(--text-3); font-family: var(--mono); font-size: calc(10px * var(--fs-scale)); }
+.studio-setup-heading { display: grid; gap: 14px; min-width: 0; }
+.studio-setup-heading h2, .studio-build-workspace h2, .studio-export-workspace h2 { margin: 0 0 6px; }
+.studio-setup-nav { display: flex; gap: 6px; flex-wrap: wrap; }
+.studio-build-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; }
+.studio-build-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  width: 100%; min-width: 0; min-height: 44px; padding: 12px; text-align: left;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); color: var(--text); cursor: pointer;
+}
+.studio-build-item > * { min-width: 0; overflow-wrap: anywhere; }
+.studio-script-review-footer {
+  display: grid; gap: 12px; min-width: 0; padding: 16px;
+  border: 1px solid rgba(240, 168, 60, .38); border-radius: 8px; background: var(--surface-2);
+}
+.studio-script-review-status { display: grid; gap: 6px; min-width: 0; }
+.studio-script-review-status h3 { margin: 0; }
+.studio-script-review-status .chip { justify-self: start; }
+.studio-inline-approval { margin: 0; }
+.studio-translation-handoff { padding: 12px; border-left: 2px solid var(--blue); background: var(--surface-2); }
+
 .studio-view { padding-top: 26px; min-width: 0; max-width: 100%; }
 
 .studio-stack { display: flex; flex-direction: column; gap: 20px; min-width: 0; max-width: 100%; }
@@ -969,4 +1010,25 @@ textarea.studio-input { resize: vertical; width: 100%; }
   .studio-receipt-grid { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .studio-receipt-grid dd { margin-bottom: 8px; }
   .studio-export-actions .studio-btn { flex-basis: 100%; min-height: 44px; }
+}
+
+.studio-compact-status .studio-log, .studio-compact-status .studio-danger-zone { margin-top: 8px; }
+
+@media (min-width: 640px) {
+  .studio-workflow-context { grid-template-columns: minmax(0, 1fr) minmax(16rem, .8fr); align-items: center; }
+  .studio-setup-heading { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+  .studio-script-review-status { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .studio-script-review-status h3, .studio-script-review-status .studio-muted { grid-column: 1 / -1; }
+}
+
+@media (min-width: 1100px) {
+  .studio-build-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 639px) {
+  .studio-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .studio-tab { min-height: 44px; overflow-wrap: anywhere; }
+  .studio-sectionbar-label, .studio-save-badge { width: 100%; margin-left: 0; }
+  .studio-workflow-group { flex: 1 1 calc(50% - 6px); justify-content: center; min-height: 44px; }
+  .studio-workflow-next .studio-btn, .studio-script-review-footer .studio-btn { min-height: 44px; }
 }

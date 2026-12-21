@@ -25,6 +25,8 @@ const THEME_KEY = "backlot.theme";
 document.documentElement.dataset.theme = localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
 
 let tab = "documents";
+let legacyStatusView = false;
+let legacyStatusHash = "";
 let snapshot = null;          // /api/studio payload
 let boardState = null;        // /api/project state (read-only)
 let activeDocId = null;
@@ -38,6 +40,8 @@ let docActionError = "";
 let scriptTranslation = null;
 let scriptTranslationError = "";
 let scriptTranslationBusy = false;
+let narrationPreparing = false;
+let setupSection = "channel";
 let channelDraft = null;
 let channelDirty = false;
 let narration = null;
@@ -125,22 +129,50 @@ function guardUnsaved(next) {
 // Tabs
 // ---------------------------------------------------------------------------
 
-const TABS = [
+const STUDIO_TABS = [
+  ["setup", "Setup", "Channel and competitor context"],
+  ["documents", "Documents", "Source Script and versioned production documents"],
+  ["narration", "Narration", "Narration lines, production translation, voice takes, and transcripts"],
+  ["build", "Build", "Scenes, assets, edit, and finished-video review"],
+  ["export", "Export", "Reviewed local delivery"],
+];
+const GENERIC_TABS = [
   ["documents", "Documents", "Versioned project documents and stage checks"],
   ["progress", "Progress", "Stage progress and direct document links"],
   ["channel", "Channel", "Channel profile and reusable library"],
   ["competitors", "Competitors", "Competitor profiles and snapshots"],
   ["narration", "Narration", "Optional production narration and local takes"],
 ];
+const HASH_ALIASES = {
+  overview: "build",
+  workflow: "build",
+  progress: "build",
+  channel: "setup",
+  competitors: "setup",
+};
+
+function visibleTabs() {
+  return isStudioPipeline() ? STUDIO_TABS : GENERIC_TABS;
+}
 
 function tabFromHash() {
   const name = location.hash.replace(/^#/, "");
-  if (name === "overview" || name === "workflow") return "progress";
-  return TABS.some(([id]) => id === name) ? name : "documents";
+  legacyStatusView = isStudioPipeline() && ["progress", "overview", "workflow"].includes(name);
+  legacyStatusHash = legacyStatusView ? name : "";
+  if (!isStudioPipeline()) {
+    if (name === "overview" || name === "workflow") return "progress";
+    return GENERIC_TABS.some(([id]) => id === name) ? name : "documents";
+  }
+  if (name === "channel") setupSection = "channel";
+  if (name === "competitors") setupSection = "competitors";
+  const resolved = HASH_ALIASES[name] || name;
+  return STUDIO_TABS.some(([id]) => id === resolved) ? resolved : "documents";
 }
 
 function syncTabHash({ push = false } = {}) {
-  const suffix = tab === "documents" ? "" : `#${tab}`;
+  const preserveLegacy = legacyStatusView && isStudioPipeline();
+  const legacyHash = legacyStatusHash || "progress";
+  const suffix = tab === "documents" && !preserveLegacy ? "" : `#${preserveLegacy ? legacyHash : tab}`;
   const url = location.pathname + location.search + suffix;
   if (location.pathname + location.search + location.hash === url) return;
   if (push) history.pushState(null, "", url);
@@ -156,7 +188,7 @@ function renderTabs() {
   tabsNav.innerHTML = "";
   const stages = (snapshot && snapshot.stages) || (boardState && boardState.stages) || [];
   const sourceOnly = sourceOnlyNarrationSelected(stages);
-  for (const [id, label, hint] of TABS) {
+  for (const [id, label, hint] of visibleTabs()) {
     const inactive = sourceOnly && id === "narration";
     tabsNav.append(el("button", {
       type: "button",
@@ -170,10 +202,51 @@ function renderTabs() {
   }
 }
 
-function switchTab(next, { push = true } = {}) {
+async function switchTab(next, { push = true } = {}) {
   if (narrationInteractionBlocked()) return;
-  if (next === tab) return;
-  if (!guardUnsaved(next)) return;
+  const previousNavigation = {
+    tab, legacyStatusView, legacyStatusHash, setupSection,
+    hash: location.hash,
+  };
+  const navigationGeneration = ++bootGeneration;
+  if (isStudioPipeline() && ["progress", "overview", "workflow"].includes(next)) {
+    legacyStatusView = true;
+    legacyStatusHash = next;
+    next = "build";
+  } else {
+    legacyStatusView = false;
+    legacyStatusHash = "";
+  }
+  if (isStudioPipeline() && (next === "channel" || next === "competitors")) {
+    setupSection = next === "channel" ? "channel" : "competitors";
+    next = "setup";
+  }
+  if (!visibleTabs().some(([id]) => id === next)) {
+    tabFromHash();
+    renderTabs();
+    render();
+    return;
+  }
+  if (next === tab) {
+    syncTabHash({ push });
+    render();
+    return;
+  }
+  if (!guardUnsaved(next)) {
+    if (navigationGeneration === bootGeneration) {
+      tab = previousNavigation.tab;
+      legacyStatusView = previousNavigation.legacyStatusView;
+      legacyStatusHash = previousNavigation.legacyStatusHash;
+      setupSection = previousNavigation.setupSection;
+      if (location.hash !== previousNavigation.hash) history.replaceState(null, "", `${location.pathname}${location.search}${previousNavigation.hash}`);
+      renderTabs();
+      render();
+    }
+    return;
+  }
+  if (narrationStudioOpen) closeNarrationStudio();
+  if (tab === "narration") stopNarrationTrack();
+  narrationStudioOpen = false;
   docDirty = false;
   channelDirty = false;
   if (narrationDirty) resetNarrationDraft();
@@ -181,18 +254,18 @@ function switchTab(next, { push = true } = {}) {
   syncTabHash({ push });
   renderTabs();
   render();
-  if (next === "channel" || next === "competitors") {
-    const kind = next === "channel" ? "channels" : "competitors";
-    if (!library[kind].items && !library[kind].loading) {
-      loadLibrary(kind).then(() => { if (tab === next) render(); });
+  if (next === "setup" || next === "channel" || next === "competitors") {
+    for (const kind of ["channels", "competitors"]) {
+      if (!library[kind].items && !library[kind].loading) {
+        loadLibrary(kind).then(() => { if (tab === "setup" || tab === kind.slice(0, -1)) render(); });
+      }
     }
   }
   if (next === "narration" && !sourceOnlyNarrationSelected((snapshot && snapshot.stages) || (boardState && boardState.stages) || [])) {
-    // Take a fresh digest so a save is bound to the artifact now on disk.
     api(`/api/studio/${pid}/narration`).then((fresh) => {
-      if (tab === "narration" && !narrationDirty) { applyNarration(fresh); render(); }
+      if (tab === "narration" && navigationGeneration === bootGeneration && !narrationDirty) { applyNarration(fresh); render(); }
     }).catch((err) => {
-      if (tab === "narration") { narrationError = String(err.message || err); render(); }
+      if (tab === "narration" && navigationGeneration === bootGeneration) { narrationError = String(err.message || err); render(); }
     });
   }
 }
@@ -204,6 +277,11 @@ async function openStudioDoc(docId, version) {
   if (!guardUnsaved(docId)) return;
   try {
     await loadDoc(docId, version);
+    if (tab === "narration") stopNarrationTrack();
+    if (narrationStudioOpen) closeNarrationStudio();
+    narrationStudioOpen = false;
+    legacyStatusView = false;
+    legacyStatusHash = "";
     tab = "documents";
     syncTabHash({ push: true });
     renderTabs();
@@ -219,7 +297,9 @@ async function openStudioDoc(docId, version) {
 // ---------------------------------------------------------------------------
 
 async function loadStudio() {
-  snapshot = await api(`/api/studio/${pid}`);
+  const fresh = await api(`/api/studio/${pid}`);
+  if (!fresh.narration && narration) fresh.narration = narration;
+  snapshot = fresh;
   if (!narrationDirty) {
     narration = snapshot.narration;
     resetNarrationDraft();
@@ -311,12 +391,12 @@ function showActivityNotice() {
 }
 
 function applyAggregate(fresh) {
-  if (scriptTranslation && activeDoc && activeDocId === "script") {
+  if (scriptTranslation) {
     const currentScript = (fresh.stages || []).find((stage) => stage.name === "script");
     const currentArtifact = (currentScript && currentScript.artifacts || []).find((artifact) => artifact.name === "script");
     if (currentArtifact && currentArtifact.sha256 && currentArtifact.sha256 !== scriptTranslation.digest) {
       scriptTranslation = null;
-      scriptTranslationError = "Source Script changed; the ephemeral reading preview was cleared. Reload the Script before requesting another.";
+      scriptTranslationError = "Source Script changed; the temporary reading translation was cleared. Create a new reading translation if needed.";
     }
   }
   if (!narrationDirty && !narrationStudioOpen) {
@@ -606,12 +686,12 @@ const WORKSPACE_STAGES = [
   { key: "brief", label: "Brief", docId: "brief", empty: "No Brief document yet. The agent prepares the channel, audience, runtime, and delivery brief for editing." },
   { key: "research", label: "Research", empty: "Research has not produced a readable brief yet." },
   { key: "proposal", label: "Proposal", empty: "No Proposal document yet. The agent prepares concepts and production choices for editing." },
-  { key: "script", label: "Script", empty: "No agent-authored source Script yet. Studio does not expose source-script AI generation." },
-  { key: "narration_lines", label: "Narration (optional)", optional: true, empty: "Optional production branch not selected. Source-only films continue without narration. Script reading translation is a separate ephemeral UI aid in the Script editor." },
-  { key: "scene_plan", label: "Scene Plan", empty: "No scene plan yet. Scenes reference stable narration line IDs when narration is used." },
-  { key: "assets", label: "Assets", empty: "No asset manifest yet." },
-  { key: "edit", label: "Edit", empty: "No edit decisions yet." },
-  { key: "compose", label: "Finished video", empty: "No rendered video yet. Compose must record its exact file and final review." },
+  { key: "script", label: "Source Script", empty: "No Source Script has been prepared for review yet." },
+  { key: "narration_lines", label: "Narration lines (optional)", optional: true, empty: "Production narration was not selected. You can continue without generated narration or prepare Narration lines in Narration Studio." },
+  { key: "scene_plan", label: "Scene Plan", empty: "No Scene Plan has been prepared yet." },
+  { key: "assets", label: "Assets", empty: "No production assets have been prepared yet." },
+  { key: "edit", label: "Edit", empty: "No edit decisions have been prepared yet." },
+  { key: "compose", label: "Finished video", empty: "The finished video is not ready for review yet." },
   { key: "publish", label: "Local export", empty: "No local export package yet. Export follows the finished-video check; external publishing is out of scope." },
 ];
 
@@ -624,7 +704,7 @@ function workspaceStages() {
         key: stage.name,
         label: stage.label || stage.name.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase()),
         optional: Boolean(stage.optional),
-        empty: "No artifact has been produced for this stage yet.",
+        empty: "This production work has not been prepared yet.",
       })),
       ...WORKSPACE_STAGES.filter((definition) => !actual.has(definition.key))]
     : WORKSPACE_STAGES;
@@ -925,7 +1005,7 @@ function genericDecisionPanel(st) {
   );
 }
 
-function decisionPanel(st) {
+function decisionPanel(st, { inline = false } = {}) {
   if (!isStudioPipeline()) return genericDecisionPanel(st);
   if (!["script", "compose"].includes(st.name)) return null;
   const globalReview = (snapshot && snapshot.pending_review) || null;
@@ -1005,11 +1085,11 @@ function decisionPanel(st) {
       changes.disabled = busy;
     }
   }
-  return el("section", { class: "studio-decision studio-next", "aria-label": `${st.label || st.name} review` },
-    el("h3", {}, compose ? "Finished video check" : "Script check"),
+  return el("section", { class: `studio-decision studio-next${inline ? " studio-inline-approval" : ""}`, "aria-label": `${st.label || st.name} review`, "data-inline-script-approval": inline && !compose ? "1" : null },
+    el("h3", {}, compose ? "Finished video check" : "Source Script review"),
     el("p", {}, compose
       ? "Play and inspect this exact rendered video. Approval allows the subsequent local export; it does not upload anything."
-      : "Read the current Script document, then approve it or request changes."),
+      : "Review the Source Script above. Approval applies to this exact revision; request changes with a note for the next revision."),
     compose && video.error ? el("p", { class: "studio-error" }, video.error) : null,
     compose && !video.error ? el("div", { class: "studio-video-facts" },
       el("span", {}, video.name || "Finished video"),
@@ -1018,7 +1098,7 @@ function decisionPanel(st) {
       typeof video.has_audio === "boolean" ? el("span", {}, video.has_audio ? "Audio present" : "No audio detected") : null,
       video.bytes ? el("span", {}, `Size: ${(video.bytes / 1048576).toFixed(1)} MB`) : null) : null,
     player,
-    documentButtons.length ? el("div", { class: "studio-row" }, documentButtons) : el("p", { class: "studio-muted" }, "Open the matching stage document from Progress before approving."),
+    documentButtons.length && !inline ? el("div", { class: "studio-row" }, documentButtons) : !inline ? el("p", { class: "studio-muted" }, "Open the matching stage document from Build before approving.") : null,
     notes,
     el("div", { class: "studio-row" }, approve, changes),
     status,
@@ -1031,29 +1111,18 @@ function approvalReceipt(step) {
     step.approval_status === "stale" ? "A newer revision needs review." : "Review recorded for this revision.");
 }
 
-function openStageDocument(docId) {
-  if (narrationStudioOpen) {
-    closeNarrationStudio();
-    narrationDirty = false;
-    narrationStudioOpen = false;
-  }
-  tab = "documents";
-  openStudioDoc(docId);
+async function openStageDocument(docId) {
+  await openStudioDoc(docId);
 }
 
-function openStageWorkspace(step) {
+async function openStageWorkspace(step) {
   if (step.name === "narration_lines") {
-    switchTab("narration");
+    await switchTab("narration");
     return;
   }
   const doc = (step.documents || []).find((item) => item.doc_id);
   if (doc) {
-    if (step.name === "narration_lines") {
-      closeNarrationStudio();
-      narrationDirty = false;
-    }
-    switchTab("documents");
-    openStudioDoc(doc.doc_id);
+    await openStudioDoc(doc.doc_id);
     return;
   }
   const expected = {
@@ -1251,13 +1320,62 @@ function nextWorkflowAction(stages, fallback) {
   const review = stages.find(needsHumanReview);
   const current = firstApplicableIncompleteStage(stages);
   const label = (step) => step.label || step.name.replace(/_/g, " ");
-  if (review) return `Next step: review ${label(review)} in this panel.`;
-  if (current && current.status === "in_progress") return `Next step: agent is working on ${label(current)}. Progress refreshes automatically.`;
-  if (current) return `Next step: continue at ${label(current)}. Completed and unselected optional stages are not reopened.`;
-  return "Next step: all applicable stages are complete. Review the local export.";
+  if (review?.name === "script") return "Next: review and approve the Source Script in Documents.";
+  if (review?.name === "compose") return "Next: inspect and approve the finished video in Build.";
+  if (review) return `Next: review ${label(review)}.`;
+  if (current?.name === "narration_lines") return "Next: prepare Narration lines or continue without production narration.";
+  if (current && current.status === "in_progress") return `Next: ${label(current)} is in progress. This page refreshes automatically.`;
+  if (current && ["scene_plan", "assets", "edit"].includes(current.name)) return `Next: continue ${label(current)} in Build.`;
+  if (current?.name === "compose") return "Next: review the finished video in Build.";
+  if (current?.name === "publish") return "Next: create the local package in Export.";
+  if (current) return `Next: continue ${label(current)} in Documents.`;
+  return "Next: the production work is complete. Review the local package in Export.";
 }
 
-function renderOverview() {
+function workflowDestination(step) {
+  if (!step) return { tab: "documents", label: "Open Documents" };
+  if (step.name === "script" || ["research", "proposal", "brief"].includes(step.name)) return { tab: "documents", label: step.name === "script" ? "Review Source Script" : "Open Documents" };
+  if (step.name === "narration_lines") return { tab: "narration", label: "Open Narration" };
+  if (step.name === "publish") return { tab: "export", label: "Open Export" };
+  return { tab: "build", label: step.name === "compose" ? "Review finished video" : "Open Build" };
+}
+
+function compactWorkflow() {
+  if (!isStudioPipeline()) return null;
+  const stages = workspaceStages().filter((step) => !step.placeholder);
+  const current = stages.find(needsHumanReview) || firstApplicableIncompleteStage(stages);
+  const destination = workflowDestination(current);
+  const complete = stages.filter((step) => step.status === "completed" && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected").length;
+  const applicable = stages.filter((step) => step.optional_branch !== "not_selected" && step.approval_status !== "not_selected").length;
+  const groups = [
+    { label: "Setup", names: ["research", "proposal"], tab: "setup" },
+    { label: "Script", names: ["script"], tab: "documents" },
+    { label: "Narration", names: ["narration_lines"], tab: "narration" },
+    { label: "Build", names: ["scene_plan", "assets", "edit", "compose"], tab: "build" },
+    { label: "Export", names: ["publish"], tab: "export" },
+  ];
+  return el("section", { class: "studio-workflow-context", "aria-label": "Production next action", "data-workflow-context": "1" },
+    el("div", { class: "studio-workflow-groups", role: "list", "aria-label": "Workspace summary" },
+      groups.map((group) => {
+        const members = stages.filter((step) => group.names.includes(step.name));
+        if (!members.length) return null;
+        const done = members.every((step) => step.status === "completed" || step.optional_branch === "not_selected" || step.approval_status === "not_selected");
+        const attention = members.some(needsHumanReview);
+        return el("button", {
+          type: "button", role: "listitem",
+          class: `studio-workflow-group${done ? " complete" : ""}${attention ? " attention" : ""}`,
+          "data-workflow-group": group.label.toLowerCase(),
+          "aria-label": `${group.label}: ${attention ? "review needed" : done ? "complete" : "in progress or not started"}`,
+          onclick: () => switchTab(group.tab),
+        }, el("span", { "aria-hidden": "true" }, done ? "✓" : attention ? "◆" : "○"), group.label);
+      })),
+    el("div", { class: "studio-workflow-next" },
+      el("span", { class: "studio-workflow-count" }, `${complete} of ${applicable} production items complete`),
+      el("p", { role: "status" }, nextWorkflowAction(stages, "")),
+      current ? el("button", { type: "button", class: "studio-btn primary", onclick: () => switchTab(destination.tab) }, destination.label) : el("button", { type: "button", class: "studio-btn", onclick: () => switchTab("export") }, "Open Export")));
+}
+
+function renderOverview({ compact = false } = {}) {
   if (!snapshot && !boardState) return el("div", { class: "studio-muted" }, "Loading board state…");
   const hasAggregate = Boolean(snapshot && snapshot.stages && snapshot.stages.length);
   const aggregate = hasAggregate
@@ -1271,8 +1389,8 @@ function renderOverview() {
   const pipelineType = (snapshot && snapshot.progress && snapshot.progress.pipeline_type)
     || (boardState && boardState.pipeline && boardState.pipeline.pipeline_type)
     || "unknown";
-  const isStudioPipeline = pipelineType === "openmontage-studio";
-  const stages = isStudioPipeline ? workspaceStages() : aggregate.stages || [];
+  const studioPipeline = pipelineType === "openmontage-studio";
+  const stages = studioPipeline ? workspaceStages() : aggregate.stages || [];
   const awaiting = awaitingStep();
 
   const counter = { value: 0 };
@@ -1292,7 +1410,17 @@ function renderOverview() {
     && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected");
   const done = trackedStages.filter((step) => step.status === "completed").length;
 
+  if (compact && studioPipeline) {
+    return el("div", { class: "studio-stack studio-compact-status" },
+      compactWorkflow(),
+      el("p", { class: "studio-muted" }, "This compact status keeps older Progress links working. Use the workspace tabs to edit, review, and produce."),
+      awaiting && awaiting.name !== "script" ? decisionPanel(awaiting) : null,
+      log,
+      projectDangerCard());
+  }
+
   return el("div", { class: "studio-stack" },
+    studioPipeline ? compactWorkflow() : null,
     el("div", { class: "studio-hero" },
       el("div", { class: "studio-eyebrow" }, "LOCAL PRODUCTION"),
       el("h2", {}, "Production progress"),
@@ -1361,6 +1489,7 @@ function closeDeleteDialog() {
   deleteDialogOpen = false;
   modalHost.classList.remove("open");
   modalHost.replaceChildren();
+  document.body.style.overflow = "";
   if (deleteTrigger && deleteTrigger.isConnected) deleteTrigger.focus();
   deleteTrigger = null;
 }
@@ -1727,11 +1856,59 @@ async function applyActiveDocumentArtifact(status) {
   }
 }
 
+function scriptReviewStatus() {
+  const stage = workspaceStages().find((step) => step.name === "script");
+  if (!stage) return { text: "Source Script review is not available yet.", tone: "pending", stage: null };
+  if (stage.approval_status === "approved" && !needsHumanReview(stage)) return { text: "Approved for this revision", tone: "approved", stage };
+  if (stage.approval_status === "stale") return { text: "Changes requested or a newer revision needs review", tone: "stale", stage };
+  if (needsHumanReview(stage)) return { text: "Waiting for your review", tone: "awaiting", stage };
+  if (stage.status === "completed") return { text: "Ready for review", tone: "awaiting", stage };
+  return { text: "Source Script is not ready for approval", tone: "pending", stage };
+}
+
+function structuredScriptArtifact(doc) {
+  return doc?.canonical_artifact?.artifact || null;
+}
+
+function renderInlineScriptApproval() {
+  if (!isStudioPipeline() || activeDocId !== "script" || activeDoc.kind !== "script") return null;
+  const review = scriptReviewStatus();
+  const stage = review.stage;
+  const currentVersion = activeDoc.version;
+  const scriptStage = workspaceStages().find((step) => step.name === "script");
+  const latest = ((snapshot && snapshot.documents) || []).find((doc) => doc.doc_id === "script")
+    || (scriptStage && scriptStage.documents || []).find((doc) => doc.doc_id === "script");
+  const availableVersions = (activeDoc.versions || []).map((item) => Number(item.version)).filter(Number.isFinite);
+  const localLatest = availableVersions.length ? Math.max(...availableVersions) : currentVersion;
+  const viewingCurrent = Boolean(latest?.latest_version)
+    ? Number(latest.latest_version) === currentVersion
+    : currentVersion === localLatest;
+  const canReview = viewingCurrent && !docDirty && !docSaving && stage && (needsHumanReview(stage) || stage.approval_status === "approved" || stage.approval_status === "stale");
+  return el("section", { class: "studio-script-review-footer", "aria-labelledby": "script-review-title", "data-script-review-footer": "1" },
+    el("div", { class: "studio-script-review-status" },
+      el("h3", { id: "script-review-title" }, "Source Script approval"),
+      el("span", { class: `chip review-${review.tone}`, role: "status" }, review.text),
+      el("span", { class: "studio-muted" }, `Viewing version ${currentVersion}${viewingCurrent ? "" : " · open the latest version to review"}`)),
+    !viewingCurrent ? el("p", { class: "studio-muted" }, "Approval is available only on the latest saved Source Script revision.") : null,
+    docDirty ? el("p", { class: "studio-muted" }, "Save or discard your projection edits before recording a review.") : null,
+    canReview && (needsHumanReview(stage) || stage.approval_status === "stale") ? decisionPanel(stage, { inline: true }) : null,
+    canReview && stage.approval_status === "approved" && !needsHumanReview(stage) ? el("p", { class: "studio-muted" }, "This revision is approved. Save and apply a newer revision to reopen review.") : null,
+    !canReview && viewingCurrent && !docDirty && stage && !needsHumanReview(stage) && stage.approval_status !== "approved" ? el("p", { class: "studio-muted" }, "Prepare and apply the current Source Script before requesting approval.") : null,
+    viewingCurrent && !docDirty && structuredScriptArtifact(activeDoc) ? el("div", { class: "studio-row" },
+      el("button", {
+        type: "button", class: "studio-btn primary", "data-open-script-narration": "1",
+        disabled: narrationPreparing ? "disabled" : null,
+        onclick: () => openScriptNarrationStudio(),
+      }, narrationPreparing ? "Preparing Narration…" : narration?.found ? "Open Narration Studio before accepting Script" : "Prepare and open Narration Studio before accepting Script"),
+      el("span", { class: "studio-muted" }, "Review the written Script, translate and prepare production lines, generate and transcribe takes, and preview them here. This does not approve the Script or advance later stages."),
+      narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null) : null);
+}
+
 function renderDocumentEditor() {
   if (!activeDoc) {
     return el("div", { class: "studio-empty" },
       el("p", {}, "Select a document or create one."),
-      el("p", { class: "studio-muted" }, "Documents are stored under projects/<id>/studio/documents/<id>/ with every saved version kept."));
+      el("p", { class: "studio-muted" }, "Choose a production document to review its current version and earlier versions."));
   }
 
   const source = el("textarea", {
@@ -1779,9 +1956,9 @@ function renderDocumentEditor() {
     "aria-label": "Structured canonical JSON to apply explicitly",
   }) : null;
   if (canonicalEditor) canonicalEditor.value = JSON.stringify(structuredArtifact ? structuredArtifact.artifact : {}, null, 2);
-  return el("div", { class: "studio-stack" },
+  return el("div", { class: "studio-stack studio-doc-editor", "data-document-id": activeDocId },
     el("div", { class: "studio-row studio-dochead" },
-      el("h3", {}, activeDoc.title || activeDoc.doc_id),
+      el("h3", {}, activeDocId === "script" ? "Source Script" : activeDoc.title || activeDoc.doc_id),
       el("span", { class: "chip" }, activeDoc.kind || "doc"),
       el("span", { class: `chip projection-${activeDoc.projection_status || "draft"}` }, activeDoc.projection_status || "draft"),
       el("span", { class: "sd-meta" }, `Version ${activeDoc.version}`),
@@ -1828,10 +2005,10 @@ function renderDocumentEditor() {
     renderScriptTranslationPanel(),
     el("div", { class: "studio-docpanes" },
       el("div", { class: "studio-pane" },
-        el("div", { class: "studio-pane-head" }, "READABLE MARKDOWN PROJECTION"),
+        el("div", { class: "studio-pane-head" }, activeDocId === "script" ? "SOURCE SCRIPT · EDITABLE DOCUMENT" : "EDITABLE DOCUMENT"),
         source),
       el("div", { class: "studio-pane" },
-        el("div", { class: "studio-pane-head" }, "LIVE PREVIEW · UNSAVED"),
+        el("div", { class: "studio-pane-head" }, "PREVIEW · UNSAVED CHANGES"),
         preview)),
     activeDoc.canonical_stage ? el("details", { class: "studio-canonical-panel" },
       el("summary", {}, canonical ? "Edit production data (advanced)" : candidate ? "Review candidate production data (advanced)" : `Create ${activeDoc.canonical_stage} production data (advanced)`),
@@ -1848,7 +2025,8 @@ function renderDocumentEditor() {
         onclick: () => applyActiveDocumentArtifact(actionStatus),
       }, "Validate + apply structured JSON")) : null,
     el("p", { class: "studio-muted" },
-      "Markdown saves are versioned projections only. Preview uses the server's safe renderer; raw HTML is escaped, never executed. Canonical JSON changes only through explicit apply."),
+      "Save creates a new document version. Preview leaves raw HTML escaped. Advanced production-data changes still require explicit apply."),
+    renderInlineScriptApproval(),
   );
 }
 
@@ -2121,6 +2299,27 @@ function renderCompetitors() {
         "Shared across films on this machine. Copying writes an independent project snapshot with library provenance; later library edits never change this project."),
       librarySection("competitors", "competitor profiles", render)),
   );
+}
+
+function renderSetup() {
+  const select = (section) => {
+    if (!guardUnsaved(section)) return;
+    channelDirty = false;
+    channelDraft = null;
+    setupSection = section;
+    const hash = section === "channel" ? "channel" : "competitors";
+    history.replaceState(null, "", `${location.pathname}${location.search}#${hash}`);
+    render();
+  };
+  return el("div", { class: "studio-stack studio-setup-workspace" },
+    el("div", { class: "studio-setup-heading" },
+      el("div", {},
+        el("h2", {}, "Setup"),
+        el("p", { class: "studio-muted" }, "Keep the channel identity and competitor context together before scripting and production.")),
+      el("div", { class: "studio-setup-nav", role: "tablist", "aria-label": "Setup sections" },
+        el("button", { type: "button", role: "tab", class: `studio-tab${setupSection === "channel" ? " on" : ""}`, "aria-selected": setupSection === "channel" ? "true" : "false", onclick: () => select("channel") }, "Channel"),
+        el("button", { type: "button", role: "tab", class: `studio-tab${setupSection === "competitors" ? " on" : ""}`, "aria-selected": setupSection === "competitors" ? "true" : "false", onclick: () => select("competitors") }, "Competitors"))),
+    setupSection === "competitors" ? renderCompetitors() : renderChannel());
 }
 
 // ---------------------------------------------------------------------------
@@ -2757,23 +2956,26 @@ function renderNarration() {
   if (sourceOnlyNarrationSelected(stages)) {
     return el("section", { class: "studio-empty", "data-narration-inactive": "true", "aria-labelledby": "narration-inactive-title" },
       el("h3", { id: "narration-inactive-title" }, "Production narration was not selected for this film"),
-      el("p", { class: "studio-muted" }, "Translation, AI33 generation, and ASR are inactive for this source-only film. The Narration script remains available in Documents."),
-      el("button", { type: "button", class: "studio-btn primary", onclick: () => switchTab("progress") }, "Back to Progress"));
+      el("p", { class: "studio-muted" }, "Production translation, AI33 generation, and ASR are inactive for this source-only film. The Source Script remains available in Documents."),
+      el("button", { type: "button", class: "studio-btn primary", onclick: () => switchTab("documents") }, "Open Source Script"));
   }
   if (!narration) return el("div", { class: "studio-muted" }, "Loading narration…");
   if (!narration.found) {
-    const stages = (boardState && boardState.stages) || [];
     const scriptStage = stages.find((stage) => stage.name === "script");
+    const scriptDocument = (snapshot && snapshot.documents || []).find((doc) => doc.doc_id === "script" || doc.kind === "script")
+      || (scriptStage && scriptStage.documents || []).find((doc) => doc.doc_id === "script" || doc.kind === "script");
+    const scriptArtifact = (scriptStage && scriptStage.artifacts || []).find((artifact) => artifact.name === "script" && artifact.available);
+    const writtenScriptReady = Boolean(scriptDocument || scriptArtifact);
     return el("div", { class: "studio-empty" },
       el("p", {}, "No production narration_lines artifact yet."),
       el("p", { class: "studio-muted" },
-        "Backlot reads projects/<id>/artifacts/narration_lines.json (or the narration_lines checkpoint artifact) only after production narration is explicitly prepared. " +
-        "AI33 generated takes are stored beside each stable line id after the approved script is prepared. No translation question is part of source-only setup."),
-      scriptStage && scriptStage.status === "completed"
+        "Prepare editable Narration lines from the written Source Script before accepting it. " +
+        "Translation, AI33 takes, transcription, and preview stay in Narration Studio; preparing them does not approve the Script or advance later stages."),
+      writtenScriptReady
         ? el("div", { class: "studio-row" },
-          el("button", { type: "button", class: "studio-btn primary", onclick: prepareNarration }, "Select production narration · prepare lines from approved Script"),
-          el("button", { type: "button", class: "studio-btn", onclick: selectSourceOnlyBranch }, "Continue source-only · no production narration"))
-        : el("p", { class: "studio-muted" }, "Approve the Script with a current Studio receipt before selecting production narration or continuing source-only."));
+          el("button", { type: "button", class: "studio-btn primary", disabled: narrationPreparing ? "disabled" : null, onclick: openScriptNarrationStudio }, narrationPreparing ? "Preparing Narration…" : "Prepare Narration lines from written Script"),
+          narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null)
+        : el("p", { class: "studio-muted" }, "Write and apply the Source Script before preparing Narration."));
   }
   if (!narrationDraft) resetNarrationDraft();
   const sourceLanguage = narration.source_language || "Source";
@@ -2813,14 +3015,7 @@ async function selectSourceOnlyBranch() {
 }
 
 async function prepareNarration() {
-
-  try {
-    narration = await sendJSON(`/api/studio/${pid}/narration/prepare`, "POST", {});
-    resetNarrationDraft();
-    flash("Narration lines prepared from approved script", "ok");
-  } catch (err) { narrationError = String(err.message || err); }
-  if (narrationStudioOpen) openNarrationStudio();
-  else render();
+  await openScriptNarrationStudio();
 }
 
 async function toggleNarrationPlayback() {
@@ -3450,6 +3645,37 @@ function closeNarrationStudio() {
   render();
 }
 
+async function openScriptNarrationStudio() {
+  if (narrationPreparing || narrationConsentConflictBlocked()) return;
+  if (!narration?.found) {
+    const doc = activeDocId === "script" ? activeDoc : await api(`/api/studio/${pid}/documents/script`);
+    if (!structuredScriptArtifact(doc)) {
+      narrationError = "Save and apply the written Source Script before preparing Narration.";
+      render();
+      return;
+    }
+    narrationPreparing = true;
+    narrationError = "";
+    render();
+    try {
+      narration = await sendJSON(`/api/studio/${pid}/narration/prepare`, "POST", {});
+      snapshot.narration = narration;
+      resetNarrationDraft();
+      renderTabs();
+      render();
+      flash("Narration lines prepared from the written Script · Script approval unchanged", "ok");
+    } catch (err) {
+      narrationError = String(err.message || err);
+      flash(narrationError, "err");
+    } finally {
+      narrationPreparing = false;
+      render();
+    }
+    if (!narration?.found) return;
+  }
+  await openNarrationStudio();
+}
+
 async function openNarrationStudio() {
   if (narrationConsentConflictBlocked()) return;
   const stages = (snapshot && snapshot.stages) || (boardState && boardState.stages) || [];
@@ -4050,29 +4276,89 @@ function renderProjectHeader() {
   headerStatus.replaceChildren(...[themeToggle, status, cost].filter(Boolean));
 }
 
+function studioBuildDocuments() {
+  const names = ["research", "proposal", "brief", "scene_plan", "assets", "edit", "compose", "publish_log", "final_review"];
+  return (snapshot && snapshot.documents || []).filter((doc) => names.includes(doc.doc_id) || names.includes(doc.kind));
+}
+
+function renderBuild() {
+  const stages = workspaceStages();
+  const buildStages = stages.filter((step) => ["scene_plan", "assets", "edit", "compose"].includes(step.name));
+  const current = buildStages.find(needsHumanReview) || firstApplicableIncompleteStage(buildStages);
+  const documents = studioBuildDocuments();
+  const destination = workflowDestination(current);
+  return el("div", { class: "studio-stack studio-build-workspace" },
+    compactWorkflow(),
+    el("div", { class: "studio-hero" },
+      el("div", {}, el("h2", {}, "Build"), el("p", { class: "studio-muted" }, "Scenes, generated assets, the edit, and the finished-video review stay together here.")),
+      current ? el("button", { type: "button", class: "studio-btn primary", onclick: () => switchTab(destination.tab) }, destination.label) : null),
+    current && needsHumanReview(current) ? decisionPanel(current) : null,
+    el("div", { class: "studio-build-grid" },
+      el("section", { class: "studio-card" },
+        el("h3", {}, "Production work"),
+        el("div", { class: "studio-stack" }, buildStages.map((step) => el("button", {
+          type: "button", class: "studio-build-item", "data-build-stage": step.name,
+          onclick: () => {
+            const doc = (snapshot && snapshot.documents || []).find((item) => item.doc_id === step.name || item.canonical_stage === step.name);
+            if (doc) openStudioDoc(doc.doc_id, doc.latest_version);
+            else openStageWorkspace(step);
+          },
+        }, el("strong", {}, { scene_plan: "Scene Plan", assets: "Assets", edit: "Edit", compose: "Finished video" }[step.name] || step.label || step.name), el("span", { class: `chip ${stepTone(step)}` }, stepStatusText(step)))))),
+      el("section", { class: "studio-card" },
+        el("h3", {}, "Build documents"),
+        documents.length ? el("div", { class: "studio-stack" }, documents.map((doc) => el("button", {
+          type: "button", class: "studio-build-item", onclick: () => openStudioDoc(doc.doc_id, doc.latest_version),
+        }, el("strong", {}, doc.title || doc.doc_id), el("span", { class: "studio-muted" }, `Version ${doc.latest_version || 1}`)))) : el("p", { class: "studio-muted" }, "Build documents will appear here when their production work is ready."))),
+    projectDangerCard());
+}
+
+function renderExport() {
+  const stages = workspaceStages();
+  const publish = stages.find((step) => step.name === "publish");
+  const compose = stages.find((step) => step.name === "compose");
+  return el("div", { class: "studio-stack studio-export-workspace" },
+    compactWorkflow(),
+    el("div", { class: "studio-hero" }, el("div", {},
+      el("h2", {}, "Export"),
+      el("p", { class: "studio-muted" }, "Create and revisit the local delivery after the finished video has been reviewed."))),
+    compose && needsHumanReview(compose) ? decisionPanel(compose) : null,
+    publish ? el("ol", { class: "studio-progress studio-export-panel", role: "list", "aria-label": "Local export" }, progressStep(publish, 1, publish.status !== "completed")) : el("div", { class: "studio-empty" },
+      el("h3", {}, "Export is not ready yet"),
+      el("p", { class: "studio-muted" }, "Complete and review the finished video in Build before creating a local package."),
+      el("button", { type: "button", class: "studio-btn primary", onclick: () => switchTab("build") }, "Open Build")),
+    projectDangerCard());
+}
+
 function render() {
   renderProjectShell();
   renderProjectHeader();
   renderTabs();
   const nodes = [];
-  if (tab === "progress") {
-    const host = el("div", { "data-studio-progress": "1" });
-    host.append(renderOverview());
+  if (tab === "progress" || tab === "build" && legacyStatusView) {
+    const host = el("div", { "data-studio-progress": "1", "data-compact-status": legacyStatusView ? "1" : null });
+    host.append(renderOverview({ compact: legacyStatusView && isStudioPipeline() }));
     nodes.push(host);
   }
   if (tab === "documents") {
     nodes.push(el("div", { class: "studio-docgrid" }, renderDocumentSide(), renderDocumentEditor()));
   }
+  if (tab === "setup") nodes.push(renderSetup());
   if (tab === "channel") nodes.push(renderChannel());
   if (tab === "competitors") nodes.push(renderCompetitors());
+  if (tab === "build" && !legacyStatusView) nodes.push(isStudioPipeline() ? renderBuild() : renderOverview());
+  if (tab === "export") nodes.push(renderExport());
   if (tab === "narration") nodes.push(renderNarration());
-  view.innerHTML = "";
-  view.append(...nodes.filter(Boolean));
+  if (!narrationStudioOpen) {
+    view.innerHTML = "";
+    view.append(...nodes.filter(Boolean));
+  }
   showActivityNotice();
 }
 
+let bootGeneration = 0;
+
 async function boot() {
-  tab = tabFromHash();
+  const generation = ++bootGeneration;
   if (!TOKEN) {
     view.append(el("div", { class: "studio-empty" }, "Missing Backlot session token. Reload this page from the Backlot server."));
     return;
@@ -4084,13 +4370,24 @@ async function boot() {
     view.append(el("div", { class: "studio-empty" }, `STUDIO UNAVAILABLE — ${err.message || err}`));
     return;
   }
+  if (generation !== bootGeneration) return;
+  tab = tabFromHash();
+  syncTabHash();
   render();
   startBackgroundRefresh();
 }
 
 window.addEventListener("hashchange", () => {
+  const requestedHash = location.hash.replace(/^#/, "");
   const next = tabFromHash();
-  if (next !== tab) switchTab(next, { push: false });
+  const destination = isStudioPipeline() && ["progress", "overview", "workflow"].includes(requestedHash)
+    ? requestedHash
+    : isStudioPipeline() && ["channel", "competitors"].includes(requestedHash)
+      ? requestedHash
+      : next;
+  if (destination !== tab || legacyStatusView || next !== tab || isStudioPipeline() && tab === "setup") {
+    switchTab(destination, { push: false });
+  }
 });
 
 window.addEventListener("beforeunload", (event) => {

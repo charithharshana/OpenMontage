@@ -272,7 +272,7 @@ async function studioHarness() {
     current = next;
     api.applyAggregate(structuredClone(next));
     await api.loadBoard();
-    api.setTab("progress");
+    api.setTab(next.pipeline_type === "openmontage-studio" || next.progress?.pipeline_type === "openmontage-studio" ? "build" : "progress");
     api.render();
   };
   const button = (label) => elements.view.querySelectorAll("button").find((node) => node.textContent === label);
@@ -280,25 +280,28 @@ async function studioHarness() {
   await show(current);
   assert.equal(elements.view.querySelectorAll("[data-setup-evidence], [data-setup-context], .studio-setup-disclosure").length, 0, "Progress still renders a setup evidence panel");
   assert.doesNotMatch(elements.view.textContent, /Generated setup artifacts|Setup artifact details|View setup evidence|Project context/, "first-time Workflow still exposes setup evidence copy");
-  assert(elements.view.querySelector(".studio-next"), "Workflow next action is missing");
-  assert(elements.view.querySelectorAll("button").some((node) => /Open document/.test(node.textContent)), "stage document links were removed with the setup panel");
+  assert(elements.view.querySelector("[data-workflow-context]"), "Workflow next action is missing");
+  assert(elements.view.querySelectorAll("button").some((node) => /Open Documents|Review Source Script|Open Build|Open Narration|Open Export/.test(node.textContent)), "compact next-action destination is missing");
   assert.equal(elements.view.querySelectorAll(".studio-artifact-details").length, 0, "Progress still exposes technical artifact projections");
-  assert(["Progress", "Documents", "Narration"].every((label) => elements.tabs.querySelectorAll("button").some((node) => node.textContent === label)), "Progress, Documents, or optional Narration navigation is missing");
+  assert(["Setup", "Documents", "Narration", "Build", "Export"].every((label) => elements.tabs.querySelectorAll("button").some((node) => node.textContent === label)), "Setup, Documents, Narration, Build, or Export navigation is missing");
+  assert(!elements.tabs.querySelectorAll("button").some((node) => ["Progress", "Channel", "Competitors"].includes(node.textContent)), "Standalone Progress, Channel, or Competitors remains a primary destination");
   assert(!elements.tabs.querySelectorAll("button").some((node) => node.textContent === "Workflow"), "removed Workflow tab is still visible");
-  api.switchTab("documents");
+  await api.switchTab("documents");
   api.render();
   assert(elements.view.querySelector(".studio-docside"), "first-time document workspace is missing");
   assert(elements.view.querySelectorAll(".studio-doc").some((node) => node.textContent.includes("Proposal")), "first-time Documents list is missing without the setup panel");
   assert(elements.view.querySelectorAll("button").some((node) => node.textContent === "Create"), "setup document creation controls are missing");
   assert.equal(elements.view.querySelector(".studio-doclist").childNodes.filter((node) => node.nodeType === 3 && node.textContent === "null").length, 0, "setup Documents list contains a standalone null");
   assert.equal(elements.view.querySelectorAll("[data-setup-evidence], [data-setup-context], .studio-setup-disclosure").length, 0, "setup evidence panel leaked into Documents");
-  api.switchTab("progress");
+  await api.switchTab("build");
   api.render();
 
   assert(!button("Approve proposal") && !button("Approve stage") && !button("Approve finished video for export"), "ungated Proposal still exposes an approval action");
   assert.equal(elements.view.querySelectorAll(".studio-notes").length, 0, "ungated Proposal still renders a review note");
-  assert(elements.view.querySelector(".studio-export-panel"), "local export panel is missing");
-  assert(elements.view.querySelectorAll("button").some((node) => /Open document/.test(node.textContent)), "stage buttons do not open documents directly");
+  await api.switchTab("export");
+  assert(elements.view.querySelector(".studio-export-workspace"), "dedicated Export workspace is missing");
+  assert(elements.view.textContent.includes("Export is not ready yet") || elements.view.querySelector(".studio-export-panel"), "Export does not explain its current readiness");
+  await api.switchTab("build");
 
   const production = structuredClone(api.getState().snapshot);
   production.pending_review = null;
@@ -312,13 +315,15 @@ async function studioHarness() {
     if (item.name === "compose") Object.assign(item, { status: "in_progress", approved: false, approval_status: "pending" });
   }
   await show(production);
-  assert.match(elements.view.querySelector(".studio-next").textContent, /finished video|compose/i, `next-step continuity repeated stale optional narration guidance: ${elements.view.querySelector(".studio-next").textContent}`);
-  assert.doesNotMatch(elements.view.querySelector(".studio-next").textContent, /narration/i, "next-step continuity did not use the actual active stage");
+  assert.match(elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent, /finished video|compose/i, `next-step continuity repeated stale optional narration guidance: ${elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent}`);
+  assert.doesNotMatch(elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent, /narration/i, "next-step continuity did not use the actual active stage");
   assert.equal(elements.view.querySelectorAll("[data-setup-evidence], [data-setup-context], .studio-setup-disclosure").length, 0, "production Workflow still renders a setup evidence panel");
   assert.doesNotMatch(elements.view.textContent, /Generated setup artifacts|Setup artifact details|View setup evidence|Project context/, "production Workflow still exposes setup evidence copy");
-  assert(elements.view.querySelector(".studio-next"), "production Workflow next action is missing");
-  assert(["Channel", "Competitors"].every((label) => elements.tabs.querySelectorAll("button").some((node) => node.textContent === label)), "continuous workflow hides Channel or Competitors after early stages");
-  api.switchTab("documents");
+  assert(elements.view.querySelector("[data-workflow-context]"), "production Workflow next action is missing");
+  await api.switchTab("setup");
+  assert(["Channel", "Competitors"].every((label) => elements.view.querySelector(".studio-setup-nav")?.textContent.includes(label)), "grouped Setup hides Channel or Competitors after early stages");
+  await api.switchTab("build");
+  await api.switchTab("documents");
   api.render();
   assert(elements.view.querySelectorAll("button").some((node) => node.textContent === "Create"), "continuous workflow removes document creation after early stages");
   assert(elements.view.querySelector(".studio-docside"), "production document workspace was hidden with setup controls");
@@ -326,7 +331,7 @@ async function studioHarness() {
   assert.equal(elements.view.querySelectorAll("[data-setup-evidence], [data-setup-context], .studio-setup-disclosure").length, 0, "setup evidence panel leaked into Documents");
   assert(elements.view.querySelectorAll(".studio-doc").some((node) => node.textContent.includes("Proposal")), "real document list is missing");
   assert.equal(elements.view.querySelector(".studio-doclist").childNodes.filter((node) => node.nodeType === 3 && node.textContent === "null").length, 0, "production Documents list contains a standalone null");
-  api.switchTab("progress");
+  await api.switchTab("build");
   api.render();
 
   const complete = structuredClone(production);
@@ -336,8 +341,8 @@ async function studioHarness() {
     if (item.approval_status !== "not_selected") Object.assign(item, { status: "completed", awaiting_human: false, awaiting_review: false });
   }
   await show(complete);
-  assert.match(elements.view.querySelector(".studio-next").textContent, /all applicable stages are complete/i, "completed project invents a placeholder next stage");
-  assert.doesNotMatch(elements.view.querySelector(".studio-next").textContent, /brief/i, "completed project reopens definition-only Brief");
+  assert.match(elements.view.textContent, /production work is complete/i, "completed project invents a placeholder next stage");
+  assert.doesNotMatch(elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent, /brief/i, "completed project reopens definition-only Brief");
 
   await show(production);
   const automaticDoc = {
@@ -423,18 +428,17 @@ async function studioHarness() {
     }
   }
   await show(sourceOnly);
-  assert.match(elements.view.querySelector(".studio-next").textContent, /scene plan/i, "source-only narration remains the next required stage");
-  assert.doesNotMatch(elements.view.querySelector(".studio-next").textContent, /narration/i, "source-only narration appears in next-action guidance");
+  assert.match(elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent, /scene plan/i, "source-only narration remains the next required stage");
+  assert.doesNotMatch(elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent, /narration/i, "source-only narration appears in next-action guidance");
   assert(!button("Approve finished video for export") && elements.view.querySelectorAll(".studio-notes").length === 0, "source-only narration exposes an approval panel");
   assert.doesNotMatch(elements.view.textContent, /Review gate · Narration/);
   const inactiveNarrationTab = elements.tabs.querySelectorAll("button").find((node) => node.textContent === "Narration");
   assert(inactiveNarrationTab, "source-only film hides the Narration tab");
   assert.equal(inactiveNarrationTab.getAttribute("data-inactive"), "true", "source-only Narration tab is not marked inactive");
   assert(inactiveNarrationTab.classList.contains("inactive"), "source-only Narration tab lacks its inactive style");
-  const narrationStep = elements.view.querySelectorAll("li.studio-step").find((node) => node.textContent.includes("Narration"));
-  assert(narrationStep.classList.contains("skipped"), "source-only narration is not visually skipped");
-  assert(!narrationStep.classList.contains("current"), "source-only narration remains current");
-  assert.doesNotMatch(narrationStep.textContent, /Approval required|Waiting for you/);
+  const narrationGroup = elements.view.querySelector('[data-workflow-group="narration"]');
+  assert(narrationGroup && narrationGroup.classList.contains("complete"), "source-only narration is not shown as complete/not selected in compact workflow context");
+  assert.doesNotMatch(narrationGroup.textContent, /Approval required|Waiting for you/);
   const narrationRequestsBeforeInactiveNavigation = requests.filter((request) => String(request.url).includes("/narration")).length;
   inactiveNarrationTab.dispatch("click");
   await flush();
@@ -443,15 +447,15 @@ async function studioHarness() {
   const inactivePanel = elements.view.querySelector("[data-narration-inactive]");
   assert(inactivePanel, "source-only Narration tab does not render an inactive panel");
   assert.match(inactivePanel.textContent, /Production narration was not selected for this film/);
-  assert.match(inactivePanel.textContent, /Translation, AI33 generation, and ASR are inactive/);
-  assert.match(inactivePanel.textContent, /Narration script remains available in Documents/);
-  assert.deepEqual(inactivePanel.querySelectorAll("button").map((node) => node.textContent), ["Back to Progress"], "source-only inactive panel exposes production or paid controls");
+  assert.match(inactivePanel.textContent, /Production translation, AI33 generation, and ASR are inactive/);
+  assert.match(inactivePanel.textContent, /Source Script remains available in Documents/);
+  assert.deepEqual(inactivePanel.querySelectorAll("button").map((node) => node.textContent), ["Open Source Script"], "source-only inactive panel exposes production or paid controls");
   assert.equal(inactivePanel.querySelectorAll("input, select, textarea, table, [contenteditable]").length, 0, "source-only inactive panel exposes narration workbench fields");
   assert.doesNotMatch(elements.view.textContent, /Open production narration workbench|Select production narration|prepare lines|Record|Re-record|Generate AI33|AI33 clone voice|Approve proposal|Approve stage|Request changes/);
   assert.equal(requests.filter((request) => String(request.url).includes("/narration")).length, narrationRequestsBeforeInactiveNavigation, "source-only Narration navigation requested narration data or a voice catalog");
-  inactivePanel.querySelector("button").dispatch("click");
-  assert.equal(api.getState().tab, "progress", "Back to Progress did not return to Progress");
-  assert.equal(context.location.hash, "#progress", "Back to Progress left a stale Narration hash");
+  await inactivePanel.querySelector("button").dispatch("click");
+  assert.equal(api.getState().tab, "documents", "Open Source Script did not return to Documents");
+  assert.equal(context.location.hash, "", "Open Source Script left a stale Narration hash");
 
   const directNavigationRequests = requests.length;
   context.location.hash = "#narration";
@@ -464,7 +468,7 @@ async function studioHarness() {
   const directRequests = requests.slice(directNavigationRequests).map((request) => String(request.url));
   assert(directRequests.some((url) => /^\/api\/studio\/[^/]+$/.test(url)), "direct #narration boot did not load the Studio aggregate");
   assert(!directRequests.some((url) => url.includes("/narration")), `direct #narration boot requested narration data or a voice catalog: ${directRequests.join(", ")}`);
-  api.switchTab("documents");
+  await api.switchTab("documents");
   await api.openStudioDoc("proposal", 1);
   assert.equal(api.getState().tab, "documents", "document navigation no longer opens Documents");
   assert.equal(api.getState().activeDocId, "proposal", "document navigation opened the wrong document");
