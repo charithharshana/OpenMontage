@@ -1,6 +1,6 @@
 # Simple Scene Director
 
-Start only after the post-Script narration checkpoint is resolved. Turn the current script, selected production plan, and resolved narration branch into a schema-valid `scene_plan`. Use actual selected narration-audio durations after Done; after Skip, use source-script timing and plan the fast source-only timeline explicitly. Cover the timeline without gaps or unintended overlaps and preserve the selected visual promise.
+Start only after current explicit narration confirmation. Turn the current script, selected production plan, and confirmed narration into a schema-valid `scene_plan`. Use actual selected narration-audio durations. Cover the timeline without gaps or unintended overlaps and preserve the selected visual promise. If confirmation is missing or stale, reopen Narration Studio instead of planning scenes.
 
 Give each scene a stable id, type, description, timing, and feasible required assets. Reuse supplied media before planning replacements. After Done, preserve stable narration line ids and selected take/transcript joins; do not require a narration approval receipt. After Skip, omit narration lines, takes, and ASR requirements. If narration is unresolved, remain paused and do not complete this stage.
 

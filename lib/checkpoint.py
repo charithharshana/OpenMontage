@@ -252,14 +252,10 @@ def _simple_narration_completion_is_authorized(
     artifacts: dict[str, Any],
     metadata: Any,
 ) -> bool:
-    if pipeline_type != "openmontage-simple" or stage != "narration_lines" or status != "completed":
+    if pipeline_type not in {"openmontage-simple", "openmontage-studio"} or stage != "narration_lines" or status != "completed":
         return True
     if isinstance(metadata, dict) and metadata.get("optional_branch") == "not_selected":
-        if not _optional_stage_not_selected(pipeline_type, stage, status, artifacts, metadata):
-            return False
-        return _optional_branch_selection_is_authorized(
-            pipeline_type, stage, status, artifacts, metadata
-        )
+        return False
     if not isinstance(metadata, dict) or metadata.get("narration_checkpoint_via") != "backlot-studio":
         return False
     if metadata.get("optional_branch") != "selected":
@@ -277,58 +273,13 @@ def _simple_narration_completion_is_authorized(
 
 
 def _simple_narration_completion_is_current(project_dir: Path, checkpoint: dict[str, Any]) -> bool:
-    if checkpoint.get("pipeline_type") != "openmontage-simple" or checkpoint.get("stage") != "narration_lines":
+    if checkpoint.get("pipeline_type") not in {"openmontage-simple", "openmontage-studio"} or checkpoint.get("stage") != "narration_lines":
         return True
     metadata = checkpoint.get("metadata")
     if not isinstance(metadata, dict):
         return False
-    if metadata.get("optional_branch") == "not_selected":
-        script_checkpoint_path = project_dir / "checkpoint_script.json"
-        script_path = project_dir / "artifacts" / "script.json"
-        try:
-            script_checkpoint = json.loads(script_checkpoint_path.read_text(encoding="utf-8"))
-            if not isinstance(script_checkpoint, dict) or script_checkpoint.get("status") != "completed":
-                return False
-            value = (script_checkpoint.get("artifacts") or {}).get("script")
-            if isinstance(value, dict):
-                script = value
-            else:
-                if script_path.stat().st_size > 8 * 1024 * 1024:
-                    return False
-                script = json.loads(script_path.read_text(encoding="utf-8"))
-            if not isinstance(script, dict):
-                return False
-        except (OSError, ValueError, TypeError):
-            return False
-        import hashlib
-        encoded_script = json.dumps(script, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if not (
-            metadata.get("optional_branch_selection_via") == "backlot-studio"
-            and metadata.get("script_artifact_digest") == hashlib.sha256(encoded_script).hexdigest()
-        ):
-            return False
-        preserved_digest = metadata.get("narration_artifact_digest")
-        if preserved_digest is None:
-            return checkpoint.get("artifacts") == {}
-        artifact = (checkpoint.get("artifacts") or {}).get("narration_lines")
-        if not isinstance(artifact, dict):
-            return False
-        if metadata.get("preserved_unselected_draft") is not True:
-            return False
-        encoded_narration = json.dumps(artifact, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if hashlib.sha256(encoded_narration).hexdigest() != preserved_digest:
-            return False
-        narration_path = project_dir / "artifacts" / "narration_lines.json"
-        try:
-            if narration_path.stat().st_size > 8 * 1024 * 1024:
-                return False
-            current_narration = json.loads(narration_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            return False
-        current_encoded = json.dumps(current_narration, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        canonical_match = hashlib.sha256(current_encoded).hexdigest() == preserved_digest
-        file_match = hashlib.sha256(narration_path.read_bytes()).hexdigest() == metadata.get("narration_file_digest")
-        return canonical_match and file_match
+    if metadata.get("optional_branch") != "selected":
+        return False
     path = project_dir / "artifacts" / "narration_lines.json"
     try:
         if path.stat().st_size > 8 * 1024 * 1024:
@@ -403,6 +354,35 @@ def _simple_narration_completion_is_current(project_dir: Path, checkpoint: dict[
         except OSError:
             return False
     return evidence == bound_evidence
+
+
+def narration_confirmation_is_current(project_dir: Path, pipeline_type: Optional[str] = None) -> bool:
+    if pipeline_type not in {"openmontage-simple", "openmontage-studio"}:
+        return True
+    project_dir = Path(project_dir)
+    try:
+        checkpoint = read_checkpoint(project_dir.parent, project_dir.name, "narration_lines")
+    except (OSError, ValueError, TypeError, CheckpointValidationError):
+        return False
+    if not isinstance(checkpoint, dict):
+        return False
+    metadata = checkpoint.get("metadata")
+    if (
+        checkpoint.get("pipeline_type") != pipeline_type
+        or checkpoint.get("status") != "completed"
+        or not isinstance(metadata, dict)
+        or metadata.get("stale") is True
+        or metadata.get("optional_branch") != "selected"
+        or metadata.get("narration_checkpoint_via") != "backlot-studio"
+        or not _simple_narration_completion_is_current(project_dir, checkpoint)
+    ):
+        return False
+    try:
+        from backlot.studio import _validate_narration_readiness
+        _validate_narration_readiness(project_dir, checkpoint)
+    except Exception:
+        return False
+    return True
 
 
 def _validate_artifacts_for_stage(
@@ -488,20 +468,6 @@ def validate_checkpoint(checkpoint: dict[str, Any], *, optional_not_selected: bo
     optional_not_selected = optional_not_selected or _optional_stage_not_selected(
         pipeline_type, stage, status, artifacts, checkpoint.get("metadata")
     )
-    if optional_not_selected and not _optional_branch_selection_is_authorized(
-        pipeline_type, stage, status, artifacts, checkpoint.get("metadata")
-    ):
-        raise CheckpointValidationError(
-            f"Optional branch {stage!r} marked 'not_selected' without Studio route "
-            f"authorization. Use backlot.studio.select_narration_branch instead of "
-            f"writing the checkpoint directly."
-        )
-    if not _simple_narration_completion_is_authorized(
-        pipeline_type, stage, status, artifacts, checkpoint.get("metadata")
-    ):
-        raise CheckpointValidationError(
-            "Simple narration completion requires the digest-bound Backlot Done route"
-        )
     _validate_artifacts_for_stage(
         stage, status, artifacts, optional_not_selected=optional_not_selected,
         pipeline_type=pipeline_type,
@@ -695,7 +661,11 @@ def _enforce_stage_prerequisites(
         if checkpoint.get("status") != "completed" and not legacy_ungated:
             incomplete.append(predecessor)
             continue
-        if not _simple_narration_completion_is_current(pipeline_dir / project_id, checkpoint):
+        if predecessor == "narration_lines" and pipeline_type in {"openmontage-simple", "openmontage-studio"}:
+            if not narration_confirmation_is_current(pipeline_dir / project_id, pipeline_type):
+                incomplete.append(predecessor)
+                continue
+        elif not _simple_narration_completion_is_current(pipeline_dir / project_id, checkpoint):
             incomplete.append(predecessor)
             continue
         metadata = checkpoint.get("metadata")
@@ -708,11 +678,11 @@ def _enforce_stage_prerequisites(
         if _optional_stage_not_selected(
             pipeline_type, predecessor, predecessor_status, predecessor_artifacts, checkpoint.get("metadata")
         ):
-            if not _optional_branch_selection_is_authorized(
+            if predecessor != "narration_lines" and _optional_branch_selection_is_authorized(
                 pipeline_type, predecessor, predecessor_status, predecessor_artifacts, checkpoint.get("metadata")
             ):
-                unapproved.append(predecessor)
                 continue
+            incomplete.append(predecessor)
             continue
         if _stage_requires_approval(pipeline_type, predecessor) and not checkpoint.get(
             "human_approved"
@@ -938,22 +908,24 @@ def write_checkpoint(
     # back-compat so in-flight and legacy projects keep resuming.
     manifest_gate = _stage_requires_approval(pipeline_type, stage)
     gated = bool(manifest_gate) or human_approval_required
+    if (
+        pipeline_type in {"openmontage-simple", "openmontage-studio"}
+        and stage == "narration_lines"
+        and status == "completed"
+        and isinstance(metadata, dict)
+        and metadata.get("optional_branch") == "not_selected"
+    ):
+        raise CheckpointValidationError(
+            "Source-only narration Skip is disabled; record and explicitly confirm narration in Narration Studio"
+        )
     optional_not_selected = _optional_stage_not_selected(
         pipeline_type, stage, status, artifacts, metadata
     )
-    if optional_not_selected and not _optional_branch_selection_is_authorized(
+    if status == "completed" and not _simple_narration_completion_is_authorized(
         pipeline_type, stage, status, artifacts, metadata
     ):
         raise CheckpointValidationError(
-            f"Optional branch {stage!r} marked 'not_selected' without Studio route "
-            f"authorization. Use backlot.studio.select_narration_branch instead of "
-            f"writing the checkpoint directly."
-        )
-    if not _simple_narration_completion_is_authorized(
-        pipeline_type, stage, status, artifacts, metadata
-    ):
-        raise CheckpointValidationError(
-            "Simple narration completion requires the digest-bound Backlot Done route"
+            "Narration completion requires the digest-bound Backlot confirmation route"
         )
     if gated:
         human_approval_required = True
@@ -1048,13 +1020,24 @@ def write_checkpoint(
 def read_checkpoint(
     pipeline_dir: Path, project_id: str, stage: str
 ) -> Optional[dict[str, Any]]:
-    """Read a checkpoint file. Returns None if not found."""
+    """Read a checkpoint file. Returns None if not found.
+
+    Legacy source-only narration files remain readable for recovery. New writes
+    reject that branch, and resume/export require current explicit confirmation.
+    """
     path = _checkpoint_path(pipeline_dir, project_id, stage)
     if not path.exists():
         return None
     with open(path, encoding="utf-8") as f:
         checkpoint = json.load(f)
-    validate_checkpoint(checkpoint)
+    metadata = checkpoint.get("metadata") if isinstance(checkpoint, dict) else None
+    legacy_source_only = (
+        stage == "narration_lines"
+        and checkpoint.get("pipeline_type") in {"openmontage-simple", "openmontage-studio"}
+        and isinstance(metadata, dict)
+        and metadata.get("optional_branch") == "not_selected"
+    )
+    validate_checkpoint(checkpoint, optional_not_selected=legacy_source_only)
     return checkpoint
 
 
@@ -1090,8 +1073,12 @@ def get_completed_stages(
     preventing false positives from a previous pipeline's shared stages.
     """
     stages_to_check = get_pipeline_stages(pipeline_type)
+    narration_index = stages_to_check.index("narration_lines") if "narration_lines" in stages_to_check else -1
+    narration_current = narration_index < 0 or narration_confirmation_is_current(pipeline_dir / project_id, pipeline_type)
     completed = []
-    for stage in stages_to_check:
+    for stage_index, stage in enumerate(stages_to_check):
+        if narration_index >= 0 and stage_index > narration_index and not narration_current:
+            continue
         cp = read_checkpoint(pipeline_dir, project_id, stage)
         metadata = cp.get("metadata") if cp else None
         legacy_ungated = False
@@ -1115,13 +1102,14 @@ def get_completed_stages(
             and (cp.get("status") == "completed" or legacy_ungated)
             and not (isinstance(metadata, dict) and metadata.get("stale") is True)
             and (pipeline_type is None or cp.get("pipeline_type") == pipeline_type)
+            and (stage != "narration_lines" or narration_confirmation_is_current(pipeline_dir / project_id, pipeline_type))
             and _simple_narration_completion_is_current(pipeline_dir / project_id, cp)
         ):
             artifacts = cp.get("artifacts") if isinstance(cp.get("artifacts"), dict) else {}
             if _optional_stage_not_selected(
                 pipeline_type, stage, "completed" if not legacy_ungated else cp.get("status"), artifacts, metadata
             ):
-                if _optional_branch_selection_is_authorized(
+                if stage != "narration_lines" and _optional_branch_selection_is_authorized(
                     pipeline_type, stage, "completed", artifacts, metadata
                 ):
                     completed.append(stage)

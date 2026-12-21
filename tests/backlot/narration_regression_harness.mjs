@@ -283,12 +283,15 @@ assert.equal(api.getState().tab, "narration", "Direct #narration boot did not se
 assert(!/Loading Narration Studio/.test(elements.view.textContent), "Direct #narration boot is stuck on Loading Narration Studio");
 assert.equal(api.getState().narrationStudioOpen, false, "Direct #narration boot bypassed the original explicit workbench launcher");
 const launcher = elements.view.querySelectorAll("button").find((button) => button.textContent === "Open production narration workbench");
-assert(launcher, "Direct #narration boot did not render the original workbench launcher");
+assert(launcher, "Direct #narration boot did not render the full workbench launcher");
 await launcher.dispatch("click");
 await flush();
 assert.equal(api.getState().narrationStudioOpen, true, "Original workbench launcher did not open Narration Studio");
 const workbench = elements.modal.querySelector(".modal-page.narration-studio-dialog");
-assert(workbench, "Original modal Narration Studio workbench is missing");
+assert(workbench, "Original modal Local narration workbench is missing");
+assert.equal(workbench.querySelector(".narration-studio-heading h2").textContent, "Local narration", "Target workbench heading was not restored");
+assert(!workbench.querySelector("[data-simple-recording-panel], [data-simple-narration-workflow], .simple-narration-continuation, [data-narration-complete]"), "Target workbench gained a recording or confirmation panel");
+assert(!workbench.textContent.includes("Record or choose audio"), "Unwanted local recording heading remains");
 assert.equal(workbench.tagName, "DETAILS", "Narration workbench lost its original modal-page container");
 assert(elements.modal.classList.contains("open") && elements.modal.classList.contains("narration-open"), "Narration workbench lost its modal host state");
 for (const label of ["Studio controls", "Takes and transcripts", "Project settings & AI narration"]) assert(elements.modal.querySelectorAll("button").some((button) => button.getAttribute("aria-label") === label), `Original ${label} popup control is missing`);

@@ -934,6 +934,15 @@ def cmd_simple(project_id: str, title: str | None = None) -> int:
     print(f"{state}: {project}")
     print("pipeline: openmontage-simple")
     print(f"next_stage: {next_stage or 'complete'}")
+    if next_stage == "narration_lines":
+        print("narration: incomplete, stale, or unconfirmed; opening full Narration Studio")
+        details = _launch_details()
+        if details is None:
+            return 1
+        port = _launch_server(*details, "Studio")
+        if port is None:
+            return 1
+        return _open_browser(f"http://127.0.0.1:{port}/studio/{project_id}#narration")
     return 0
 
 
@@ -1227,7 +1236,7 @@ def main(argv: list[str] | None = None) -> int:
     p_open.add_argument("project_id", nargs="?", default=None)
 
     p_simple = sub.add_parser(
-        "simple", help="create or resume a local simple project without Studio or a server"
+        "simple", help="create or resume a local simple project; unresolved narration opens Studio"
     )
     p_simple.add_argument("project_id")
     p_simple.add_argument("title", nargs="?", default=None)

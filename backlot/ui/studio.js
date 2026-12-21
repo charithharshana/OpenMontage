@@ -192,17 +192,10 @@ function syncTabHash({ push = false } = {}) {
   else history.replaceState(null, "", url);
 }
 
-function sourceOnlyNarrationSelected(stages) {
-  return (isStudioPipeline() || isSimplePipeline()) && (stages || []).some((stage) => stage.name === "narration_lines"
-    && (stage.optional_branch === "not_selected" || stage.approval_status === "not_selected"));
-}
-
 function renderTabs() {
   tabsNav.innerHTML = "";
-  const stages = (snapshot && snapshot.stages) || (boardState && boardState.stages) || [];
-  const sourceOnly = sourceOnlyNarrationSelected(stages);
   for (const [id, label, hint] of visibleTabs()) {
-    const inactive = sourceOnly && id === "narration";
+    const inactive = false;
     tabsNav.append(el("button", {
       type: "button",
       class: `studio-tab${tab === id ? " on" : ""}${inactive ? " inactive" : ""}`,
@@ -280,7 +273,7 @@ async function switchTab(next, { push = true } = {}) {
       }
     }
   }
-  if (next === "narration" && !sourceOnlyNarrationSelected((snapshot && snapshot.stages) || (boardState && boardState.stages) || [])) {
+  if (next === "narration") {
     api(`/api/studio/${pid}/narration`).then((fresh) => {
       if (tab === "narration" && navigationGeneration === bootGeneration && !narrationDirty) { applyNarration(fresh); render(); }
     }).catch((err) => {
@@ -708,7 +701,7 @@ const WORKSPACE_STAGES = [
   { key: "research", label: "Research", empty: "Research has not produced a readable brief yet." },
   { key: "proposal", label: "Proposal", empty: "No Proposal document yet. The agent prepares concepts and production choices for editing." },
   { key: "script", label: "Source Script", empty: "No Source Script has been prepared for review yet." },
-  { key: "narration_lines", label: "Narration lines (optional)", optional: true, empty: "Production narration was not selected. You can continue without generated narration or prepare Narration lines in Narration Studio." },
+  { key: "narration_lines", label: "Narration", empty: "Narration must be recorded and explicitly confirmed in Narration Studio before production can continue." },
   { key: "scene_plan", label: "Scene Plan", empty: "No Scene Plan has been prepared yet." },
   { key: "assets", label: "Assets", empty: "No production assets have been prepared yet." },
   { key: "edit", label: "Edit", empty: "No edit decisions have been prepared yet." },
@@ -738,6 +731,9 @@ function workspaceStages() {
       name: definition.key,
       label: definition.label,
       status: stage.status || "pending",
+      completed: stage.completed === true,
+      narration_confirmation_current: stage.narration_confirmation_current,
+      checkpoint: stage.checkpoint || null,
       gate: typeof stage.gate === "boolean" ? stage.gate : typeof stage.gated === "boolean" ? stage.gated : !((isStudioPipeline() || isSimplePipeline()) && AUTOMATIC_STAGE_NAMES.has(definition.key)),
       gated: typeof stage.gated === "boolean" ? stage.gated : typeof stage.gate === "boolean" ? stage.gate : !((isStudioPipeline() || isSimplePipeline()) && AUTOMATIC_STAGE_NAMES.has(definition.key)),
       approved: Boolean(stage.approved),
@@ -793,7 +789,7 @@ function automaticReviewPending(stageName) {
 }
 
 function stepStatusText(step) {
-  if (step.optional_branch === "not_selected" || step.approval_status === "not_selected") return "Source-only · narration not selected";
+  if (step.optional_branch === "not_selected" || step.approval_status === "not_selected") return "Narration confirmation required";
   if (step.approval_status === "stale") return "Review again · newer revision";
   if (needsHumanReview(step)) return "Waiting for you";
   if (step.optional && step.status === "pending") return "Optional · select in Narration when ready";
@@ -1132,8 +1128,35 @@ function approvalReceipt(step) {
     step.approval_status === "stale" ? "A newer revision needs review." : "Review recorded for this revision.");
 }
 
+const CANONICAL_DOCUMENT_IDS = {
+  research: "research_brief", proposal: "proposal_packet", decision_log: "decision_log",
+  script: "script", narration_lines: "narration_lines", scene_plan: "scene_plan",
+  assets: "asset_manifest", edit: "edit_decisions", compose: "render_report",
+  final_review: "final_review", publish: "publish_log",
+};
+const DOCUMENT_ID_ALIASES = {
+  research: "research_brief", "research-brief": "research_brief",
+  proposal: "proposal_packet", "proposal-packet": "proposal_packet",
+  "decision-log": "decision_log",
+  "narration-lines": "narration_lines",
+  "scene-plan": "scene_plan",
+  assets: "asset_manifest", "asset-manifest": "asset_manifest",
+  edit: "edit_decisions", "edit-decisions": "edit_decisions",
+  compose: "render_report", "render-report": "render_report",
+  "final-review": "final_review", "publish": "publish_log", "publish-log": "publish_log",
+};
+function canonicalDocumentId(docId) {
+  return DOCUMENT_ID_ALIASES[docId] || docId;
+}
+function studioDocumentById(docId) {
+  const canonical = canonicalDocumentId(docId);
+  return (snapshot && snapshot.documents || []).find((doc) => canonicalDocumentId(doc.doc_id) === canonical
+    || canonicalDocumentId(doc.kind) === canonical) || null;
+}
+
 async function openStageDocument(docId) {
-  await openStudioDoc(docId);
+  const doc = studioDocumentById(docId);
+  await openStudioDoc(doc ? doc.doc_id : canonicalDocumentId(docId), doc?.latest_version);
 }
 
 async function openStageWorkspace(step) {
@@ -1146,11 +1169,7 @@ async function openStageWorkspace(step) {
     await openStudioDoc(doc.doc_id);
     return;
   }
-  const expected = {
-    research: "research-brief", proposal: "proposal", script: "script",
-    scene_plan: "scene-plan", narration_lines: "narration-lines", assets: "asset-manifest",
-    edit: "edit-decisions", compose: "final-review", publish: "publish-log",
-  }[step.name];
+  const expected = CANONICAL_DOCUMENT_IDS[step.name];
   if (expected) flash(`${step.label || step.name} has no saved document yet. Ask the agent to prepare it.`, "warn");
 }
 
@@ -1297,10 +1316,9 @@ function awaitingStep() {
 }
 
 function firstApplicableIncompleteStage(stages) {
-  return stages.find((step, index) => !step.placeholder && step.status !== "completed"
-    && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected"
-    && !(step.name === "narration_lines" && step.status === "pending" && step.optional
-      && stages.slice(index + 1).some((later) => later.status !== "pending"))) || null;
+  return stages.find((step) => !step.placeholder && step.completed !== true && step.status !== "completed"
+    && !(step.name !== "narration_lines" && (step.optional_branch === "not_selected" || step.approval_status === "not_selected"))
+    && step.approval_status !== "not_selected") || null;
 }
 
 function progressFallback() {
@@ -1340,7 +1358,7 @@ function progressFallback() {
 function nextWorkflowAction(stages, fallback) {
   if (isSimplePipeline()) {
     const current = firstApplicableIncompleteStage(stages);
-    if (current?.name === "narration_lines") return "Next: finish Narration Studio with Done or Skip to continue to Scene Plan.";
+    if (current?.name === "narration_lines") return "Next: open Narration Studio and explicitly confirm the current narration before Scene Plan.";
     if (current) return `Next: continue ${current.label || current.name.replace(/_/g, " ")} with the workflow agent.`;
     return "Next: the production workflow is complete.";
   }
@@ -1351,7 +1369,7 @@ function nextWorkflowAction(stages, fallback) {
   if (review?.name === "script") return "Next: review and approve the Source Script in Documents.";
   if (review?.name === "compose") return "Next: inspect and approve the finished video in Build.";
   if (review) return `Next: review ${label(review)}.`;
-  if (current?.name === "narration_lines") return "Next: prepare Narration lines or continue without production narration.";
+  if (current?.name === "narration_lines") return "Next: open Narration Studio and explicitly confirm the current narration before Scene Plan.";
   if (current && current.status === "in_progress") return `Next: ${label(current)} is in progress. This page refreshes automatically.`;
   if (current && ["scene_plan", "assets", "edit"].includes(current.name)) return `Next: continue ${label(current)} in Build.`;
   if (current?.name === "compose") return "Next: review the finished video in Build.";
@@ -1363,7 +1381,7 @@ function nextWorkflowAction(stages, fallback) {
 function workflowDestination(step) {
   if (!step) return { tab: "documents", label: "Open Documents" };
   if (step.name === "script" || ["research", "proposal", "brief"].includes(step.name)) return { tab: "documents", label: step.name === "script" ? "Review Source Script" : "Open Documents" };
-  if (step.name === "narration_lines") return { tab: "narration", label: "Open Narration" };
+  if (step.name === "narration_lines") return { tab: "narration", label: "Open via Narration Studio" };
   if (step.name === "publish") return { tab: "export", label: "Open Export" };
   return { tab: "build", label: step.name === "compose" ? "Review finished video" : "Open Build" };
 }
@@ -1373,8 +1391,8 @@ function compactWorkflow() {
   const stages = workspaceStages().filter((step) => !step.placeholder);
   const current = stages.find(needsHumanReview) || firstApplicableIncompleteStage(stages);
   const destination = workflowDestination(current);
-  const complete = stages.filter((step) => step.status === "completed" && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected").length;
-  const applicable = stages.filter((step) => step.optional_branch !== "not_selected" && step.approval_status !== "not_selected").length;
+  const complete = stages.filter((step) => step.completed === true && step.status === "completed" && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected").length;
+  const applicable = stages.filter((step) => step.name === "narration_lines" || (step.optional_branch !== "not_selected" && step.approval_status !== "not_selected")).length;
   const groups = [
     { label: "Setup", names: ["research", "proposal"], tab: "setup" },
     { label: "Script", names: ["script"], tab: "documents" },
@@ -1387,7 +1405,7 @@ function compactWorkflow() {
       groups.map((group) => {
         const members = stages.filter((step) => group.names.includes(step.name));
         if (!members.length) return null;
-        const done = members.every((step) => step.status === "completed" || step.optional_branch === "not_selected" || step.approval_status === "not_selected");
+        const done = members.every((step) => step.completed === true && step.status === "completed" && step.optional_branch !== "not_selected" && step.approval_status !== "not_selected");
         const attention = members.some(needsHumanReview);
         return el("button", {
           type: "button", role: "listitem",
@@ -1783,12 +1801,12 @@ function renderDocumentList() {
       },
     },
       el("span", { class: "sd-title" }, doc.title || doc.doc_id),
-      el("span", { class: "sd-meta" }, `${doc.kind || "doc"} · v${doc.latest_version || 0} · ${doc.updated_at ? new Date(doc.updated_at).toLocaleString() : "—"}`),
+      el("span", { class: "sd-meta" }, `${doc.canonical_stage || "unassociated"} · ${doc.kind || "doc"} · v${doc.latest_version || 0} · ${doc.updated_at ? new Date(doc.updated_at).toLocaleString() : "—"}`),
     ));
   }
   if (isSimplePipeline()) {
     list.append(el("p", { class: "studio-muted", "data-simple-documents-note": "1" },
-      "Canonical stage documents are read-only here. Production changes remain with the workflow agent."));
+      "Canonical stage documents are read-only here. Choose Open via Narration Studio to edit Script; revisions create canonical versions and re-gate downstream work."));
     return list;
   }
   const nameInput = el("input", {
@@ -1976,29 +1994,23 @@ function scriptReviewStatus() {
 }
 
 function structuredScriptArtifact(doc) {
-  return doc?.canonical_artifact?.artifact || null;
+  return doc?.canonical_artifact?.artifact || doc?.candidate_artifact?.artifact || null;
 }
 
 function renderSimpleScriptNarrationAction() {
   if (!isSimplePipeline() || activeDocId !== "script" || activeDoc.kind !== "script") return null;
-  const narrationStage = workspaceStages().find((step) => step.name === "narration_lines");
-  const resolved = narrationStage && (narrationStage.status === "completed" || narrationStage.optional_branch === "not_selected" || narrationStage.approval_status === "not_selected");
-  return el("section", { class: "studio-card", "aria-label": "Simple narration workflow", "data-simple-script-narration": "1" },
-    el("h3", {}, "Narration"),
+  const resolved = simpleNarrationResolved();
+  return el("section", { class: "studio-card", "aria-label": "Narration Studio workflow", "data-simple-script-narration": "1" },
+    el("h3", {}, "Narration Studio"),
     el("p", { class: "studio-muted" }, resolved
-      ? "Narration is resolved for this workflow. Continue with the next stage using the workflow agent."
-      : "Compare the source with Sinhala narration, optionally generate existing-clone voice audio, review transcripts and playback, then explicitly continue or skip."),
-    resolved ? null : el("div", { class: "studio-row" },
+      ? "Narration is explicitly confirmed for this revision. Resume the workflow agent to continue downstream."
+      : "Open the full workbench to edit this canonical Script, optionally translate it, record sentence by sentence, preview takes and assembled narration, transcribe, review, and explicitly confirm."),
+    el("div", { class: "studio-row" },
       el("button", {
-        type: "button", class: "studio-btn primary", "data-open-script-narration": "1",
+        type: "button", class: "studio-btn primary", "data-open-script-narration": "1", "data-open-via-narration-studio": "1",
         disabled: narrationPreparing || docDirty || docSaving ? "disabled" : null,
         onclick: () => openScriptNarrationStudio(),
-      }, narrationPreparing ? "Preparing Narration…" : narration?.found ? "Open Narration Studio" : "Prepare and open Narration Studio"),
-      el("button", {
-        type: "button", class: "studio-btn", disabled: narrationCompleting || narrationInteractionBlocked() ? "disabled" : null,
-        onclick: () => completeSimpleNarration("skip"),
-      }, "Skip narration — continue source-only")),
-    docDirty ? el("p", { class: "studio-muted" }, "Save or discard projection edits before opening Narration Studio.") : null,
+      }, narrationPreparing ? "Preparing Narration…" : narration?.found ? "Open via Narration Studio" : "Prepare and open via Narration Studio")),
     narrationWorkflowStatus ? el("p", { class: "studio-inline-status", role: "status", "data-narration-workflow-status": "1" }, narrationWorkflowStatus) : null,
     narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null);
 }
@@ -2038,6 +2050,7 @@ function renderInlineScriptApproval() {
 }
 
 function renderDocumentEditor() {
+  const simpleReadOnly = isSimplePipeline();
   if (!activeDoc) {
     return el("div", { class: "studio-empty" },
       el("p", {}, "Select a document or create one."),
@@ -2047,10 +2060,10 @@ function renderDocumentEditor() {
   const source = el("textarea", {
     class: "studio-input studio-doc-source",
     spellcheck: "false",
-    readonly: isSimplePipeline() ? "readonly" : null,
-    "aria-readonly": isSimplePipeline() ? "true" : "false",
+    readonly: simpleReadOnly ? "readonly" : null,
+    "aria-readonly": simpleReadOnly ? "true" : "false",
     oninput: (e) => {
-      if (isSimplePipeline()) return;
+      if (simpleReadOnly) return;
       docDraft = e.target.value;
       docDirty = docDraft !== activeDoc.source;
       docActionError = "";
@@ -2097,10 +2110,10 @@ function renderDocumentEditor() {
       el("h3", {}, activeDocId === "script" ? "Source Script" : activeDoc.title || activeDoc.doc_id),
       el("span", { class: "chip" }, activeDoc.kind || "doc"),
       el("span", { class: `chip projection-${activeDoc.projection_status || "draft"}` }, activeDoc.projection_status || "draft"),
-      el("span", { class: "sd-meta" }, activeDoc.read_only || isSimplePipeline() ? "Canonical" : `Version ${activeDoc.version}`),
+      el("span", { class: "sd-meta" }, `${activeDoc.canonical_stage || "unassociated"} · ${activeDoc.read_only || simpleReadOnly ? "Canonical" : `Version ${activeDoc.version}`}`),
       el("div", { class: "spacer", style: "flex:1" }),
       isSimplePipeline() ? null : picker,
-      isSimplePipeline() ? null : el("button", {
+      simpleReadOnly ? null : el("button", {
         type: "button",
         class: "studio-btn primary",
         disabled: docSaving ? "disabled" : null,
@@ -2141,10 +2154,10 @@ function renderDocumentEditor() {
     isSimplePipeline() ? null : renderScriptTranslationPanel(),
     el("div", { class: "studio-docpanes" },
       el("div", { class: "studio-pane" },
-        el("div", { class: "studio-pane-head" }, isSimplePipeline() ? "CANONICAL STAGE DOCUMENT · READ ONLY" : activeDocId === "script" ? "SOURCE SCRIPT · EDITABLE DOCUMENT" : "EDITABLE DOCUMENT"),
+        el("div", { class: "studio-pane-head" }, simpleReadOnly ? "CANONICAL STAGE DOCUMENT · READ ONLY" : activeDocId === "script" ? "SOURCE SCRIPT · EDITABLE DOCUMENT" : "EDITABLE DOCUMENT"),
         source),
       el("div", { class: "studio-pane" },
-        el("div", { class: "studio-pane-head" }, isSimplePipeline() ? "CANONICAL DOCUMENT PREVIEW" : "PREVIEW · UNSAVED CHANGES"),
+        el("div", { class: "studio-pane-head" }, simpleReadOnly ? "CANONICAL DOCUMENT PREVIEW" : "PREVIEW · UNSAVED CHANGES"),
         preview)),
     activeDoc.canonical_stage && !isSimplePipeline() ? el("details", { class: "studio-canonical-panel" },
       el("summary", {}, canonical ? "Edit production data (advanced)" : candidate ? "Review candidate production data (advanced)" : `Create ${activeDoc.canonical_stage} production data (advanced)`),
@@ -2748,6 +2761,10 @@ function narrationDetailedSummary() {
 }
 
 function refreshNarrationLine(line, updated) {
+  if (updated.artifact_digest) {
+    if (narration) narration.artifact_digest = updated.artifact_digest;
+    if (narrationDraft && !narrationDirty) narrationDraft.digest = updated.artifact_digest;
+  }
   const freshLine = (updated.lines || []).find((item) => item.line_id === line.line_id) || null;
   if (freshLine) Object.assign(line, freshLine);
   if (updated.selected_take_id !== undefined) line.selected_take_id = updated.selected_take_id;
@@ -2762,7 +2779,7 @@ async function reviewTakeTranscript(line, take, reviewed) {
   try {
     const updated = await sendJSON(
       `/api/studio/${pid}/narration/${encodeURIComponent(line.line_id)}/takes/${encodeURIComponent(take.take_id)}/review`,
-      "POST", { reviewed, actor: "Studio reviewer" },
+      "POST", { reviewed, actor: "Studio reviewer", expected_digest: narrationDraft?.digest || narration?.artifact_digest },
     );
     refreshNarrationLine(line, updated);
     const currentTake = (line.takes || []).find((item) => item.take_id === take.take_id);
@@ -2801,9 +2818,9 @@ function takeChips(line) {
         "aria-pressed": take.selected ? "true" : "false", disabled: mutationBlocked ? "disabled" : null,
         onclick: async () => {
           try {
-            const updated = await api(
+            const updated = await sendJSON(
               `/api/studio/${pid}/narration/${encodeURIComponent(line.line_id)}/takes/${encodeURIComponent(take.take_id)}/select`,
-              { method: "POST" },
+              "POST", { expected_digest: narrationDraft?.digest || narration?.artifact_digest },
             );
             refreshNarrationLine(line, updated);
             flash(`Take ${number} selected`, "ok");
@@ -2830,9 +2847,9 @@ function takeChips(line) {
         onclick: async () => {
           if (!window.confirm(`Delete take ${number}?`)) return;
           try {
-            const updated = await api(
+            const updated = await sendJSON(
               `/api/studio/${pid}/narration/${encodeURIComponent(line.line_id)}/takes/${encodeURIComponent(take.take_id)}`,
-              { method: "DELETE" },
+              "DELETE", { expected_digest: narrationDraft?.digest || narration?.artifact_digest },
             );
             refreshNarrationLine(line, updated);
             flash("Take deleted", "ok");
@@ -2919,8 +2936,9 @@ function narrationLineGenerationBlocked(line) {
 function syncNarrationDirtyState() {
   if (!narrationDraft) return;
   const textChanged = Object.keys(narrationDraft.texts).some((id) => narrationDraft.texts[id] !== (narrationDraft.base[id] || ""));
+  const sourceChanged = Object.keys(narrationDraft.sources).some((id) => narrationDraft.sources[id] !== (narrationDraft.baseSources[id] || ""));
   const languageChanged = narrationDraft.targetLanguage.trim() !== narrationDraft.baseTargetLanguage;
-  narrationDirty = textChanged || languageChanged || Boolean(narrationDraft.translationProvenance);
+  narrationDirty = textChanged || sourceChanged || languageChanged || Boolean(narrationDraft.translationProvenance);
   setBadge(narrationDirty ? "UNSAVED" : "READY", narrationDirty ? "warn" : "");
   const setupBlocked = narrationSetupChangeBlocked();
   const translationInteractionBlocked = narrationInteractionBlocked();
@@ -2997,7 +3015,7 @@ function narrationSourceCell(line) {
 function narrationRow(line) {
   return el("tr", {},
     el("td", { class: "mono" }, line.line_id),
-    el("td", { class: "st-source" }, line.source_text || "—"),
+    el("td", { class: "st-source" }, narrationSourceCell(line)),
     el("td", { class: "st-target" }, narrationTargetCell(line)),
     el("td", { class: "st-direction" },
       [line.speaker, line.direction].filter(Boolean).join(" · ") || "—"),
@@ -3015,10 +3033,21 @@ function narrationChanges() {
     }));
 }
 
+function narrationSourceChanges() {
+  if (!narrationDraft) return [];
+  return (narration.lines || [])
+    .filter((line) => (narrationDraft.sources[line.line_id] || "") !== (line.source_text || ""))
+    .map((line) => ({
+      line_id: line.line_id,
+      source_text: narrationDraft.sources[line.line_id] || "",
+    }));
+}
+
 async function saveNarration() {
   if (!narrationStudioOpen || !narrationDraft || narrationSaving || narrationInteractionBlocked()) return;
   if (narrationSetupChangeBlocked()) { flash("Reload the editable narration revision before saving", "warn"); return; }
   const changes = narrationChanges();
+  const sourceChanges = narrationSourceChanges();
   const provenance = narrationDraft.translationProvenance;
   const targetLanguage = narrationDraft.targetLanguage.trim();
   if (provenance && (!provenance.model || !provenance.sourceDigest || changes.some((line) => {
@@ -3041,7 +3070,7 @@ async function saveNarration() {
     return;
   }
   const languageChanged = targetLanguage !== narrationDraft.baseTargetLanguage;
-  if (!changes.length && !languageChanged && !provenance) {
+  if (!changes.length && !sourceChanges.length && !languageChanged && !provenance) {
     narrationDirty = false;
     setBadge("READY");
     render();
@@ -3053,6 +3082,56 @@ async function saveNarration() {
   narrationTranslationError = "";
   flash("SAVING", "warn");
   try {
+    if (sourceChanges.length) {
+      const scriptResponse = await api(`/api/studio/${pid}/documents/script`);
+      const scriptArtifact = structuredScriptArtifact(scriptResponse);
+      if (!scriptArtifact || !scriptResponse.canonical_artifact) throw new Error("The canonical Script is unavailable; reload before saving source edits.");
+      const script = JSON.parse(JSON.stringify(scriptArtifact));
+      const sections = new Map((script.sections || []).map((section) => [String(section.id || section.section_id || ""), section]));
+      const changedSections = new Set();
+      for (const change of sourceChanges) {
+        const line = (narration.lines || []).find((item) => item.line_id === change.line_id);
+        const sectionId = String(line?.script_section_id || line?.scene_id || "");
+        const section = sections.get(sectionId);
+        if (!section) throw new Error(`Narration line ${change.line_id} is not joined to a canonical Script section; rebuild narration from the current Script.`);
+        if (!changedSections.has(sectionId)) {
+          const lineIds = (narration.lines || []).filter((item) => String(item.script_section_id || item.scene_id || "") === sectionId).map((item) => item.line_id);
+          const originals = lineIds.map((id) => (narration.lines || []).find((item) => item.line_id === id)?.source_text || "");
+          const edited = lineIds.map((id) => id === change.line_id ? change.source_text : narrationDraft.sources[id] ?? originals[lineIds.indexOf(id)]);
+          let cursor = 0;
+          const parts = [];
+          originals.forEach((original, index) => {
+            const position = section.text.indexOf(original, cursor);
+            if (position < 0) {
+              parts.length = 0;
+              parts.push(...edited);
+              cursor = section.text.length;
+              return;
+            }
+            parts.push(section.text.slice(cursor, position), edited[index]);
+            cursor = position + original.length;
+          });
+          parts.push(section.text.slice(cursor));
+          section.text = parts.join("");
+          changedSections.add(sectionId);
+        }
+      }
+      if (changes.length || languageChanged || provenance) throw new Error("Save source Script edits separately from translation edits so each revision and recording source is explicit.");
+      const revised = await sendJSON(`/api/studio/${pid}/narration/script-revision`, "POST", {
+        script,
+        expected_script_digest: scriptResponse.canonical_artifact.sha256,
+        expected_narration_digest: narrationDraft.digest,
+        note: "canonical Script revision edited in Narration Studio",
+      });
+      applyNarration(revised.narration, { preserveDraft: false });
+      await loadStudio();
+      narrationSaving = false;
+      narrationDirty = false;
+      narrationRevisionWarning = "";
+      flash("Script and narration revisions saved · confirm the rebuilt narration before continuing", "warn");
+      if (narrationStudioOpen) await openNarrationStudio(); else render();
+      return;
+    }
     const saved = await sendJSON(`/api/studio/${pid}/narration`, "PUT", {
       expected_digest: narrationDraft.digest,
       target_language: targetLanguage,
@@ -3077,7 +3156,7 @@ async function saveNarration() {
     // the aggregate so the Progress tab shows the revision now on disk.
     try { await loadStudio(); } catch { /* keep the saved narration on screen */ }
     const parts = [];
-    if (changes.length) parts.push(`${changes.length} narration line${changes.length === 1 ? "" : "s"}`);
+    if (changes.length) parts.push(`${changes.length} translated narration line${changes.length === 1 ? "" : "s"}`);
     if (languageChanged) parts.push(`target language ${targetLanguage || "cleared"}`);
     flash(`Saved ${parts.join(" · ")}`, "ok");
   } catch (err) {
@@ -3112,43 +3191,17 @@ async function reloadNarration() {
 
 function simpleNarrationResolved() {
   const stage = workspaceStages().find((step) => step.name === "narration_lines");
-  return Boolean(stage && (stage.status === "completed" || stage.optional_branch === "not_selected" || stage.approval_status === "not_selected"));
-}
-
-function simpleNarrationWorkflowPanel() {
-  if (!isSimplePipeline()) return null;
-  const resolved = simpleNarrationResolved();
-  return el("section", { class: "studio-card simple-narration-continuation", "aria-label": "Continue workflow", "data-simple-narration-workflow": "1" },
-    el("div", { class: "simple-narration-continuation-copy" },
-      el("h3", {}, resolved ? "Narration resolved" : "Continue after narration"),
-      el("p", { class: "studio-muted" }, resolved
-        ? "Use the workflow agent to resume the next stage."
-        : "Closing does not advance. Choose Done or Skip when ready.")),
-    narrationWorkflowStatus ? el("p", { class: "studio-inline-status", role: "status", "data-narration-workflow-status": "1" }, narrationWorkflowStatus) : null,
-    resolved ? null : el("div", { class: "studio-row" },
-      el("button", {
-        type: "button", class: "studio-btn primary", "data-narration-complete": "done",
-        disabled: narrationCompleting || narrationInteractionBlocked() || !narration?.found ? "disabled" : null,
-        onclick: () => completeSimpleNarration("done"),
-      }, narrationCompleting ? "Continuing…" : "Done — continue workflow"),
-      el("button", {
-        type: "button", class: "studio-btn", "data-narration-complete": "skip",
-        disabled: narrationCompleting || narrationInteractionBlocked() ? "disabled" : null,
-        onclick: () => completeSimpleNarration("skip"),
-      }, "Skip narration — continue source-only")),
-    narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null);
+  if (!stage) return false;
+  if (typeof stage.narration_confirmation_current === "boolean") return stage.narration_confirmation_current;
+  const metadata = stage.checkpoint?.metadata || {};
+  return Boolean(stage.status === "completed" && stage.completed === true
+    && stage.optional_branch === "selected" && metadata.narration_checkpoint_via === "backlot-studio"
+    && metadata.stale !== true);
 }
 
 function renderNarration() {
   const stages = (snapshot && snapshot.stages) || (boardState && boardState.stages) || [];
-  if (sourceOnlyNarrationSelected(stages)) {
-    return el("section", { class: "studio-empty", "data-narration-inactive": "true", "aria-labelledby": "narration-inactive-title" },
-      simpleNarrationWorkflowPanel(),
-      el("h3", { id: "narration-inactive-title" }, "Production narration was not selected for this film"),
-      el("p", { class: "studio-muted" }, "Production translation, AI33 generation, and ASR are inactive for this source-only film. The Source Script remains available in Documents."),
-      el("button", { type: "button", class: "studio-btn primary", onclick: () => switchTab("documents") }, "Open Source Script"));
-  }
-  if (!narration) return el("div", { class: "studio-stack" }, simpleNarrationWorkflowPanel(), el("div", { class: "studio-muted" }, "Loading narration…"));
+  if (!narration) return el("div", { class: "studio-muted" }, "Loading narration…");
   if (!narration.found) {
     const scriptStage = stages.find((stage) => stage.name === "script");
     const scriptDocument = (snapshot && snapshot.documents || []).find((doc) => doc.doc_id === "script" || doc.kind === "script")
@@ -3156,7 +3209,6 @@ function renderNarration() {
     const scriptArtifact = (scriptStage && scriptStage.artifacts || []).find((artifact) => artifact.name === "script" && artifact.available);
     const writtenScriptReady = Boolean(scriptDocument || scriptArtifact);
     return el("div", { class: "studio-empty" },
-      simpleNarrationWorkflowPanel(),
       el("p", {}, "No production narration_lines artifact yet."),
       el("p", { class: "studio-muted" },
         "Prepare editable Narration lines from the written Source Script before accepting it. " +
@@ -3175,7 +3227,6 @@ function renderNarration() {
     el("th", {}, "Direction"), el("th", {}, "AI33 takes"));
   const rows = (narration.lines || []).map(narrationRow);
   return el("div", { class: "studio-stack" },
-    simpleNarrationWorkflowPanel(),
     el("div", { class: "studio-row" },
       el("h3", {}, narration.title || "Production narration lines"),
       el("span", { class: "chip" }, `${narration.line_count} lines`),
@@ -3184,25 +3235,16 @@ function renderNarration() {
       el("div", { style: "flex:1" })),
     el("p", { class: "narration-summary", role: "status", "data-narration-summary": "1" }, narrationSummary()),
     el("div", { class: "studio-row narration-launch-row" },
-      el("button", { type: "button", class: "studio-btn primary", onclick: openNarrationStudio }, "Open production narration workbench"),
+      el("button", { type: "button", class: "studio-btn primary", "data-open-via-narration-studio": "1", onclick: openNarrationStudio }, "Open production narration workbench"),
       el("button", { type: "button", class: "studio-btn", onclick: reloadNarration }, "Reload"),
       el("span", { class: "studio-muted" }, "Persistent source/target lines · takes · local transcript review · standing-authorized AI33 generation")),
     el("p", { class: "studio-muted" },
       "Opening this tab does not create or select narration. Source text and stable line IDs remain canonical and read-only; production translation editing is available inside the explicitly opened workbench. Script reading previews never enter this production state."),
+    narrationWorkflowStatus ? el("p", { class: "studio-inline-status", role: "status", "data-narration-workflow-status": "1" }, narrationWorkflowStatus) : null,
     narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null,
     el("div", { class: "studio-tablewrap" },
       el("table", { class: "studio-table" }, el("thead", {}, header), el("tbody", {}, rows))),
   );
-}
-
-async function selectSourceOnlyBranch() {
-  if (!window.confirm("Continue as a source-only film? Production narration, AI33 generation, and ASR will be explicitly not selected. Script reading translation is unrelated and remains an ephemeral UI aid. This does not approve the Script or later stages.")) return;
-  try {
-    await sendJSON(`/api/studio/${pid}/narration/branch`, "POST", { branch: "not_selected", actor: "Studio reviewer" });
-    await loadStudio();
-    flash("Source-only production branch selected · no narration generated", "ok");
-  } catch (err) { narrationError = String(err.message || err); flash(narrationError, "err"); }
-  render();
 }
 
 async function prepareNarration() {
@@ -3212,7 +3254,7 @@ async function prepareNarration() {
 function simpleNarrationNextStage(result) {
   const next = result && (result.next_stage || result.nextStage || (result.workflow && result.workflow.next_stage))
     || (snapshot && snapshot.progress && snapshot.progress.active_stage)
-    || ((snapshot && snapshot.stages) || []).find((stage) => stage.status !== "completed" && stage.optional_branch !== "not_selected" && stage.approval_status !== "not_selected")?.name;
+    || firstApplicableIncompleteStage(workspaceStages())?.name;
   const stage = ((snapshot && snapshot.stages) || []).find((item) => item.name === next);
   const label = stage && stage.label || String(next || "").replace(/_/g, " ");
   const detail = String(result && (result.next_action || result.message || (result.workflow && result.workflow.next_action)) || "").trim();
@@ -3224,7 +3266,7 @@ function simpleNarrationNextStage(result) {
 }
 
 async function completeSimpleNarration(action) {
-  if (!isSimplePipeline() || !["done", "skip"].includes(action) || narrationCompleting || narrationInteractionBlocked() || simpleNarrationResolved()) return;
+  if ((!isSimplePipeline() && !isStudioPipeline()) || action !== "done" || narrationCompleting || narrationInteractionBlocked() || simpleNarrationResolved()) return;
   if (narrationDirty) {
     narrationError = "Save or discard unsaved narration edits before continuing.";
     narrationWorkflowStatus = narrationError;
@@ -3239,15 +3281,13 @@ async function completeSimpleNarration(action) {
   }
   narrationCompleting = true;
   narrationError = "";
-  narrationWorkflowStatus = action === "done" ? "Recording narration completion…" : "Recording source-only continuation…";
+  narrationWorkflowStatus = "Confirming narration and re-gating downstream work…";
   if (narrationStudioOpen) await openNarrationStudio(); else render();
   try {
-    const result = await sendJSON(`/api/studio/${pid}/narration/complete`, "POST", action === "done"
-      ? { action, expected_digest: expectedDigest }
-      : { action });
+    const result = await sendJSON(`/api/studio/${pid}/narration/complete`, "POST", { action, expected_digest: expectedDigest });
     await Promise.all([loadStudio(), loadBoard()]);
     narrationWorkflowStatus = simpleNarrationNextStage(result);
-    flash(action === "done" ? "Narration complete · workflow ready to continue" : "Narration skipped · source-only workflow ready", "ok");
+    flash("Narration confirmed · resume the workflow agent for downstream work", "ok");
   } catch (err) {
     narrationError = String(err.message || err);
     narrationWorkflowStatus = narrationError;
@@ -3332,8 +3372,6 @@ function updateNarrationPlayer() {
 }
 
 async function loadNarrationVoices() {
-  const stages = (snapshot && snapshot.stages) || (boardState && boardState.stages) || [];
-  if (sourceOnlyNarrationSelected(stages)) return [];
   if (narrationVoices) return narrationVoices;
   if (narrationVoiceCatalogLoading) return narrationVoiceCatalogLoading;
   const request = (async () => {
@@ -4113,41 +4151,6 @@ async function submitSimpleRecording() {
   }
 }
 
-function simpleRecordingPanel() {
-  if (!isSimplePipeline() || simpleNarrationResolved() || !narration?.found || narration.editable === false || !narrationDraft) return null;
-  const active = simpleRecording?.recorder && simpleRecording.recorder.state !== "inactive";
-  const capture = simpleRecording?.blob ? simpleRecording : null;
-  const preview = el("audio", { controls: "controls", preload: "metadata", "aria-label": "Preview audio before explicit submit", src: simpleRecordingPreviewURL || null,
-    onloadedmetadata: (event) => {
-      if (!simpleRecording || !Number.isFinite(event.target.duration)) return;
-      simpleRecording.duration = event.target.duration;
-      if (simpleRecording.duration > SIMPLE_AUDIO_MAX_SECONDS) simpleRecordingError = "Audio exceeds the 60-minute limit.";
-    },
-  });
-  return el("section", { class: "studio-card", "aria-label": "Record or choose narration audio", "data-simple-recording-panel": "1" },
-    el("h3", {}, "Record or choose audio"),
-    el("p", { class: "studio-muted" }, "Simple mode only. Audio stays local until you explicitly submit it. Maximum 32 MiB and 60 minutes; WebM, Ogg, WAV, MP3, M4A, AAC, or FLAC. Submission binds this take to the current narration digest."),
-    el("div", { class: "studio-row" },
-      el("label", { class: "studio-field" }, el("span", {}, "Audio line"), el("select", { class: "studio-input", "aria-label": "Recording narration line", disabled: simpleRecordingBusy || active || capture ? "disabled" : null,
-        onchange: (event) => { simpleRecordingLineId = event.target.value; } },
-      ...(narration.lines || []).map((line) => el("option", { value: line.line_id, selected: line.line_id === (simpleRecording?.lineId || simpleRecordingLineId || narration.lines[0]?.line_id) ? "selected" : null }, line.line_id)))),
-      el("button", { type: "button", class: "studio-btn", "data-simple-record-start": "1", disabled: simpleRecordingBusy || narrationInteractionBlocked() || active ? "disabled" : null, onclick: () => startSimpleRecording(simpleRecordingLineId || narration.lines[0]?.line_id) }, active ? "Recording…" : "Record browser audio"),
-      el("input", { type: "file", accept: SIMPLE_AUDIO_TYPES.join(","), "aria-label": "Choose narration audio", disabled: simpleRecordingBusy || narrationInteractionBlocked() || active ? "disabled" : null,
-        onchange: (event) => chooseSimpleRecording(simpleRecordingLineId || narration.lines[0]?.line_id, event.target.files?.[0]) }),
-      capture || active ? el("button", { type: "button", class: "studio-btn", disabled: simpleRecordingBusy ? "disabled" : null, onclick: () => { releaseSimpleRecording(); simpleRecordingError = ""; openNarrationStudio(); } }, "Discard preview") : null),
-    active ? el("div", { class: "studio-row" },
-      el("span", { role: "status", "data-simple-recording-status": "1" }, `Recording ${fmtDuration(simpleRecording.duration)} · maximum 60:00`),
-      el("button", { type: "button", class: "studio-btn primary", onclick: stopSimpleRecording }, "Stop and preview")) : null,
-    capture ? el("div", { class: "studio-stack" },
-      el("label", { class: "studio-field" }, el("span", {}, "Audio line"), el("select", { class: "studio-input", "aria-label": "Audio submission narration line", disabled: simpleRecordingBusy ? "disabled" : null,
-        onchange: (event) => { simpleRecording.lineId = event.target.value; simpleRecording.language = simpleRecordingLanguage((narration.lines || []).find((line) => line.line_id === event.target.value) || {}); } },
-      ...(narration.lines || []).map((line) => el("option", { value: line.line_id, selected: line.line_id === capture.lineId ? "selected" : null }, line.line_id)))),
-      preview,
-      el("p", { class: "studio-muted", role: "status" }, `${capture.label} · ${fmtDuration(capture.duration)} · ${capture.blob.size} bytes · not submitted`),
-      el("button", { type: "button", class: "studio-btn primary", "data-simple-recording-submit": "1", disabled: simpleRecordingBusy || !capture.previewReady || narrationInteractionBlocked({ recordingPreview: true }) || narrationDirty ? "disabled" : null, onclick: submitSimpleRecording }, simpleRecordingBusy ? "Submitting…" : "Submit audio explicitly")) : null,
-    simpleRecordingError ? el("p", { class: "studio-error", role: "alert", "data-simple-recording-error": "1" }, simpleRecordingError) : null);
-}
-
 async function openScriptNarrationStudio() {
   if (narrationPreparing || narrationInteractionBlocked()) return;
   if (!narration?.found) {
@@ -4180,10 +4183,16 @@ async function openScriptNarrationStudio() {
 }
 
 async function openNarrationStudio() {
-  if (narrationConsentConflictBlocked()) return;
-  const stages = (snapshot && snapshot.stages) || (boardState && boardState.stages) || [];
-  if (sourceOnlyNarrationSelected(stages) || !narration || !narration.found || narration.editable === false || !narrationDraft) {
+  if (narrationConsentConflictBlocked()) {
+    narrationError = "Finish the active narration action before reopening Narration Studio.";
     if (narrationStudioOpen) closeNarrationStudio();
+    else render();
+    return;
+  }
+  if (!narration || !narration.found || narration.editable === false || !narrationDraft) {
+    narrationError = narration?.edit_blocked_reason || "Narration is unavailable or its current revision is not editable. Reload Studio before reopening Narration Studio.";
+    if (narrationStudioOpen) closeNarrationStudio();
+    else render();
     return;
   }
   if (!narrationStudioOpen) narrationBodyOverflow = document.body.style.overflow || "";
@@ -4191,12 +4200,16 @@ async function openNarrationStudio() {
   narrationError = "";
   await Promise.all([loadNarrationVoices(), loadNarrationTranslationModels()]);
   if (narrationVoiceCatalogError) narrationError = `AI33 voice catalog unavailable: ${narrationVoiceCatalogError}`;
-  if (narrationRenderBlocked()) return;
+  if (narrationRenderBlocked() && !narrationCompleting) {
+    narrationError = narrationError || "Narration Studio could not open because the current revision is blocked. Reload Studio and try again.";
+    closeNarrationStudio();
+    render();
+    return;
+  }
   const previousPopup = activeNarrationPopup();
   const previousScroll = previousPopup?.querySelector(".narration-popup-body").scrollTop;
   const editorScroll = modalHost.querySelector(".narration-script-list")?.scrollTop;
   const setupBlocked = narrationSetupChangeBlocked();
-  const revisionDocument = narration.revision_document;
   const projectCount = (narration.lines || []).length ? 1 : 0;
   const projectServiceState = narrationVoiceCatalogError || narrationTranslationModelError ? "error" : (narrationVoiceCatalogLoading || narrationTranslationModelsLoading) ? "loading" : "ready";
   const projectServiceText = projectServiceState === "error" ? "Catalog unavailable" : projectServiceState === "loading" ? "Loading…" : `${projectCount} ${projectCount === 1 ? "project" : "projects"}`;
@@ -4275,7 +4288,7 @@ async function openNarrationStudio() {
   if (narrationCompleting || narrationConsentConflictBlocked() || Boolean(narrationVoiceConsent) || simpleRecordingUploading) close.disabled = true;
   const generationConsent = el("div", { class: "narration-consent", role: "note", "aria-label": "AI narration generation authorization" },
     el("strong", {}, "AI33 generation authorized"),
-    el("p", {}, `Standing user authorization covers premium AI33 voice and A6 image generation; no budget or cost confirmation is required. Generate the exact selected sample; after listening, Continue generates the selected remaining lines. Revision, voice, lines, settings, and output paths are validated. ${isSimplePipeline() ? "AI33 generation does not use the separate local recording/import panel" : "No microphone recording or upload"}; no automatic retry for ambiguous outcomes.`));
+    el("p", {}, "Standing user authorization covers premium AI33 voice and A6 image generation; no budget or cost confirmation is required. Generate the exact selected sample; after listening, Continue generates the selected remaining lines. Revision, voice, lines, settings, and output paths are validated. No microphone recording or upload; no automatic retry for ambiguous outcomes."));
   const voiceStatus = narration.voice_selection ? el("p", { class: `studio-muted narration-voice-status${narration.voice_selection.stale ? " warn" : ""}`, "data-narration-voice-status": "1" },
     narration.voice_selection.stale
       ? `Choose a voice and save it before generating audio. Saved voice: ${narration.voice_selection.voice_name || "unresolved name"}${narration.voice_selection.voice_id ? ` (${narration.voice_selection.voice_id})` : " (no exact voice ID)"}. ${narration.voice_selection.stale_reason || ""} No default voice will be substituted.`
@@ -4446,20 +4459,10 @@ async function openNarrationStudio() {
     close,
     el("section", { class: "narration-dialog-content", role: "dialog", "aria-modal": "true", "aria-labelledby": "narrationStudioTitle" },
       el("div", { class: "narration-workspace" },
-        el("div", { class: `narration-notices${isSimplePipeline() ? " simple-narration-notices" : ""}` },
-          simpleNarrationWorkflowPanel(),
-          simpleRecordingPanel(),
+        el("div", { class: "narration-notices" },
+          narrationWorkflowStatus ? el("p", { class: "studio-inline-status", role: "status", "data-narration-workflow-status": "1" }, narrationWorkflowStatus) : null,
           narrationError ? el("p", { class: "studio-error", role: "alert" }, narrationError) : null,
           narrationRevisionWarning ? el("p", { class: "studio-error", role: "alert", "data-narration-revision-warning": "1" }, narrationRevisionWarning) : null,
-          revisionDocument ? el("button", {
-            type: "button", class: "studio-btn", "data-narration-revision-document": revisionDocument.doc_id,
-            onclick: async () => {
-              if (!guardUnsaved(revisionDocument.doc_id)) return;
-              narrationDirty = false;
-              closeNarrationStudio();
-              await openStudioDoc(revisionDocument.doc_id, revisionDocument.latest_version);
-            },
-          }, "Open narration script in Documents") : null,
           narrationReviewNotice ? el("p", { class: "studio-muted", role: "status", "data-narration-review-notice": "1" }, narrationReviewNotice) : null),
         el("div", { class: "narration-compare" },
           el("div", { class: "narration-compare-chrome" }, compareHead, panelBar),
@@ -4621,7 +4624,7 @@ async function transcribeTake(line, take) {
   try {
     const result = await sendJSON(
       `/api/studio/${pid}/narration/${encodeURIComponent(line.line_id)}/takes/${encodeURIComponent(take.take_id)}/transcribe`,
-      "POST", { language: take.language || line.source_language || null },
+      "POST", { language: take.language || line.source_language || narrationTakeLanguage(line, take) || null, expected_digest: narrationDraft?.digest || narration?.artifact_digest },
     );
     const updatedLine = (result.lines || []).find((item) => item.line_id === line.line_id);
     if (updatedLine) {
@@ -4738,8 +4741,8 @@ function renderProjectHeader() {
 
   const stages = Array.isArray(boardState.stages) ? boardState.stages : [];
   const awaiting = stages.find(needsHumanReview);
-  const inProgress = stages.find((stage) => stage.status === "in_progress" && !sourceOnlyNarrationSelected([stage]));
-  const stalled = stages.find((stage) => stage.stalled && !sourceOnlyNarrationSelected([stage]));
+  const inProgress = stages.find((stage) => stage.status === "in_progress");
+  const stalled = stages.find((stage) => stage.stalled);
   let status;
   if (awaiting) {
     status = el("span", { class: "live" }, el("span", { class: "dot" }), "◈ AWAITING YOU");
@@ -4782,8 +4785,10 @@ function renderProjectHeader() {
 }
 
 function studioBuildDocuments() {
-  const names = ["research", "proposal", "brief", "scene_plan", "assets", "edit", "compose", "publish_log", "final_review"];
-  return (snapshot && snapshot.documents || []).filter((doc) => names.includes(doc.doc_id) || names.includes(doc.kind));
+  const stages = new Set(["scene_plan", "assets", "edit", "compose"]);
+  return (snapshot && snapshot.documents || []).filter((doc) => stages.has(doc.canonical_stage)
+    || ["scene_plan", "asset_manifest", "edit_decisions", "render_report", "final_review"].includes(canonicalDocumentId(doc.doc_id))
+    || ["scene_plan", "asset_manifest", "edit_decisions", "render_report", "final_review"].includes(canonicalDocumentId(doc.kind)));
 }
 
 function renderBuild() {
@@ -4804,7 +4809,8 @@ function renderBuild() {
         el("div", { class: "studio-stack" }, buildStages.map((step) => el("button", {
           type: "button", class: "studio-build-item", "data-build-stage": step.name,
           onclick: () => {
-            const doc = (snapshot && snapshot.documents || []).find((item) => item.doc_id === step.name || item.canonical_stage === step.name);
+            const doc = (snapshot && snapshot.documents || []).find((item) => item.canonical_stage === step.name)
+              || studioDocumentById(CANONICAL_DOCUMENT_IDS[step.name] || step.name);
             if (doc) openStudioDoc(doc.doc_id, doc.latest_version);
             else openStageWorkspace(step);
           },
@@ -4835,7 +4841,6 @@ function renderExport() {
 }
 
 function render() {
-  document.getElementById("studio")?.classList.toggle("documents-active", tab === "documents");
   renderProjectShell();
   renderProjectHeader();
   renderTabs();
@@ -4846,7 +4851,7 @@ function render() {
     nodes.push(host);
   }
   if (tab === "documents") {
-    nodes.push(el("div", { class: "studio-docgrid", "data-studio-documents": "1" }, renderDocumentSide(), renderDocumentEditor()));
+    nodes.push(el("div", { class: "studio-docgrid" }, renderDocumentSide(), renderDocumentEditor()));
   }
   if (tab === "setup") nodes.push(renderSetup());
   if (tab === "channel") nodes.push(renderChannel());

@@ -136,7 +136,6 @@ stages:
 
   - name: narration_lines
     skill: pipelines/openmontage-studio/narration-director
-    optional: true
     required_artifacts_in:
       - script
     optional_artifacts_in:
@@ -168,9 +167,9 @@ stages:
     skill: pipelines/openmontage-studio/scene-director
     required_artifacts_in:
       - script
+      - narration_lines
     optional_artifacts_in:
       - proposal_packet
-      - narration_lines
     produces:
       - scene_plan
     tools_available: []
@@ -191,10 +190,10 @@ stages:
     skill: pipelines/openmontage-studio/asset-director
     required_artifacts_in:
       - scene_plan
+      - narration_lines
     optional_artifacts_in:
       - proposal_packet
       - script
-      - narration_lines
     produces:
       - asset_manifest
     optional_tools:
@@ -228,9 +227,9 @@ stages:
     required_artifacts_in:
       - scene_plan
       - asset_manifest
+      - narration_lines
     optional_artifacts_in:
       - script
-      - narration_lines
     produces:
       - edit_decisions
     tools_available: []
@@ -252,9 +251,9 @@ stages:
     required_artifacts_in:
       - edit_decisions
       - asset_manifest
+      - narration_lines
     optional_artifacts_in:
       - scene_plan
-      - narration_lines
     produces:
       - render_report
       - final_review
@@ -289,6 +288,7 @@ stages:
     required_artifacts_in:
       - render_report
       - final_review
+      - narration_lines
     optional_artifacts_in:
       - proposal_packet
       - edit_decisions

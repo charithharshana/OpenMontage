@@ -246,7 +246,10 @@ async function studioHarness() {
     fetch: async (url, options = {}) => {
       requests.push({ url, options });
       let payload = current;
-      if (String(url).includes("/api/project/")) payload = { title: "Film", pipeline: { pipeline_type: "openmontage-studio" }, stages: context.__workflowTest ? context.__workflowTest.getState().snapshot.stages : current.stages, last_activity: 0 };
+      if (String(url).includes("/narration/voices")) payload = [];
+      else if (String(url).includes("/narration/translation-models")) payload = { models: [] };
+      else if (String(url).includes("/narration")) payload = current.narration;
+      else if (String(url).includes("/api/project/")) payload = { title: "Film", pipeline: { pipeline_type: "openmontage-studio" }, stages: context.__workflowTest ? context.__workflowTest.getState().snapshot.stages : current.stages, last_activity: 0 };
       if (String(url).includes("/apply")) payload = { invalidated_stages: [] };
       if (String(url).includes("/documents/")) payload = {
         doc_id: "proposal", title: "Proposal", kind: "proposal", version: 2,
@@ -317,6 +320,23 @@ async function studioHarness() {
   await show(production);
   assert.match(elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent, /finished video|compose/i, `next-step continuity repeated stale optional narration guidance: ${elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent}`);
   assert.doesNotMatch(elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent, /narration/i, "next-step continuity did not use the actual active stage");
+
+  const pendingNarration = structuredClone(production);
+  pendingNarration.progress.active_stage = "narration_lines";
+  pendingNarration.progress.next_action = "Open Narration Studio and explicitly confirm the current narration before scene planning, rendering, or export can continue.";
+  for (const item of pendingNarration.stages) {
+    if (item.name === "narration_lines") Object.assign(item, { status: "pending", completed: false, optional_branch: "selected", approval_status: "not_required", approved: false, awaiting_human: false, awaiting_review: false });
+    if (item.name === "assets") Object.assign(item, { status: "in_progress", completed: false, approved: false, approval_status: "not_required" });
+    if (["edit", "compose"].includes(item.name)) Object.assign(item, { status: "pending", completed: false, approved: false, approval_status: item.name === "compose" ? "pending" : "not_required" });
+  }
+  await show(pendingNarration);
+  assert.match(elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent, /open Narration Studio and explicitly confirm/i, "pending narration did not take precedence over downstream production");
+  assert.doesNotMatch(elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent, /assets is in progress/i, "pending narration was hidden by an in-progress downstream stage");
+  assert(button("Open via Narration Studio"), "pending narration next action does not reopen Narration Studio");
+  const pendingNarrationTab = elements.tabs.querySelectorAll("button").find((node) => node.textContent === "Narration");
+  assert(pendingNarrationTab && pendingNarrationTab.getAttribute("data-inactive") !== "true", "pending narration hides its required Narration destination");
+
+  await show(production);
   assert.equal(elements.view.querySelectorAll("[data-setup-evidence], [data-setup-context], .studio-setup-disclosure").length, 0, "production Workflow still renders a setup evidence panel");
   assert.doesNotMatch(elements.view.textContent, /Generated setup artifacts|Setup artifact details|View setup evidence|Project context/, "production Workflow still exposes setup evidence copy");
   assert(elements.view.querySelector("[data-workflow-context]"), "production Workflow next action is missing");
@@ -409,6 +429,12 @@ async function studioHarness() {
 
   const sourceOnly = structuredClone(production);
   sourceOnly.progress.active_stage = "narration_lines";
+  sourceOnly.progress.next_action = "Open Narration Studio and explicitly confirm the current narration before scene planning, rendering, or export can continue.";
+  sourceOnly.narration = {
+    found: true, editable: true, title: "Narration", source_language: "en", target_language: "si",
+    artifact_digest: "a".repeat(64), artifact_revision: "1", line_count: 1, revision_document: { doc_id: "script", latest_version: 1 },
+    lines: [{ line_id: "s1-l001", scene_id: "s1", source_text: "Source line", translated_text: "Translated line", takes: [] }],
+  };
   sourceOnly.pending_review = null;
   for (const item of sourceOnly.stages) {
     if (["research", "proposal"].includes(item.name)) {
@@ -422,52 +448,41 @@ async function studioHarness() {
     }
     if (item.name === "narration_lines") {
       Object.assign(item, {
-        status: "pending", optional_branch: "not_selected", approval_status: "not_selected",
+        status: "in_progress", completed: false, optional_branch: "not_selected", approval_status: "stale",
         approved: false, awaiting_human: false, awaiting_review: false,
       });
     }
   }
   await show(sourceOnly);
-  assert.match(elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent, /scene plan/i, "source-only narration remains the next required stage");
-  assert.doesNotMatch(elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent, /narration/i, "source-only narration appears in next-action guidance");
-  assert(!button("Approve finished video for export") && elements.view.querySelectorAll(".studio-notes").length === 0, "source-only narration exposes an approval panel");
-  assert.doesNotMatch(elements.view.textContent, /Review gate · Narration/);
-  const inactiveNarrationTab = elements.tabs.querySelectorAll("button").find((node) => node.textContent === "Narration");
-  assert(inactiveNarrationTab, "source-only film hides the Narration tab");
-  assert.equal(inactiveNarrationTab.getAttribute("data-inactive"), "true", "source-only Narration tab is not marked inactive");
-  assert(inactiveNarrationTab.classList.contains("inactive"), "source-only Narration tab lacks its inactive style");
+  assert.match(elements.view.querySelector(".studio-workflow-next").querySelector("p").textContent, /narration/i, "legacy source-only narration did not remain the next required stage");
+  assert(!button("Approve finished video for export") && elements.view.querySelectorAll(".studio-notes").length === 0, "unconfirmed narration exposes a downstream approval panel");
+  const narrationTab = elements.tabs.querySelectorAll("button").find((node) => node.textContent === "Narration");
+  assert(narrationTab && narrationTab.getAttribute("data-inactive") !== "true", "legacy source-only Narration tab is hidden instead of reopened");
   const narrationGroup = elements.view.querySelector('[data-workflow-group="narration"]');
-  assert(narrationGroup && narrationGroup.classList.contains("complete"), "source-only narration is not shown as complete/not selected in compact workflow context");
-  assert.doesNotMatch(narrationGroup.textContent, /Approval required|Waiting for you/);
-  const narrationRequestsBeforeInactiveNavigation = requests.filter((request) => String(request.url).includes("/narration")).length;
-  inactiveNarrationTab.dispatch("click");
+  assert(narrationGroup && !narrationGroup.classList.contains("complete"), "legacy source-only narration is incorrectly shown as complete");
+  narrationTab.dispatch("click");
   await flush();
-  assert.equal(api.getState().tab, "narration", "source-only Narration navigation redirected away from the inactive tab");
-  assert.equal(context.location.hash, "#narration", "source-only Narration navigation did not preserve direct hash navigation");
-  const inactivePanel = elements.view.querySelector("[data-narration-inactive]");
-  assert(inactivePanel, "source-only Narration tab does not render an inactive panel");
-  assert.match(inactivePanel.textContent, /Production narration was not selected for this film/);
-  assert.match(inactivePanel.textContent, /Production translation, AI33 generation, and ASR are inactive/);
-  assert.match(inactivePanel.textContent, /Source Script remains available in Documents/);
-  assert.deepEqual(inactivePanel.querySelectorAll("button").map((node) => node.textContent), ["Open Source Script"], "source-only inactive panel exposes production or paid controls");
-  assert.equal(inactivePanel.querySelectorAll("input, select, textarea, table, [contenteditable]").length, 0, "source-only inactive panel exposes narration workbench fields");
-  assert.doesNotMatch(elements.view.textContent, /Open production narration workbench|Select production narration|prepare lines|Record|Re-record|Generate AI33|AI33 clone voice|Approve proposal|Approve stage|Request changes/);
-  assert.equal(requests.filter((request) => String(request.url).includes("/narration")).length, narrationRequestsBeforeInactiveNavigation, "source-only Narration navigation requested narration data or a voice catalog");
-  await inactivePanel.querySelector("button").dispatch("click");
-  assert.equal(api.getState().tab, "documents", "Open Source Script did not return to Documents");
-  assert.equal(context.location.hash, "", "Open Source Script left a stale Narration hash");
+  assert.equal(api.getState().tab, "narration", "legacy source-only Narration navigation was redirected");
+  assert.equal(context.location.hash, "#narration", "Narration recovery did not preserve direct hash navigation");
+  assert(!elements.view.querySelector("[data-simple-narration-workflow], .simple-narration-continuation, [data-narration-complete]"), "legacy source-only project renders a narration confirmation panel");
+  assert(elements.view.textContent.includes("Open production narration workbench"), "legacy source-only project lacks the target workbench launch action");
+  assert(!elements.view.querySelector("[data-narration-inactive]"), "legacy source-only project still renders the removed inactive panel");
+  assert(elements.view.querySelector(".studio-tablewrap"), "legacy source-only project lost the standard Narration table");
 
   const directNavigationRequests = requests.length;
   context.location.hash = "#narration";
   current = sourceOnly;
   await api.boot();
   await flush();
-  assert.equal(api.getState().tab, "narration", "direct #narration boot did not open the inactive tab");
-  assert(elements.view.querySelector("[data-narration-inactive]"), "direct #narration boot did not render the inactive explanation");
-  assert(elements.tabs.querySelectorAll("button").some((node) => node.textContent === "Narration" && node.getAttribute("aria-selected") === "true"), "direct #narration boot did not select the visible inactive tab");
+  assert.equal(api.getState().tab, "narration", "direct #narration boot did not reopen Narration Studio");
+  assert(!elements.view.querySelector("[data-simple-narration-workflow], .simple-narration-continuation, [data-narration-complete]"), "direct #narration boot rendered a narration confirmation panel");
+  assert(!elements.view.querySelector("[data-narration-inactive]"), "direct #narration boot restored the removed inactive panel");
+  assert(elements.tabs.querySelectorAll("button").some((node) => node.textContent === "Narration" && node.getAttribute("aria-selected") === "true"), "direct #narration boot did not select Narration");
   const directRequests = requests.slice(directNavigationRequests).map((request) => String(request.url));
   assert(directRequests.some((url) => /^\/api\/studio\/[^/]+$/.test(url)), "direct #narration boot did not load the Studio aggregate");
-  assert(!directRequests.some((url) => url.includes("/narration")), `direct #narration boot requested narration data or a voice catalog: ${directRequests.join(", ")}`);
+  assert(elements.view.querySelector("[data-open-via-narration-studio]"), "direct #narration boot did not load aggregate narration recovery state");
+  assert(button("Open production narration workbench"), "direct #narration boot lost the target workbench launcher");
+  assert(!button("Open via Narration Studio"), "direct #narration boot retained the replacement launcher label");
   await api.switchTab("documents");
   await api.openStudioDoc("proposal", 1);
   assert.equal(api.getState().tab, "documents", "document navigation no longer opens Documents");
@@ -505,15 +520,14 @@ async function boardHarness() {
     project_id: "film", title: "Film", pipeline: { pipeline_type: "openmontage-studio", stages: [] },
     stages: [
       { name: "script", status: "awaiting_human", gated: true, produces: ["script"] },
-      { name: "narration_lines", status: "awaiting_human", gated: true, human_approved: false, produces: ["narration_lines"], optional_branch: "not_selected", approval_status: "not_selected" },
+      { name: "narration_lines", status: "pending", gated: false, produces: ["narration_lines"], optional_branch: "selected", approval_status: "not_required" },
       { name: "scene_plan", status: "pending", gated: true, produces: ["scene_plan"] },
     ],
     artifacts: { script: { title: "Script", sections: [] } }, media: { renders: [], snapshots: [], music: [] }, events: [],
   };
   api.setState(current);
   const review = api.renderApprovalReview(current);
-  assert.match(review.textContent, /scene plan/i, "next-step continuity did not skip the source-only narration branch");
-  assert.doesNotMatch(review.querySelector(".approval-review-foot").textContent, /unlocks narration/i, "board promises an unselected optional stage");
+  assert.match(review.textContent, /scene plan|narration/i, "next-step continuity omitted the actual downstream stage");
   const drawer = api.renderDrawer(current);
   assert(drawer, "stage drawer missing");
   assert.equal(drawer.classList.contains("drawer-wide"), false, "ordinary stage drawer inherited decision_log layout");

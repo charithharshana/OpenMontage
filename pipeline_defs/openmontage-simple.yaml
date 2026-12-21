@@ -52,10 +52,10 @@ compatible_playbooks:
 metadata:
   workflow: local-simple
   delivery: local_export_only
-  document_store: derived_read_only_canonical_documents
-  narration: explicit_post_script_checkpoint
+  document_store: canonical_documents_with_versioned_script_editing
+  narration: mandatory_explicit_post_script_confirmation
   narration_pause: workflow_only_not_approval
-  asr: required_for_narration_done_optional_when_skipped
+  asr: required_for_every_confirmed_narration_take
   approval_receipts: not_required
   continuation: manual_project_id_resume
   standing_generation_authorization: openmotion-paid-ai33-a6-2026-12-20
@@ -112,11 +112,10 @@ stages:
     success_criteria:
       - Schema-valid script
       - Completed automatically without a Studio receipt
-      - Derived read-only script document is shown in Documents before narration
+      - Canonical script document is visible in Documents and editable through Narration Studio
 
   - name: narration_lines
     skill: pipelines/openmontage-simple/narration-director
-    optional: true
     required_artifacts_in:
       - script
     optional_artifacts_in:
@@ -126,32 +125,27 @@ stages:
     tools_available:
       - tts_selector
       - transcriber
-    optional_tools:
-      - tts_selector
-      - transcriber
     checkpoint_required: true
     human_approval_default: false
     review_focus:
-      - Pause after Script for an explicit Done or Skip narration choice; this is a workflow pause, not approval
-      - Keep the source Script monolingual; compare Sinhala production translation separately when explicitly selected
+      - Pause after Script for explicit confirmation in the full Narration Studio; this is a workflow pause, not approval
+      - Edit canonical Script or compare optional production translation; translated text is the recording source
       - Use browser recording/audio import or an existing validated AI33 clone with digest-bound takes
-      - Review selected audio and require local word-timed transcription plus explicit transcript review for Done
-      - Preview audio in Narration Studio; finished-video playback follows Compose and is not a gate
-      - Done and Skip complete without human approval or a receipt; resume later at scene_plan
+      - Preview individual takes and assembled narration; require local word-timed transcription and explicit review
+      - Script edits create a canonical Script document version and invalidate downstream work
     success_criteria:
-      - Explicit Done validates narration_lines, selected takes, and reviewed word-timed transcripts and completes ungated
-      - Explicit Skip records authorized not_selected; any prepared draft is preserved only as inactive audit data
-      - No Studio approval receipt or automatic continuation is created
-      - Selected narration_lines has a derived read-only Documents projection; Skip omits narration from Documents
+      - Explicit confirmation validates current narration_lines, selected takes, and reviewed word-timed transcripts
+      - Source-only Skip cannot bypass confirmation
+      - Script and narration_lines documents are visible with stage associations
       - Workflow remains paused until the user resumes with /openmontage-video <project-id>
 
   - name: scene_plan
     skill: pipelines/openmontage-simple/scene-director
     required_artifacts_in:
       - script
+      - narration_lines
     optional_artifacts_in:
       - proposal_packet
-      - narration_lines
     produces:
       - scene_plan
     tools_available: []
@@ -169,10 +163,10 @@ stages:
     skill: pipelines/openmontage-simple/asset-director
     required_artifacts_in:
       - scene_plan
+      - narration_lines
     optional_artifacts_in:
       - proposal_packet
       - script
-      - narration_lines
     produces:
       - asset_manifest
     optional_tools:
@@ -189,12 +183,12 @@ stages:
     human_approval_default: false
     review_focus:
       - Reuse supplied media and record provenance, rights, paths, and digests
-      - Materialize only narration resolved at the post-Script checkpoint; never open a replacement narration branch
-      - Explicit Skip preserves the fast source-only path without TTS, recording, or ASR
+      - Materialize only narration confirmed at the post-Script checkpoint; never open a replacement narration branch
+      - Source-only Skip is unavailable; missing or stale confirmation blocks Assets
       - Never retry an ambiguous paid outcome automatically
     success_criteria:
       - Schema-valid asset_manifest with every required non-optional asset present
-      - Optional narration never blocks source-only export
+      - Confirmed narration audio is present and digest-bound
       - Derived read-only asset_manifest document is visible in Documents
 
   - name: edit
@@ -202,9 +196,9 @@ stages:
     required_artifacts_in:
       - scene_plan
       - asset_manifest
+      - narration_lines
     optional_artifacts_in:
       - script
-      - narration_lines
     produces:
       - edit_decisions
     tools_available: []
@@ -224,9 +218,9 @@ stages:
     required_artifacts_in:
       - edit_decisions
       - asset_manifest
+      - narration_lines
     optional_artifacts_in:
       - scene_plan
-      - narration_lines
     produces:
       - render_report
       - final_review
@@ -258,6 +252,7 @@ stages:
     required_artifacts_in:
       - render_report
       - final_review
+      - narration_lines
     optional_artifacts_in:
       - proposal_packet
       - edit_decisions

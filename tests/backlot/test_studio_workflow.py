@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from backlot import studio
-from lib.checkpoint import write_checkpoint
+from lib.checkpoint import get_next_stage, write_checkpoint
 from tests.contracts.test_phase0_contracts import sample_artifact
 
 
@@ -162,7 +162,7 @@ def test_approved_fingerprint_is_reproducible_from_approved_state(tmp_path):
     assert result["receipt"]["approved_fingerprint"] == studio.checkpoint_fingerprint(dict(approved), project)
 
 
-def test_source_language_narration_has_no_approval_gate(tmp_path):
+def test_source_language_narration_has_no_approval_gate(tmp_path, monkeypatch):
     project = tmp_path / "film"
     _openmontage_script_gate(project)
     _approve_stage_with_document(project, "script", "script")
@@ -193,8 +193,12 @@ def test_source_language_narration_has_no_approval_gate(tmp_path):
         "title": "Narration", "kind": "narration_lines", "artifact": artifact,
     })
 
+    from tests.backlot.test_studio_finished_video_export import _confirm_advanced_narration
+    script = studio._load_checkpoint_file(project, "script")["artifacts"]["script"]
+    _confirm_advanced_narration(project, script, monkeypatch)
+
     checkpoint = studio._load_checkpoint_file(project, "narration_lines")
-    with pytest.raises(studio.StudioError, match="not a human approval gate"):
+    with pytest.raises(studio.StudioError, match="not a human approval gate|not awaiting review"):
         studio.record_gate_decision(
             project, "narration_lines", "approve", "", studio.checkpoint_fingerprint(checkpoint, project)
         )
@@ -222,7 +226,7 @@ def test_first_agent_authored_document_is_candidate_not_synchronized(tmp_path):
     assert document["artifact_digest"] is None
 
 
-def test_translation_save_completes_ungated_narration_and_invalidates_dependents(tmp_path):
+def test_translation_save_reopens_narration_and_invalidates_dependents(tmp_path):
     project = tmp_path / "film"
     _openmontage_script_gate(project)
     _approve_stage_with_document(project, "script", "script")
@@ -243,7 +247,8 @@ def test_translation_save_completes_ungated_narration_and_invalidates_dependents
 
     saved_checkpoint = studio._load_checkpoint_file(project, "narration_lines")
     assert saved_checkpoint["artifacts"]["narration_lines"]["lines"][0]["translated_text"] == "Reviewed translation."
-    assert saved_checkpoint["status"] == "completed"
+    assert saved_checkpoint["status"] == "in_progress"
+    assert saved_checkpoint["metadata"]["stale"] is True
     assert saved_checkpoint["human_approval_required"] is False
     assert saved_checkpoint["human_approved"] is False
 
@@ -490,32 +495,25 @@ def test_apply_rejects_json_that_differs_from_saved_candidate(tmp_path):
         })
 
 
-def test_source_only_branch_can_be_selected_through_public_api(tmp_path):
+def test_source_only_branch_is_rejected_through_public_api(tmp_path):
     project = tmp_path / "film"
     _openmontage_script_gate(project)
     _approve_stage_with_document(project, "script", "script")
 
-    result = studio.select_narration_branch(project, "not_selected", actor="reviewer")
+    with pytest.raises(studio.StudioError, match="source-only Skip is disabled"):
+        studio.select_narration_branch(project, "not_selected", actor="reviewer")
 
-    assert result["optional_branch"] == "not_selected"
-    checkpoint = studio._load_checkpoint_file(project, "narration_lines")
-    assert checkpoint["status"] == "completed"
-    assert checkpoint["human_approved"] is False
-    assert checkpoint["artifacts"] == {}
     from lib.checkpoint import get_next_stage
-    assert get_next_stage(project.parent, project.name, "openmontage-studio") == "scene_plan"
+    assert get_next_stage(project.parent, project.name, "openmontage-studio") == "narration_lines"
     progress = studio.get_progress(project)
     stage = next(stage for stage in progress["stages"] if stage["name"] == "narration_lines")
-    assert stage["optional_branch"] == "not_selected"
-    assert stage["approval_status"] == "not_selected"
+    assert stage["completed"] is False
     assert stage["awaiting_review"] is False
-    assert stage["awaiting_human"] is False
-    assert progress["active_stage"] == "scene_plan"
-    assert "scene plan" in progress["next_action"]
-    assert "narration" not in progress["next_action"]
+    assert progress["active_stage"] == "narration_lines"
+    assert "Narration Studio" in progress["next_action"]
 
 
-def test_source_only_marker_overrides_legacy_awaiting_checkpoint(tmp_path):
+def test_source_only_marker_reopens_legacy_awaiting_checkpoint(tmp_path):
     project = tmp_path / "film"
     _openmontage_script_gate(project)
     _approve_stage_with_document(project, "script", "script")
@@ -533,15 +531,16 @@ def test_source_only_marker_overrides_legacy_awaiting_checkpoint(tmp_path):
     progress = studio.get_progress(project)
     stage = next(stage for stage in progress["stages"] if stage["name"] == "narration_lines")
     assert stage["optional_branch"] == "not_selected"
-    assert stage["approval_status"] == "not_selected"
+    assert stage["approval_status"] == "stale"
+    assert stage["completed"] is False
     assert stage["awaiting_review"] is False
     assert stage["awaiting_human"] is False
-    assert progress["active_stage"] == "scene_plan"
+    assert progress["active_stage"] == "narration_lines"
     assert progress["awaiting_human_stage"] is None
     assert studio.pending_review(project) is None
 
 
-def test_source_only_branch_cannot_replace_existing_narration(tmp_path):
+def test_source_only_branch_is_rejected_even_with_existing_narration(tmp_path):
     project = tmp_path / "film"
     _openmontage_script_gate(project)
     _approve_stage_with_document(project, "script", "script")
@@ -550,7 +549,7 @@ def test_source_only_branch_cannot_replace_existing_narration(tmp_path):
     }]}
     _write_json(project / "artifacts" / "narration_lines.json", artifact)
 
-    with pytest.raises(studio.StudioError, match="already exists"):
+    with pytest.raises(studio.StudioError, match="source-only Skip is disabled"):
         studio.select_narration_branch(project, "not_selected", actor="reviewer")
 
 
@@ -894,18 +893,12 @@ def test_reapproval_clears_stale_marker_and_allows_resume(tmp_path):
     assert stage["approval_status"] == "approved"
 
 
-def test_apply_invalidates_an_existing_downstream_approval(tmp_path):
+def test_apply_invalidates_an_existing_downstream_approval(tmp_path, monkeypatch):
     project = tmp_path / "film"
     script = _openmontage_script_gate(project)
     _approve_stage_with_document(project, "script", "script")
-    write_checkpoint(
-        project.parent, project.name, "narration_lines", "completed",
-        {"narration_lines": {"version": "1.0", "source_language": "en", "lines": [{
-            "line_id": "s01-l001", "scene_id": "s01", "source_text": "A readable source line.",
-        }]}},
-        pipeline_type="openmontage-studio", human_approved=True,
-        metadata={"optional_branch": "selected"},
-    )
+    from tests.backlot.test_studio_finished_video_export import _confirm_advanced_narration
+    _confirm_advanced_narration(project, script, monkeypatch)
     document = studio.get_document(project, "script") if (project / "studio" / "documents" / "script" / "manifest.json").exists() else studio.save_document(project, "script", {
         "content": studio._artifact_markdown("script", script),
         "title": "Script", "kind": "script", "artifact": script,
@@ -1072,6 +1065,8 @@ def _source_only_checkpoint(project: Path) -> None:
         "pipeline_type": "openmontage-studio",
         "stage": "narration_lines",
         "status": "completed",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "human_approval_required": False,
         "human_approved": False,
         "artifacts": {},
         "metadata": {"optional_branch": "not_selected"},
@@ -1091,7 +1086,7 @@ def _orphan_narration_artifact() -> dict:
     }
 
 
-def test_source_only_checkpoint_suppresses_orphan_narration_artifact(tmp_path):
+def test_source_only_checkpoint_reopens_orphan_narration_artifact(tmp_path):
     project = tmp_path / "film"
     _openmontage_script_gate(project)
     _approve_stage_with_document(project, "script", "script")
@@ -1100,15 +1095,13 @@ def test_source_only_checkpoint_suppresses_orphan_narration_artifact(tmp_path):
 
     narration = studio.get_narration(project)
 
-    assert narration["found"] is False
-    assert narration["editable"] is False
-    assert narration["lines"] == []
-    assert narration["line_count"] == 0
-    for line in narration["lines"]:
-        assert line["takes"] == []
+    assert narration["found"] is True
+    assert narration["editable"] is True
+    assert narration["line_count"] == 1
+    assert get_next_stage(project.parent, project.name, "openmontage-studio") == "narration_lines"
 
 
-def test_source_only_progress_suppresses_orphan_narration_projections(tmp_path):
+def test_source_only_progress_exposes_orphan_narration_for_recovery(tmp_path):
     project = tmp_path / "film"
     _openmontage_script_gate(project)
     _approve_stage_with_document(project, "script", "script")
@@ -1124,65 +1117,45 @@ def test_source_only_progress_suppresses_orphan_narration_projections(tmp_path):
     stage = next(item for item in progress["stages"] if item["name"] == "narration_lines")
 
     assert stage["optional_branch"] == "not_selected"
-    assert all(not artifact["available"] for artifact in stage["artifacts"])
-    assert stage["documents"] == []
-    assert all(item["name"] != "narration_lines" for item in progress["unassigned_artifacts"])
+    assert stage["completed"] is False
+    assert any(artifact["available"] for artifact in stage["artifacts"])
+    assert any(document["doc_id"] == "narration_lines" for document in stage["documents"])
+    assert progress["active_stage"] == "narration_lines"
 
 
-def test_source_only_rejects_narration_prepare_and_translation_save(tmp_path):
+def test_source_only_prepare_and_translation_can_recover_but_downstream_stays_blocked(tmp_path):
     project = tmp_path / "film"
     _openmontage_script_gate(project)
     _approve_stage_with_document(project, "script", "script")
     _source_only_checkpoint(project)
 
-    with pytest.raises(studio.StudioError) as prepare_error:
-        studio.prepare_narration_from_script(project)
-    assert prepare_error.value.status_code == 409
-    assert not (project / "artifacts" / "narration_lines.json").exists()
-
-    orphan = _orphan_narration_artifact()
-    orphan_path = project / "artifacts" / "narration_lines.json"
-    _write_json(orphan_path, orphan)
-    digest = studio._sha256(orphan_path.read_bytes())
-
-    with pytest.raises(studio.StudioError) as save_error:
-        studio.save_narration_translations(project, {
-            "expected_digest": digest,
-            "target_language": "si",
-            "lines": [{"line_id": "s01-l001", "translated_text": "පරිවර්තනය"}],
-        })
-    assert save_error.value.status_code == 409
-    assert json.loads(orphan_path.read_text(encoding="utf-8")) == orphan
+    narration = studio.prepare_narration_from_script(project)
+    assert narration["found"] is True
+    result = studio.save_narration_translations(project, {
+        "expected_digest": narration["artifact_digest"],
+        "target_language": "si",
+        "lines": [{"line_id": "s01-l001", "translated_text": "පරිවර්තනය"}],
+    })
+    assert result["artifact_digest"]
+    assert get_next_stage(project.parent, project.name, "openmontage-studio") == "narration_lines"
 
 
-def test_source_only_take_routes_fail_closed(tmp_path):
+def test_source_only_take_routes_require_current_digest_for_recovery(tmp_path):
     project = tmp_path / "film"
+    _openmontage_script_gate(project)
+    _approve_stage_with_document(project, "script", "script")
+    narration = studio.prepare_narration_from_script(project)
     _source_only_checkpoint(project)
+    digest = narration["artifact_digest"]
 
-    with pytest.raises(studio.StudioError) as list_error:
-        studio.list_line_takes(project, "s01-l001")
-    assert list_error.value.status_code == 409
-
-    with pytest.raises(studio.StudioError) as save_error:
-        studio.save_take(project, "s01-l001", b"audio", "audio/mpeg", 1.0)
-    assert save_error.value.status_code == 409
-    assert not (project / studio.TAKES_DIRNAME).exists()
-
-    with pytest.raises(studio.StudioError) as select_error:
+    assert studio.list_line_takes(project, "s01-l001")["takes"] == []
+    with pytest.raises(studio.StudioError, match="expected_digest is required"):
         studio.select_take(project, "s01-l001", "take-1")
-    assert select_error.value.status_code == 409
-
-    with pytest.raises(studio.StudioError) as delete_error:
-        studio.delete_take(project, "s01-l001", "take-1")
-    assert delete_error.value.status_code == 409
-
-    with pytest.raises(studio.StudioError) as transcript_error:
+    with pytest.raises(studio.StudioError, match="expected_digest is required"):
         studio.save_take_transcript(project, "s01-l001", "take-1", {"segments": []})
-    assert transcript_error.value.status_code == 409
-
-    with pytest.raises(studio.StudioError) as review_error:
+    with pytest.raises(studio.StudioError, match="expected_digest is required"):
         studio.review_take_transcript(project, "s01-l001", "take-1", reviewed=True)
-    assert review_error.value.status_code == 409
+    assert get_next_stage(project.parent, project.name, "openmontage-studio") == "narration_lines"
 
 
 def test_selected_narration_behavior_is_unchanged_without_source_only_marker(tmp_path):

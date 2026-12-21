@@ -350,6 +350,11 @@ def test_narration_studio_computed_layout_and_screenshots(tmp_path):
                 page.goto("http://narration.layout/studio/layout-fixture#narration", wait_until="networkidle")
                 page.get_by_role("button", name="Open production narration workbench").click()
                 page.locator(".narration-studio-dialog").wait_for(state="visible")
+                assert page.locator(".narration-studio-heading h2").inner_text() == "Local narration"
+                assert page.locator("[data-simple-recording-panel], [data-simple-narration-workflow], .simple-narration-continuation, [data-narration-complete]").count() == 0
+                assert page.get_by_text("Record or choose audio", exact=True).count() == 0
+                assert page.locator("[data-line-field='source'][contenteditable='true']").count() == 0
+                assert page.locator("[data-line-field='source'][aria-readonly='true']").count() > 0
                 page.locator(".narration-panel-bar").wait_for(state="visible")
                 baseline = _measure(page)
                 stem = f"narration-{width}x{height}"

@@ -20,29 +20,32 @@ def test_next_action_skips_completed_source_only_narration():
     )
 
 
-def test_next_action_does_not_pick_pending_optional_narration_after_production_started():
+def test_next_action_reopens_pending_narration_after_production_started():
     stages = [
         _stage("script", "completed"),
-        _stage("narration_lines", "pending", optional=True),
+        _stage("narration_lines", "pending"),
         _stage("scene_plan", "completed"),
         _stage("assets", "in_progress"),
     ]
 
+    assert _first_applicable_incomplete_stage(stages)["name"] == "narration_lines"
     assert _next_action_text(stages, None) == (
-        "Your agent is working on assets in the same conversation. This page updates as it finishes."
+        "Open Narration Studio and explicitly confirm the current narration before scene planning, rendering, or export can continue."
     )
 
 
 def test_pending_narration_remains_active_before_production_starts():
     stages = [
         _stage("script", "completed"),
-        _stage("narration_lines", "pending", optional=True),
+        _stage("narration_lines", "pending"),
         _stage("scene_plan", "pending"),
     ]
 
     active = _first_applicable_incomplete_stage(stages)
     assert active["name"] == "narration_lines"
-    assert "continue at narration lines in the same `/openmontage-video` conversation" in _next_action_text(stages, None)
+    assert _next_action_text(stages, None) == (
+        "Open Narration Studio and explicitly confirm the current narration before scene planning, rendering, or export can continue."
+    )
 
 
 def test_explicit_source_only_marker_skips_narration_regardless_of_legacy_status():

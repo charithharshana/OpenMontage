@@ -302,7 +302,9 @@ def test_narration_remains_editable_after_legacy_approval_checkpoint(tmp_path):
     assert updated["voice_selection"]["voice_id"] == "clone_123"
     checkpoint = json.loads((tmp_path / "checkpoint_narration_lines.json").read_text(encoding="utf-8"))
     assert checkpoint["human_approval_required"] is False
-    assert checkpoint["status"] == "completed"
+    assert checkpoint["status"] == "in_progress"
+    assert checkpoint["metadata"]["stale"] is True
+    assert "narration_checkpoint_via" not in checkpoint["metadata"]
 
 
 def test_generation_plan_does_not_require_confirmation_and_rejects_tampering(tmp_path):
@@ -371,17 +373,18 @@ def test_studio_narration_is_ungated_but_take_evidence_remains_validatable(tmp_p
                                  "provider": "ai33", "voice_id": "clone_1",
                                  "narration_digest": studio._narration_artifact_state(stage_dir)["digest"],
                              })
+    digest = studio.get_narration(stage_dir)["artifact_digest"]
     studio.save_take_transcript(stage_dir, "s1-l001-en", saved["take"]["take_id"], {
         "language": "si", "duration_seconds": 1.0,
         "segments": [{"start": 0, "end": 1, "text": "හෙලෝ", "words": [{"word": "හෙලෝ", "start": 0, "end": 1}]}],
-    })
-    studio.select_take(stage_dir, "s1-l001-en", saved["take"]["take_id"])
+    }, expected_digest=digest)
+    studio.select_take(stage_dir, "s1-l001-en", saved["take"]["take_id"], expected_digest=studio.get_narration(stage_dir)["artifact_digest"])
     # Studio leaves playback/transcript review in Narration without a workflow gate.
     assert _manifest_stage_gated("openmontage-studio", "narration_lines") is False
     # The validator remains available to a manifest-gated Narration pipeline.
     with pytest.raises(studio.StudioError, match="reviewed transcript evidence"):
         studio._validate_narration_readiness(stage_dir, checkpoint)
-    studio.review_take_transcript(stage_dir, "s1-l001-en", saved["take"]["take_id"], reviewed=True)
+    studio.review_take_transcript(stage_dir, "s1-l001-en", saved["take"]["take_id"], reviewed=True, expected_digest=studio.get_narration(stage_dir)["artifact_digest"])
     studio._validate_narration_readiness(stage_dir, checkpoint)
 
 
@@ -392,5 +395,5 @@ def test_narration_readiness_validation_still_rejects_missing_selected_take(tmp_
     (tmp_path / "artifacts").mkdir()
     (tmp_path / "artifacts" / "narration_lines.json").write_text(json.dumps(artifact), encoding="utf-8")
     checkpoint = {"artifacts": {"narration_lines": artifact}}
-    with pytest.raises(studio.StudioError, match="selected AI33 take"):
+    with pytest.raises(studio.StudioError, match="selected recorded or AI33 take"):
         studio._validate_narration_readiness(tmp_path, checkpoint)

@@ -9,12 +9,55 @@ from backlot import studio
 from lib.checkpoint import write_checkpoint
 from schemas.artifacts import validate_artifact
 from tests.contracts.test_phase0_contracts import sample_artifact
+from tests.backlot.test_simple_narration_backend import _materialize_confirmed_narration
 from tools.publishers.export_bundle import ExportBundle
 
 
 def _write_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def _confirm_advanced_narration(project: Path, script: dict, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_json(project / "artifacts" / "script.json", script)
+    narration = studio.get_narration(project)
+    if not narration["found"]:
+        narration = studio.prepare_narration_from_script(project)
+    line = narration["lines"][0]
+    line_id = line["line_id"]
+    take_path = project / "narration_takes" / line_id / "confirmed.wav"
+    take_path.parent.mkdir(parents=True, exist_ok=True)
+    take_path.write_bytes(b"confirmed narration audio")
+    artifact_path = project / "artifacts" / "narration_lines.json"
+    artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+    digest = studio._sha256(artifact_path.read_bytes())
+    _write_json(project / "narration_takes" / line_id / "index.json", {
+        "line_id": line_id,
+        "selected_take_id": "confirmed-take",
+        "takes": [{
+            "take_id": "confirmed-take", "file": "confirmed.wav", "kind": "synthetic",
+            "sha256": studio._file_sha256(take_path), "language": "en",
+            "provenance": {"provider": "ai33", "voice_id": "clone_test", "narration_digest": digest, "consent_decision_id": "test-consent"},
+            "transcript": {
+                "language": "en", "duration_seconds": 1,
+                "segments": [{"start": 0, "end": 1, "text": line["source_text"], "words": [{"word": "confirmed", "start": 0, "end": 1}]}],
+                "reviewed": True,
+            },
+        }],
+    })
+    consent_path = studio.studio_root(project) / "narration_voice_consents.jsonl"
+    consent_path.parent.mkdir(parents=True, exist_ok=True)
+    consent_path.write_text(json.dumps({
+        "decision_id": "test-consent", "narration_digest": digest, "line_ids": [line_id],
+    }) + "\n", encoding="utf-8")
+    real_approval_is_current = studio.approval_is_current
+    monkeypatch.setattr(
+        studio, "approval_is_current",
+        lambda project_dir, stage, checkpoint=None, *args, **kwargs: True
+        if stage == "script" else real_approval_is_current(project_dir, stage, checkpoint, *args, **kwargs),
+    )
+    result = studio.complete_simple_narration(project, {"action": "done", "expected_digest": digest})
+    assert result["decision"] == "completed"
 
 
 def _finished_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, bytes]:
@@ -75,9 +118,9 @@ def _finished_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
     studio.record_gate_decision(
         project, "script", "approve", "", studio.checkpoint_fingerprint(script_checkpoint, project),
     )
-    studio.select_narration_branch(project, "not_selected", actor="reviewer")
+    _confirm_advanced_narration(project, script, monkeypatch)
     for stage, artifact_name in (("scene_plan", "scene_plan"), ("assets", "asset_manifest"), ("edit", "edit_decisions")):
-        artifact = sample_artifact(artifact_name)
+        artifact = _materialize_confirmed_narration(project) if stage == "assets" else sample_artifact(artifact_name)
         if stage == "edit":
             artifact["render_runtime"] = "remotion"
         write_checkpoint(

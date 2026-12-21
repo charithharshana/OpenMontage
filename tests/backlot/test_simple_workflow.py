@@ -11,6 +11,7 @@ from backlot import studio
 from lib.checkpoint import get_next_stage, init_project, write_checkpoint
 from lib.pipeline_loader import load_pipeline
 from tests.contracts.test_phase0_contracts import sample_artifact
+from tests.backlot.test_simple_narration_backend import _confirm_narration, _materialize_confirmed_narration
 from tools.publishers.export_bundle import ExportBundle
 
 
@@ -28,7 +29,7 @@ def _script() -> dict:
     }
 
 
-def _complete_through_edit(project: Path) -> None:
+def _complete_through_edit(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = project.parent
     pipeline = "openmontage-simple"
     write_checkpoint(root, project.name, "research", "completed", {"research_brief": sample_artifact("research_brief")}, pipeline_type=pipeline)
@@ -39,10 +40,11 @@ def _complete_through_edit(project: Path) -> None:
     write_checkpoint(root, project.name, "script", "completed", {"script": script}, pipeline_type=pipeline)
     _write_json(project / "artifacts" / "script.json", script)
     assert get_next_stage(root, project.name, pipeline) == "narration_lines"
-    skipped = studio.select_narration_branch(project, "not_selected", actor="test")
-    assert skipped["next_stage"] == "scene_plan"
+    confirmed = _confirm_narration(project, monkeypatch)
+    assert confirmed["next_stage"] == "scene_plan"
     write_checkpoint(root, project.name, "scene_plan", "completed", {"scene_plan": sample_artifact("scene_plan")}, pipeline_type=pipeline)
-    write_checkpoint(root, project.name, "assets", "completed", {"asset_manifest": sample_artifact("asset_manifest")}, pipeline_type=pipeline)
+    assets = _materialize_confirmed_narration(project)
+    write_checkpoint(root, project.name, "assets", "completed", {"asset_manifest": assets}, pipeline_type=pipeline)
     edit = sample_artifact("edit_decisions")
     edit["render_runtime"] = "ffmpeg"
     write_checkpoint(root, project.name, "edit", "completed", {"edit_decisions": edit}, pipeline_type=pipeline)
@@ -51,7 +53,7 @@ def _complete_through_edit(project: Path) -> None:
 def _simple_finished_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, str]:
     root = tmp_path / "projects"
     project = init_project("film", title="Film", pipeline_type="openmontage-simple", pipeline_dir=root)
-    _complete_through_edit(project)
+    _complete_through_edit(project, monkeypatch)
     video = project / "renders" / "final.mp4"
     video.write_bytes(b"simple-finished-video")
     digest = hashlib.sha256(video.read_bytes()).hexdigest()
@@ -87,7 +89,7 @@ def _simple_finished_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     return root, project, digest
 
 
-def test_simple_launcher_creates_and_resumes_without_server(tmp_path, monkeypatch, capsys):
+def test_simple_launcher_creates_and_resumes_without_server_except_narration(tmp_path, monkeypatch, capsys):
     root = tmp_path / "projects"
     monkeypatch.setattr(cli, "PROJECTS_DIR", root)
     monkeypatch.setattr(cli, "_launch_details", lambda: pytest.fail("simple mode must not launch Backlot"))
@@ -110,6 +112,22 @@ def test_simple_launcher_creates_and_resumes_without_server(tmp_path, monkeypatc
     resumed = json.loads(marker_path.read_text(encoding="utf-8"))
     assert resumed["created_at"] == created_at
     assert resumed["title"] == "Film"
+
+
+def test_simple_launcher_reopens_full_narration_studio_when_unconfirmed(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "projects"
+    monkeypatch.setattr(cli, "PROJECTS_DIR", root)
+    assert cli.cmd_simple("film", "Film") == 0
+    for stage, artifact in (("research", "research_brief"), ("proposal", "proposal_packet"), ("script", "script")):
+        write_checkpoint(root, "film", stage, "completed", {artifact: sample_artifact(artifact)}, pipeline_type="openmontage-simple")
+    opened = []
+    monkeypatch.setattr(cli, "_launch_details", lambda: ("127.0.0.1", 0, {}))
+    monkeypatch.setattr(cli, "_launch_server", lambda *args: 4750)
+    monkeypatch.setattr(cli, "_open_browser", lambda url: opened.append(url) or 0)
+
+    assert cli.cmd_simple("film") == 0
+    assert opened == ["http://127.0.0.1:4750/studio/film#narration"]
+    assert "opening full Narration Studio" in capsys.readouterr().out
 
 
 def test_simple_launcher_preserves_other_pipeline_and_rejects_invalid_ids(tmp_path, monkeypatch):
@@ -166,16 +184,17 @@ def test_simple_manifest_uses_dedicated_ungated_directors():
         assert "awaiting_human" not in text or stage["name"] in {"script", "compose"}
 
 
-def test_simple_pipeline_requires_explicit_narration_decision_without_approval_gates(tmp_path):
+def test_simple_pipeline_requires_explicit_narration_confirmation_without_approval_gates(tmp_path, monkeypatch):
     project = init_project("film", title="Film", pipeline_type="openmontage-simple", pipeline_dir=tmp_path)
-    _complete_through_edit(project)
+    _complete_through_edit(project, monkeypatch)
 
     assert get_next_stage(tmp_path, "film", "openmontage-simple") == "compose"
     narration = json.loads((project / "checkpoint_narration_lines.json").read_text(encoding="utf-8"))
     assert narration["status"] == "completed"
-    assert narration["metadata"]["optional_branch"] == "not_selected"
-    assert narration["artifacts"] == {}
-    assert not (project / "artifacts" / "narration_lines.json").exists()
+    assert narration["metadata"]["optional_branch"] == "selected"
+    assert narration["metadata"]["narration_checkpoint_via"] == "backlot-studio"
+    assert narration["artifacts"]["narration_lines"]["lines"]
+    assert (project / "artifacts" / "narration_lines.json").exists()
     for stage in ("research", "proposal", "script", "narration_lines", "scene_plan", "assets", "edit"):
         checkpoint = json.loads((project / f"checkpoint_{stage}.json").read_text(encoding="utf-8"))
         assert checkpoint["status"] == "completed"
@@ -242,7 +261,7 @@ def test_simple_project_without_compose_cannot_fall_back_to_unverified_export(tm
     result = ExportBundle().execute({"video_path": str(video), "title": "Film", "export_dir": str(project / "exports")})
 
     assert not result.success
-    assert "Compose checkpoint" in result.error
+    assert "narration confirmation" in result.error or "Compose checkpoint" in result.error
     assert not (project / "exports" / "video" / "output.mp4").exists()
 
 

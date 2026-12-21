@@ -914,6 +914,19 @@ async def narration_complete(project_id: str, request: Request) -> dict:
     return result
 
 
+@router.post("/{project_id}/narration/script-revision")
+async def narration_script_revision(project_id: str, request: Request) -> dict:
+    _guard(request)
+    payload = await _json_body(request, studio.MAX_NARRATION_ARTIFACT_BYTES)
+    try:
+        result = await _run(studio.revise_script_from_narration, _project_dir(project_id), payload)
+    except studio.StudioError as exc:
+        raise _studio_error(exc) from exc
+    from backlot.server import hub
+    hub.publish(project_id)
+    return result
+
+
 @router.post("/{project_id}/narration/prepare")
 async def narration_prepare(project_id: str, request: Request) -> dict:
     _guard(request)
@@ -1063,10 +1076,10 @@ async def narration_voice_batch(project_id: str, request: Request) -> dict:
         if take.get("media_path") != planned_line["output_path"]:
             await _run(studio.delete_take, project_dir, line_id, take["take_id"])
             raise HTTPException(status_code=409, detail="saved audio path differs from the exact planned output path; take rolled back")
-        selected_takes = await _run(studio.select_take, project_dir, line_id, take["take_id"])
+        selected_takes = await _run(studio.select_take, project_dir, line_id, take["take_id"], expected_digest=current["artifact_digest"])
         take = next(item for item in selected_takes["takes"] if item["take_id"] == take["take_id"])
         try:
-            transcribed = await _transcribe_take(project_dir, line_id, take["take_id"], take.get("language") or "en")
+            transcribed = await _transcribe_take(project_dir, line_id, take["take_id"], take.get("language") or "en", expected_digest=current["artifact_digest"])
             take["transcript"] = transcribed["transcript_take"]["transcript"]
             take["transcript_error"] = None
             take["needs_transcript_review"] = take["transcript"].get("reviewed") is not True
@@ -1153,8 +1166,6 @@ def _local_take_transcript(inputs: dict) -> dict:
 
 async def _transcribe_take(project_dir: Path, line_id: str, take_id: str, language: str | None, *, expected_digest=None) -> dict:
     """Transcribe one existing take locally; failure never discards its audio."""
-    if studio._source_only_narration_selected(project_dir):
-        raise HTTPException(status_code=409, detail="production narration is not selected for this source-only film")
     line_id = studio._require_line_id(line_id)
     take_id = studio._require_id(take_id, "take id")
     try:
@@ -1269,22 +1280,21 @@ async def narration_take_select(project_id: str, line_id: str, take_id: str, req
         recorded = simple and take.get("kind") == "recorded" and take.get("provenance", {}).get("provider") == "local_recording"
         if not synthetic and not recorded:
             raise HTTPException(status_code=409, detail="Only validated AI33 or simple-project recorded takes can be selected")
-        if recorded:
-            payload = await _json_body(request, 4096)
-            expected = payload.get("expected_digest")
-            current = await _run(studio.get_narration, project_dir)
-            if not isinstance(expected, str) or expected != current.get("artifact_digest"):
-                raise HTTPException(status_code=409, detail="narration revision changed; reload before selecting this take")
-            if take.get("provenance", {}).get("narration_digest") != expected:
-                raise HTTPException(status_code=409, detail="recorded take belongs to a different narration revision")
-            take_path = (project_dir / str(take.get("media_path") or "")).resolve()
-            try:
-                take_path.relative_to(project_dir.resolve())
-            except ValueError:
-                raise HTTPException(status_code=409, detail="take path is invalid") from None
-            if not take_path.is_file() or await _run(studio._file_sha256, take_path) != take.get("sha256"):
-                raise HTTPException(status_code=409, detail="recorded take is missing or changed")
-        return await _run(studio.select_take, project_dir, line_id, take_id)
+        payload = await _json_body(request, 4096)
+        expected = payload.get("expected_digest")
+        current = await _run(studio.get_narration, project_dir)
+        if not isinstance(expected, str) or expected != current.get("artifact_digest"):
+            raise HTTPException(status_code=409, detail="narration revision changed; reload before selecting this take")
+        if take.get("provenance", {}).get("narration_digest") != expected:
+            raise HTTPException(status_code=409, detail="take belongs to a different narration revision")
+        take_path = (project_dir / str(take.get("media_path") or "")).resolve()
+        try:
+            take_path.relative_to(project_dir.resolve())
+        except ValueError:
+            raise HTTPException(status_code=409, detail="take path is invalid") from None
+        if not take_path.is_file() or await _run(studio._file_sha256, take_path) != take.get("sha256"):
+            raise HTTPException(status_code=409, detail="take is missing or changed")
+        return await _run(studio.select_take, project_dir, line_id, take_id, expected_digest=expected)
     except studio.StudioError as exc:
         raise _studio_error(exc) from exc
 

@@ -73,6 +73,7 @@ def _measure(page) -> dict:
       };
       return {
         viewport: { width: innerWidth, height: innerHeight },
+        wrapMaxWidth: getComputedStyle(document.querySelector('#studio')).maxWidth,
         document: {
           clientWidth: document.documentElement.clientWidth,
           scrollWidth: document.documentElement.scrollWidth,
@@ -161,14 +162,13 @@ def test_documents_initial_open_and_computed_layout(tmp_path):
                 assert measurement["activeDocument"] == "script", (label, "current stage did not open initially", measurement)
                 assert "A readable source line" in measurement["sourceValue"], (label, "initial editor is blank", measurement)
                 assert measurement["document"]["scrollWidth"] <= width, (label, "horizontal overflow", measurement["document"])
+                expected_width = min(width, 1440)
+                assert abs(measurement["wrap"]["width"] - expected_width) <= 1, (label, "Documents does not use the standard responsive wrap width", measurement["wrap"])
                 if width > 900:
-                    assert abs(measurement["wrap"]["width"] - width * 0.95) <= 1, (label, "Documents is not 95% viewport width", measurement["wrap"])
-                    assert measurement["grid"]["height"] >= height * 0.55, (label, "Documents does not maximize useful viewport height", measurement["grid"])
-                    assert measurement["side"]["height"] >= measurement["grid"]["height"] - 1, (label, "left pane does not use grid height", measurement)
-                    assert measurement["editor"]["height"] >= measurement["grid"]["height"] - 1, (label, "right pane does not use grid height", measurement)
+                    assert measurement["wrapMaxWidth"] == "1440px", (label, "Documents overrides the standard desktop wrap cap", measurement["wrapMaxWidth"])
                     assert measurement["source"]["x"] < measurement["preview"]["x"], (label, "desktop source/preview panes are not left-right", measurement)
-                    assert measurement["source"]["height"] >= 360 and measurement["preview"]["height"] >= 360, (label, "desktop editor panes are too short", measurement)
                 else:
+                    assert measurement["wrapMaxWidth"] == "none", (label, "Documents overrides the standard mobile viewport behavior", measurement["wrapMaxWidth"])
                     assert measurement["side"]["bottom"] <= measurement["editor"]["y"] + 1, (label, "mobile document list and editor are not stacked", measurement)
                     assert measurement["source"]["bottom"] <= measurement["preview"]["y"] + 1, (label, "mobile source and preview are not stacked", measurement)
                 page.screenshot(path=str(tmp_path / f"documents-{width}x{height}.png"), full_page=False)
@@ -204,6 +204,7 @@ def _simple_narration_snapshot() -> dict:
             "selected_take_id": None,
         } for index in range(1, 13)],
         "voice_selection": {"provider": "ai33", "voice_id": "clone_fixture", "voice_name": "Fixture Narrator", "stale": False},
+        "revision_document": {"doc_id": "script", "latest_version": 1},
     }
     return {
         "project_id": "documents-layout-fixture",
@@ -224,7 +225,7 @@ def _simple_narration_snapshot() -> dict:
     }
 
 
-def test_simple_narration_continuation_is_compact_in_browser(tmp_path):
+def test_simple_narration_full_workbench_controls_in_browser(tmp_path):
     snapshot = _simple_narration_snapshot()
     html = (REPO_ROOT / "backlot" / "ui" / "studio.html").read_text(encoding="utf-8")
     html = html.replace('<div class="modal-bg" id="modal"></div>', '<meta name="backlot-token" content="documents-layout-fixture"><div class="modal-bg" id="modal"></div>')
@@ -241,7 +242,7 @@ def test_simple_narration_continuation_is_compact_in_browser(tmp_path):
             url = request.url
             if request.method != "GET":
                 mutations.append({"method": request.method, "url": url})
-                route.fulfill(status=403, body="Mutations are forbidden in the compact continuation fixture")
+                route.fulfill(status=403, body="Mutations are forbidden in the narration workbench fixture")
                 return
             path = url.split("?", 1)[0].removeprefix("http://documents.layout")
             if path in {"/studio/documents-layout-fixture", "/studio/documents-layout-fixture/"}:
@@ -287,26 +288,38 @@ def test_simple_narration_continuation_is_compact_in_browser(tmp_path):
         page.route("**/*", route_fixture)
         try:
             page.goto("http://documents.layout/studio/documents-layout-fixture#narration", wait_until="networkidle")
-            page.get_by_role("button", name="Open production narration workbench").click()
-            continuation = page.locator(".narration-studio-dialog [data-simple-narration-workflow]")
-            continuation.wait_for(state="visible")
-            box = continuation.bounding_box()
-            notices = page.locator(".narration-notices.simple-narration-notices").bounding_box()
-            editor = page.locator(".narration-editor").bounding_box()
-            assert box["height"] <= 90, ("compact continuation is too tall", box)
-            assert notices["height"] <= 800 * 0.12 + 1, ("notices still dominate Narration Studio", notices)
-            assert editor["height"] >= 400, ("compact controls crowded out the narration editor", editor)
-            assert continuation.locator("[data-narration-complete='done']").count() == 1
-            assert continuation.locator("[data-narration-complete='skip']").count() == 1
-            page.screenshot(path=str(tmp_path / "simple-narration-compact.png"), full_page=False)
+            assert page.locator("[data-simple-narration-workflow], .simple-narration-continuation, [data-narration-complete]").count() == 0
+            assert page.locator(".studio-tablewrap").count() >= 1
+            assert page.get_by_text("si · read-only here", exact=True).count() == 1
+            page.get_by_role("button", name="Open production narration workbench", exact=True).first.click()
+            dialog = page.locator(".modal-page.narration-studio-dialog")
+            dialog.wait_for(state="visible")
+            assert dialog.locator(".narration-studio-heading h2").inner_text() == "Local narration"
+            assert dialog.locator(".simple-local-narration-dialog").count() == 0
+            assert dialog.locator("[data-simple-narration-workflow], .simple-narration-continuation, [data-narration-complete]").count() == 0
+            assert dialog.locator("[data-simple-recording-panel]").count() == 0
+            assert dialog.get_by_text("Record or choose audio", exact=True).count() == 0
+            assert dialog.get_by_label("Recording narration line").count() == 0
+            assert dialog.get_by_role("button", name="Record browser audio", exact=True).count() == 0
+            assert dialog.get_by_label("Choose narration audio").count() == 0
+            assert dialog.locator(".narration-compare, .narration-editor, [data-narration-script], [data-narration-panel]").count() >= 1
+            assert dialog.get_by_text("English / Sinhala lines", exact=True).count() == 1
+            assert dialog.locator("[data-line-field='source'][contenteditable='true']").count() == 0
+            assert dialog.locator("[data-line-field='source'][aria-readonly='true']").count() >= 1
+            assert dialog.locator("[data-line-field='target'][contenteditable='true']").count() >= 1
+            assert dialog.get_by_label("Production narration audio language").count() == 1
+            assert dialog.locator("[data-narration-play]").count() >= 1
+            box = dialog.bounding_box()
+            assert box["width"] > 760, ("full narration workbench unexpectedly collapsed", box)
+            page.screenshot(path=str(tmp_path / "simple-narration-full-workbench.png"), full_page=False)
 
             page.set_viewport_size({"width": 390, "height": 844})
-            mobile = continuation.bounding_box()
-            assert mobile["height"] <= 150, ("mobile compact continuation is too tall", mobile)
-            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "mobile compact controls caused horizontal overflow"
+            mobile = dialog.bounding_box()
+            assert mobile["width"] <= 390, ("mobile full narration workbench is too wide", mobile)
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "mobile full narration workbench caused horizontal overflow"
         finally:
             browser.close()
 
     assert not browser_errors, browser_errors
     assert not mutations, mutations
-    print(json.dumps({"ok": True, "compactContinuation": True, "doneSkipRetained": True, "mutations": len(mutations)}))
+    print(json.dumps({"ok": True, "targetNarrationWorkbench": True, "compactLocalNarrationRemoved": True, "localCapturePanelRemoved": True, "confirmationPanelRemoved": True, "readOnlySourceAndEditableTranslation": True, "mutations": len(mutations)}))

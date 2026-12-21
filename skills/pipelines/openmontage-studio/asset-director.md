@@ -83,14 +83,14 @@ Every asset goes under `projects/<project-id>/assets/<type>/` with an explicit
 `output_path`. Assets written elsewhere are invisible to the board and violate
 the workspace contract.
 
-### Step 7: Materialize the optional validated narration handoff
+### Step 7: Materialize the mandatory validated narration handoff
 
-Skip this step for a source-only film. When narration is selected, a selected AI33
-take becomes a production asset only through this explicit handoff. For every
-stable source line in the current canonical `narration_lines` artifact:
+Source-only Skip is not available. A selected recorded or AI33 take becomes a
+production asset only through this explicit handoff. For every stable source line
+in the current canonical `narration_lines` artifact:
 
 1. Read its take folder `projects/<project-id>/narration_takes/<line-folder>/index.json`
-   and the `selected_take_id`. No selected AI33 take blocks that selected line. The selected take carries automatic local ASR transcript evidence with
+   and the `selected_take_id`. No selected recorded or AI33 take blocks that selected line. The selected take carries reviewed local ASR transcript evidence with
    word timings; write a separate transcript JSON under
    `assets/audio/transcripts/` and carry that path, language, take id, and
    word-timed evidence in the open
@@ -112,10 +112,11 @@ provenance. A byte-for-byte copy is the default.
 Read the take's `label` and `provenance` before classifying it. AI33 takes are
 synthetic: record `state: "synthetic_voice"` with the take's `voice_id`,
 `voice_name`, exact Backlot Studio generation-plan/receipt `decision_id`, and
-`narration_digest`. Every handoff row also carries its stable source `line_id`
-and visual `scene_id`. Do not synthesize AI33 audio directly into `assets/audio/`
-to bypass the selected
-take and validated handoff.
+`narration_digest`. Browser/imported recordings use `state: "recorded_audio"`,
+`provider: "local_recording"`, their real MIME/extension and digest, and do not
+invent an AI33 voice or consent decision. Every handoff row also carries its
+stable source `line_id` and visual `scene_id`. Do not synthesize or record audio
+directly into `assets/audio/` to bypass the selected take and validated handoff.
 
 Keep the join outside `narration_lines`: that artifact rejects unknown fields, so
 `take_id` and the asset id live in the manifest entry and the ledger, bound to
@@ -205,17 +206,15 @@ Verify every path resolves to a real file on disk, check style consistency
 across images and clips, and record spend for information. AI33/A6 generation is
 covered by standing authorization; other provider totals still check their approved budgets.
 
-For a source-only film, validate the required visual/audio assets without creating
-a narration handoff. When narration is selected, validate the handoff before any
-checkpoint write:
+Validate the confirmed narration handoff before any checkpoint write:
 
 - every selected stable `narration_lines` line has exactly one ledger row and one
   manifest entry;
 - every row's `asset_path` resolves inside the project and its digest matches the
   copied file;
 - every row's `take_id` still equals the line's current `selected_take_id` in the
-  AI33 take ledger, and its `voice_id` and exact Backlot Studio generation-plan/receipt
-  `decision_id` match the validated narration batch;
+   take ledger; AI33 rows also match the validated voice and generation/consent
+   decision, while recorded rows match local-recording provenance;
 - every row preserves the stable source `line_id` and current visual `scene_id`;
 - `narration_artifact_digest` equals the digest of the current canonical narration
   artifact shown by Backlot.

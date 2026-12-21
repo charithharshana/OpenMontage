@@ -71,6 +71,87 @@ def _transcript() -> dict:
     }
 
 
+def _confirm_narration(project: Path, monkeypatch=None) -> dict:
+    narration = studio.get_narration(project)
+    if not narration["found"]:
+        narration = _prepare(project)
+    digest = narration["artifact_digest"]
+    if monkeypatch is not None:
+        monkeypatch.setattr(studio, "_probe_recorded_audio", lambda path, mime: 1.0)
+    else:
+        original = studio._probe_recorded_audio
+        studio._probe_recorded_audio = lambda path, mime: 1.0
+    try:
+        line = narration["lines"][0]
+        line_id = line["line_id"]
+        saved = studio.save_recorded_take(
+            project, line_id, _wav_bytes(), "audio/wav", expected_digest=digest,
+        )
+        take_id = saved["take"]["take_id"]
+        current = studio.get_narration(project)["artifact_digest"]
+        studio.select_take(project, line_id, take_id, expected_digest=current)
+        current = studio.get_narration(project)["artifact_digest"]
+        transcript = _transcript()
+        transcript["segments"][0]["text"] = line.get("translated_text") or line["source_text"]
+        studio.save_take_transcript(project, line_id, take_id, transcript, expected_digest=current)
+        current = studio.get_narration(project)["artifact_digest"]
+        studio.review_take_transcript(project, line_id, take_id, reviewed=True, expected_digest=current)
+        return studio.complete_simple_narration(project, {
+            "action": "done", "expected_digest": studio.get_narration(project)["artifact_digest"],
+        })
+    finally:
+        if monkeypatch is None:
+            studio._probe_recorded_audio = original
+
+
+def _materialize_confirmed_narration(project: Path) -> dict:
+    narration = studio.get_narration(project)
+    rows = []
+    manifest_assets = []
+    for position, line in enumerate(narration["lines"]):
+        takes = studio.list_line_takes(project, line["line_id"])
+        take = next(item for item in takes["takes"] if item["selected"])
+        source = project / take["media_path"]
+        asset = project / "assets" / "audio" / f"{line['line_id']}.wav"
+        asset.parent.mkdir(parents=True, exist_ok=True)
+        asset.write_bytes(source.read_bytes())
+        digest = studio._file_sha256(asset)
+        assert digest == take["sha256"]
+        rows.append({
+            "line_id": line["line_id"], "scene_id": line["scene_id"],
+            "language": take.get("language") or narration["source_language"],
+            "state": "synthetic_voice" if take["kind"] == "synthetic" else "recorded_audio",
+            "take_id": take["take_id"], "take_source_path": take["media_path"],
+            "take_sha256": take["sha256"], "asset_id": f"narration-{line['line_id']}",
+            "asset_path": asset.relative_to(project).as_posix(), "copy_sha256": digest,
+            "transcoded": False,
+            "voice_id": take["provenance"].get("voice_id") or None,
+            "decision_id": take["provenance"].get("consent_decision_id"),
+            "transcript": {"language": take["language"], "take_id": take["take_id"]},
+        })
+        manifest_assets.append({
+            "id": f"narration-{line['line_id']}", "type": "narration",
+            "subtype": "synthetic_voice" if take["kind"] == "synthetic" else "recorded_audio",
+            "path": asset.relative_to(project).as_posix(),
+            "source_tool": "tts_selector" if take["kind"] == "synthetic" else "local_recording",
+            "provider": take["provenance"].get("provider"), "scene_id": line["scene_id"],
+            "format": "wav", "duration_seconds": take.get("duration_seconds") or 1,
+            "cost_usd": 0, "license": "project-recorded",
+            "generation_summary": f"Confirmed narration take {take['take_id']} for {line['line_id']}",
+        })
+    manifest = {
+        "version": "1.0", "assets": manifest_assets,
+        "metadata": {"narration_handoff": {
+            "narration_artifact_digest": narration["artifact_digest"],
+            "narration_artifact_path": "artifacts/narration_lines.json", "lines": rows,
+        }},
+    }
+    validate = __import__("schemas.artifacts", fromlist=["validate_artifact"]).validate_artifact
+    validate("asset_manifest", manifest)
+    _write_json(project / "artifacts" / "asset_manifest.json", manifest)
+    return manifest
+
+
 def _http_project(tmp_path: Path, monkeypatch, project_id: str = "film") -> tuple[Path, TestClient]:
     project = _project_through_script(tmp_path)
     if project.name != project_id:
@@ -123,8 +204,9 @@ def test_simple_http_documents_completion_and_recorded_upload_contract(tmp_path,
         assert documents.status_code == 200, documents.text
         assert {item["doc_id"] for item in documents.json()["documents"]} == {"research_brief", "proposal_packet", "script"}
         skipped = client.post("/api/studio/film/narration/complete", headers=headers, json={"action": "skip"})
-        assert skipped.status_code == 200, skipped.text
-        assert skipped.json()["next_stage"] == "scene_plan"
+        assert skipped.status_code == 409, skipped.text
+        assert "source-only Skip is disabled" in skipped.text
+        assert get_next_stage(project.parent, project.name, "openmontage-simple") == "narration_lines"
 
     (tmp_path / "other").mkdir()
     other = _project_through_script(tmp_path / "other")
@@ -150,39 +232,16 @@ def test_simple_http_documents_completion_and_recorded_upload_contract(tmp_path,
         assert selected.json()["selected_take_id"] == take_id
 
 
-def test_simple_http_done_and_skip_match_exact_ui_contract(tmp_path, monkeypatch):
+def test_simple_http_done_rejects_skip_and_matches_exact_ui_contract(tmp_path, monkeypatch):
     (tmp_path / "skip").mkdir()
     skip_project, client = _http_project(tmp_path / "skip", monkeypatch, "skip-film")
-    original_prepare = studio.prepare_narration_from_script
-    original_save_take = studio.save_recorded_take
-    monkeypatch.setattr(
-        studio, "prepare_narration_from_script",
-        lambda project: pytest.fail("Skip must not prepare or generate narration"),
-    )
-    monkeypatch.setattr(
-        studio, "save_recorded_take",
-        lambda *args, **kwargs: pytest.fail("Skip must not record or generate audio"),
-    )
     with client:
         response = client.post(
             "/api/studio/skip-film/narration/complete", headers=_http_headers(), json={"action": "skip"},
         )
-    monkeypatch.setattr(studio, "prepare_narration_from_script", original_prepare)
-    monkeypatch.setattr(studio, "save_recorded_take", original_save_take)
-
-    assert response.status_code == 200, response.text
-    payload = response.json()
-    assert payload["decision"] == "skipped"
-    assert payload["optional_branch"] == "not_selected"
-    assert payload["next_stage"] == "scene_plan"
-    checkpoint = json.loads((skip_project / "checkpoint_narration_lines.json").read_text(encoding="utf-8"))
-    assert checkpoint["status"] == "completed"
-    assert checkpoint["artifacts"] == {}
-    assert checkpoint["human_approval_required"] is False
-    assert checkpoint["human_approved"] is False
+    assert response.status_code == 409, response.text
     assert not (skip_project / "artifacts" / "narration_lines.json").exists()
-    assert not (skip_project / "narration_takes").exists()
-    assert get_next_stage(skip_project.parent, skip_project.name, "openmontage-simple") == "scene_plan"
+    assert get_next_stage(skip_project.parent, skip_project.name, "openmontage-simple") == "narration_lines"
 
     done_root = tmp_path / "done"
     done_root.mkdir()
@@ -204,8 +263,8 @@ def test_simple_http_done_and_skip_match_exact_ui_contract(tmp_path, monkeypatch
             done_project, "s01-l001", _wav_bytes(), "audio/wav", expected_digest=digest,
         )
         take_id = saved["take"]["take_id"]
-        studio.save_take_transcript(done_project, "s01-l001", take_id, _transcript(), expected_digest=digest)
-        studio.review_take_transcript(done_project, "s01-l001", take_id, reviewed=True, expected_digest=digest)
+        studio.save_take_transcript(done_project, "s01-l001", take_id, _transcript(), expected_digest=studio.get_narration(done_project)["artifact_digest"])
+        studio.review_take_transcript(done_project, "s01-l001", take_id, reviewed=True, expected_digest=studio.get_narration(done_project)["artifact_digest"])
         stale = client.post(
             "/api/studio/film/narration/complete", headers=_http_headers(),
             json={"action": "done", "expected_digest": "0" * 64},
@@ -213,7 +272,7 @@ def test_simple_http_done_and_skip_match_exact_ui_contract(tmp_path, monkeypatch
         assert stale.status_code == 409, stale.text
         done = client.post(
             "/api/studio/film/narration/complete", headers=_http_headers(),
-            json={"action": "done", "expected_digest": digest},
+            json={"action": "done", "expected_digest": studio.get_narration(done_project)["artifact_digest"]},
         )
 
     assert done.status_code == 200, done.text
@@ -229,89 +288,78 @@ def test_simple_http_done_and_skip_match_exact_ui_contract(tmp_path, monkeypatch
     assert get_next_stage(done_project.parent, done_project.name, "openmontage-simple") == "scene_plan"
 
 
-def test_simple_documents_enumerate_every_available_canonical_artifact_read_only(tmp_path):
+def test_simple_script_revision_creates_canonical_version_and_reopens_narration(tmp_path):
     project = _project_through_script(tmp_path)
-    before = {path.relative_to(project) for path in project.rglob("*")}
-
+    narration = _prepare(project)
+    write_checkpoint(
+        tmp_path, "film", "scene_plan", "in_progress", {"scene_plan": sample_artifact("scene_plan")},
+        pipeline_type="openmontage-simple",
+    )
     documents = studio.list_documents(project)
-
-    assert [item["doc_id"] for item in documents] == ["research_brief", "proposal_packet", "script"]
+    assert [item["doc_id"] for item in documents] == ["research_brief", "proposal_packet", "script", "narration_lines", "scene_plan"]
     assert all(item["read_only"] is True for item in documents)
-    assert all(item["projection_status"] == "canonical" for item in documents)
-    script = studio.get_document(project, "script")
-    assert script["canonical_artifact"]["artifact"] == _script()
-    assert script["source"]
-    assert not (project / ".backlot" / "studio" / "documents").exists()
-    assert {path.relative_to(project) for path in project.rglob("*")} == before
+    assert all(item["canonical_stage"] for item in documents)
     with pytest.raises(studio.StudioError) as error:
         studio.save_document(project, "script", {"content": "replacement"})
     assert error.value.status_code == 409
-    with pytest.raises(studio.StudioError) as apply_error:
-        studio.apply_document_artifact(project, "script", {"artifact": _script()})
-    assert apply_error.value.status_code == 409
+
+    revised = _script()
+    revised["sections"][0]["text"] = "Hello revised world."
+    result = studio.revise_script_from_narration(project, {
+        "script": revised,
+        "expected_script_digest": studio._canonical_json_digest(_script()),
+        "expected_narration_digest": narration["artifact_digest"],
+    })
+    assert result["document"]["version"] == 2
+    assert result["narration"]["lines"][0]["source_text"] == "Hello revised world."
+    assert result["confirmation_required"] is True
+    assert studio.get_document(project, "script")["version"] == 2
+    assert studio.get_document(project, "script", 1)["canonical_artifact"]["artifact"] == _script()
+    assert json.loads((project / "checkpoint_narration_lines.json").read_text(encoding="utf-8"))["status"] == "in_progress"
+    assert get_next_stage(tmp_path, "film", "openmontage-simple") == "narration_lines"
 
 
-def test_simple_resume_blocks_at_narration_until_skip_and_binds_script(tmp_path):
+def test_simple_resume_blocks_at_narration_until_real_confirmation(tmp_path, monkeypatch):
     project = _project_through_script(tmp_path)
     assert get_next_stage(tmp_path, "film", "openmontage-simple") == "narration_lines"
     with pytest.raises(CheckpointValidationError):
         write_checkpoint(tmp_path, "film", "scene_plan", "completed", {"scene_plan": sample_artifact("scene_plan")}, pipeline_type="openmontage-simple")
+    with pytest.raises(studio.StudioError, match="source-only Skip is disabled"):
+        studio.complete_simple_narration(project, {"action": "skip"})
 
-    result = studio.complete_simple_narration(project, {"action": "skip"})
-
-    assert result["decision"] == "skipped"
+    result = _confirm_narration(project, monkeypatch)
+    assert result["decision"] == "completed"
     assert result["next_stage"] == "scene_plan"
     assert get_next_stage(tmp_path, "film", "openmontage-simple") == "scene_plan"
     checkpoint = json.loads((project / "checkpoint_narration_lines.json").read_text(encoding="utf-8"))
     assert checkpoint["human_approval_required"] is False
     assert checkpoint["human_approved"] is False
-    assert checkpoint["artifacts"] == {}
+    assert checkpoint["metadata"]["optional_branch"] == "selected"
     assert not (project / ".backlot" / "studio" / "approvals").exists()
 
-    script = _script()
-    script["title"] = "Changed after Skip"
-    write_checkpoint(tmp_path, "film", "script", "completed", {"script": script}, pipeline_type="openmontage-simple")
-    _write_json(project / "artifacts" / "script.json", script)
-    assert get_next_stage(tmp_path, "film", "openmontage-simple") == "narration_lines"
 
-
-def test_simple_narration_decision_cannot_overwrite_later_completed_stage(tmp_path):
-    project = _project_through_script(tmp_path)
-    assert studio.complete_simple_narration(project, {"action": "skip"})["next_stage"] == "scene_plan"
-    write_checkpoint(
-        tmp_path, "film", "scene_plan", "completed",
-        {"scene_plan": sample_artifact("scene_plan")}, pipeline_type="openmontage-simple",
-    )
-    checkpoint_path = project / "checkpoint_narration_lines.json"
-    original = checkpoint_path.read_bytes()
-
-    with pytest.raises(studio.StudioError) as error:
-        studio.complete_simple_narration(project, {"action": "skip"})
-
-    assert error.value.status_code == 409
-    assert checkpoint_path.read_bytes() == original
-    assert get_next_stage(tmp_path, "film", "openmontage-simple") == "assets"
-
-
-def test_simple_skip_after_prepare_preserves_but_deactivates_draft(tmp_path):
+def test_legacy_skip_and_later_completed_files_resume_at_narration(tmp_path, monkeypatch):
     project = _project_through_script(tmp_path)
     _prepare(project)
-    artifact_path = project / "artifacts" / "narration_lines.json"
-    original = artifact_path.read_bytes()
-
-    result = studio.complete_simple_narration(project, {"action": "skip"})
-
-    assert result["decision"] == "skipped"
-    assert result["next_stage"] == "scene_plan"
-    assert artifact_path.read_bytes() == original
-    assert get_next_stage(tmp_path, "film", "openmontage-simple") == "scene_plan"
-    assert studio.get_narration(project)["found"] is False
-    assert all(item["doc_id"] != "narration_lines" for item in studio.list_documents(project))
+    legacy_path = project / "checkpoint_narration_lines.json"
+    legacy = {
+        "version": "1.0", "project_id": "film", "pipeline_type": "openmontage-simple",
+        "stage": "narration_lines", "status": "completed", "timestamp": "2026-01-01T00:00:00Z",
+        "artifacts": {}, "human_approval_required": False, "human_approved": False,
+        "metadata": {"optional_branch": "not_selected", "optional_branch_selection_via": "backlot-studio"},
+        "review": {}, "cost_snapshot": {"total_spent_usd": 0},
+    }
+    _write_json(legacy_path, legacy)
+    later_path = project / "checkpoint_scene_plan.json"
+    later = dict(legacy, stage="scene_plan", artifacts={"scene_plan": sample_artifact("scene_plan")}, metadata={})
+    _write_json(later_path, later)
+    assert get_next_stage(tmp_path, "film", "openmontage-simple") == "narration_lines"
     progress = studio.get_progress(project)
-    stage = next(item for item in progress["stages"] if item["name"] == "narration_lines")
-    assert stage["optional_branch"] == "not_selected"
-    assert stage["documents"] == []
-    assert all(not item["available"] for item in stage["artifacts"])
+    assert progress["active_stage"] == "narration_lines"
+    assert "Open Narration Studio" in progress["next_action"]
+    result = _confirm_narration(project, monkeypatch)
+    assert result["next_stage"] == "scene_plan"
+    assert json.loads(later_path.read_text(encoding="utf-8"))["status"] == "in_progress"
 
 
 def test_simple_checkpoint_rejects_unauthorized_done_or_skip(tmp_path):
@@ -358,10 +406,11 @@ def test_simple_done_requires_current_narration_and_reviewed_take(tmp_path, monk
         project, "s01-l001", _wav_bytes(), "audio/wav", expected_digest=digest,
     )
     take_id = saved["take"]["take_id"]
-    studio.save_take_transcript(project, "s01-l001", take_id, _transcript(), expected_digest=digest)
-    studio.review_take_transcript(project, "s01-l001", take_id, reviewed=True, expected_digest=digest)
+    studio.select_take(project, "s01-l001", take_id, expected_digest=studio.get_narration(project)["artifact_digest"])
+    studio.save_take_transcript(project, "s01-l001", take_id, _transcript(), expected_digest=studio.get_narration(project)["artifact_digest"])
+    studio.review_take_transcript(project, "s01-l001", take_id, reviewed=True, expected_digest=studio.get_narration(project)["artifact_digest"])
 
-    result = studio.complete_simple_narration(project, {"action": "done", "expected_digest": digest})
+    result = studio.complete_simple_narration(project, {"action": "done", "expected_digest": studio.get_narration(project)["artifact_digest"]})
 
     assert result["decision"] == "completed"
     assert result["next_stage"] == "scene_plan"
@@ -379,14 +428,17 @@ def test_simple_done_rejects_stale_digest_and_changed_take(tmp_path, monkeypatch
     monkeypatch.setattr(studio, "_probe_recorded_audio", lambda path, mime: 1.0)
     saved = studio.save_recorded_take(project, "s01-l001", _wav_bytes(), "audio/wav", expected_digest=digest)
     take_id = saved["take"]["take_id"]
-    studio.save_take_transcript(project, "s01-l001", take_id, _transcript(), expected_digest=digest)
-    studio.review_take_transcript(project, "s01-l001", take_id, reviewed=True, expected_digest=digest)
+    studio.select_take(project, "s01-l001", take_id, expected_digest=studio.get_narration(project)["artifact_digest"])
+    studio.save_take_transcript(project, "s01-l001", take_id, _transcript(), expected_digest=studio.get_narration(project)["artifact_digest"])
+    studio.review_take_transcript(project, "s01-l001", take_id, reviewed=True, expected_digest=studio.get_narration(project)["artifact_digest"])
 
     with pytest.raises(studio.StudioError) as error:
         studio.complete_simple_narration(project, {"action": "done", "expected_digest": "0" * 64})
     assert error.value.status_code == 409
+    with pytest.raises(studio.StudioError, match="expected_digest is required"):
+        studio.select_take(project, "s01-l001", take_id)
 
-    studio.complete_simple_narration(project, {"action": "done", "expected_digest": digest})
+    studio.complete_simple_narration(project, {"action": "done", "expected_digest": studio.get_narration(project)["artifact_digest"]})
     take_path = project / saved["take"]["media_path"]
     take_path.write_bytes(_wav_bytes() + b"changed")
     assert get_next_stage(tmp_path, "film", "openmontage-simple") == "narration_lines"

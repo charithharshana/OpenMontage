@@ -32,7 +32,7 @@ def test_explainer_directors_do_not_reference_fictitious_submit_functions() -> N
         assert "handle_explainer_" not in text
 
 
-def test_openmontage_simple_workflow_supports_sinhala_and_optional_ungated_narration() -> None:
+def test_openmontage_simple_workflow_requires_full_narration_studio_confirmation() -> None:
     parent_root = REPO_ROOT.parent.parent
     skill_path = parent_root / ".kilo" / "skills" / "openmontage-video" / "SKILL.md"
     director_path = REPO_ROOT / "skills/pipelines/openmontage-simple/narration-director.md"
@@ -43,18 +43,20 @@ def test_openmontage_simple_workflow_supports_sinhala_and_optional_ungated_narra
     director = director_path.read_text(encoding="utf-8")
     manifest = _read("pipeline_defs/openmontage-simple.yaml")
     narration_stage = manifest.split("  - name: narration_lines", 1)[1].split("  - name: scene_plan", 1)[0]
-    assert "optional: true" in narration_stage
+    assert "optional: true" not in narration_stage
     assert "human_approval_default: false" in narration_stage
-    assert "monolingual source script" in text
+    assert "coherent monolingual source script" in text
     assert "Ask only for missing information" in text
     assert "Sinhala (`si`) production translation" in text
     assert "Sinhala (`si`) production translation" in director
     assert "Production translation requires its own explicit route and consent" in text
     assert "Production translation is a separate paid language operation with its own explicit consent" in director
-    assert "The user must explicitly choose **Done** or **Skip narration**" in text
-    assert "this is not an approval wait, an approval request, or an approval receipt" in text
-    assert "ASR is not required after Skip" in director
-    assert "Narration and ASR may be absent after the explicit Skip" in text
+    assert "Translated text is the recording source while the original remains available" in text
+    assert "Open via Narration Studio" in text
+    assert "full Narration Studio" in director
+    assert "Source-only Skip is not available" in director
+    assert "source-only Skip is not a supported bypass" in text
+    assert "This is a mandatory workflow pause; this is not an approval wait, an approval request, or an approval receipt" in text
     assert "every stage has `human_approval_default: false`" in text
     assert "Advanced Studio mode (explicit opt-in)" in text
 
